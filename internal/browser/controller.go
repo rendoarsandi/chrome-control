@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,12 +18,13 @@ import (
 	"github.com/rendoarsandi/chrome-control/internal/adb"
 	"github.com/rendoarsandi/chrome-control/internal/cdp"
 	"github.com/rendoarsandi/chrome-control/internal/config"
+	"github.com/rendoarsandi/chrome-control/internal/dom"
 	"github.com/rendoarsandi/chrome-control/internal/errs"
 	"github.com/rendoarsandi/chrome-control/internal/events"
 	"github.com/rendoarsandi/chrome-control/internal/flow"
 )
 
-const defaultSnapshotKey = `{"filter":null,"format":"json","include_bbox":false,"roles":null,"scope":null,"viewport_only":false}`
+const defaultSnapshotKey = `{"filter":null,"format":"json","frame_id":null,"include_bbox":false,"roles":null,"scope":null,"viewport_only":false}`
 
 // TargetInfo mirrors CDP Target.TargetInfo.
 type TargetInfo struct {
@@ -224,6 +226,7 @@ type snapshotFrameEntry struct {
 // Options configures a BrowserController.
 type Options struct {
 	RepairForward bool
+	SelectedTab   string
 	FlowStore     *flow.Store
 	ADBRunner     adb.Runner
 }
@@ -276,6 +279,7 @@ func NewController(cfg config.Config, opts Options) *BrowserController {
 		adbRunner:         opts.ADBRunner,
 		repairForward:     opts.RepairForward,
 		prefix:            hex.EncodeToString(b[:]),
+		selected:          opts.SelectedTab,
 		pages:             make(map[string]*PageState),
 		tabInfo:           make(map[string]TargetInfo),
 		targetTabs:        make(map[string]string),
@@ -301,6 +305,20 @@ func (c *BrowserController) HasSelectedTab() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.selected != ""
+}
+
+// SelectedTab returns the currently selected tab_id (or empty string if none).
+func (c *BrowserController) SelectedTab() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.selected
+}
+
+// ResolvedSerial returns the active ADB serial (which may have been updated after mDNS port-rotation fallback).
+func (c *BrowserController) ResolvedSerial() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.Config.Serial
 }
 
 // InvalidateLastSnapshot clears cached snapshot reuse without releasing DOM refs.
@@ -402,8 +420,16 @@ func (c *BrowserController) Connect(ctx context.Context) (*cdp.Client, error) {
 
 	forwarded := false
 	if c.repairForward && c.Config.AutoADB && adb.CanForward(c.Config.Endpoint) {
-		if _, err := adb.ForwardChrome(ctx, c.Config, c.adbRunner, true); err != nil {
+		res, err := adb.ForwardChrome(ctx, c.Config, c.adbRunner, true)
+		if err != nil {
 			return nil, err
+		}
+		if res.Serial != "" {
+			c.mu.Lock()
+			if c.Config.Serial != "" && c.Config.Serial != res.Serial {
+				c.Config.Serial = res.Serial
+			}
+			c.mu.Unlock()
 		}
 		forwarded = true
 		c.repairForward = false
@@ -423,8 +449,16 @@ func (c *BrowserController) Connect(ctx context.Context) (*cdp.Client, error) {
 			)
 		}
 		if !forwarded {
-			if _, ferr := adb.ForwardChrome(ctx, c.Config, c.adbRunner, false); ferr != nil {
+			res, ferr := adb.ForwardChrome(ctx, c.Config, c.adbRunner, false)
+			if ferr != nil {
 				return nil, ferr
+			}
+			if res.Serial != "" {
+				c.mu.Lock()
+				if c.Config.Serial != "" && c.Config.Serial != res.Serial {
+					c.Config.Serial = res.Serial
+				}
+				c.mu.Unlock()
 			}
 		}
 		until := time.Now().Add(6 * time.Second)
@@ -624,7 +658,9 @@ func (c *BrowserController) clearStateLocked(markStopped bool) {
 	c.snapshotFrames = nil
 	c.lastSnapshot = nil
 	c.lastSnapshotByTab = make(map[string]map[string]any)
-	c.selected = ""
+	if markStopped {
+		c.selected = ""
+	}
 	c.downloadsByGUID = make(map[string]*DownloadRecord)
 	dlDir := c.downloadDir
 	c.downloadDir = ""
@@ -723,7 +759,11 @@ func (c *BrowserController) SyncPages(ctx context.Context) ([]TargetInfo, error)
 	for _, info := range available {
 		tabID, ok := c.targetTabs[info.TargetID]
 		if !ok {
-			tabID = fmt.Sprintf("tab_%s_%d", c.prefix, c.sequence.Add(1))
+			if info.TargetID != "" {
+				tabID = "tab_" + info.TargetID
+			} else {
+				tabID = fmt.Sprintf("tab_%s_%d", c.prefix, c.sequence.Add(1))
+			}
 			c.targetTabs[info.TargetID] = tabID
 		}
 		c.tabInfo[tabID] = info
@@ -1263,6 +1303,59 @@ func (c *BrowserController) ResolveRef(ctx context.Context, ref string, ps *Page
 		return "", "", errs.New("STALE_REF", "The element was removed or the page navigated.", "Call browser_snapshot and choose a fresh reference.", nil)
 	}
 	return res.Result.ObjectID, entry.FrameID, nil
+}
+
+// ResolveFrame resolves an optional snapshot frame_id ("frame_0", "frame_1", ...) to a FrameInfo and index.
+func (c *BrowserController) ResolveFrame(ps *PageState, frameID string) (FrameInfo, int, error) {
+	if frameID == "" {
+		if f, ok := ps.frameByIndex(0); ok {
+			return f, 0, nil
+		}
+		return FrameInfo{ID: ps.mainFrameID, URL: ps.currentURL()}, 0, nil
+	}
+	if !strings.HasPrefix(frameID, "frame_") {
+		return FrameInfo{}, 0, errs.New("FRAME_UNAVAILABLE", fmt.Sprintf("Frame %s is not available.", frameID), "Call browser_snapshot without frame_id to list current frames.", map[string]any{"frame_id": frameID})
+	}
+	idx, err := strconv.Atoi(strings.TrimPrefix(frameID, "frame_"))
+	if err != nil {
+		return FrameInfo{}, 0, errs.New("FRAME_UNAVAILABLE", fmt.Sprintf("Frame %s is not available.", frameID), "Call browser_snapshot without frame_id to list current frames.", map[string]any{"frame_id": frameID})
+	}
+	f, ok := ps.frameByIndex(idx)
+	if !ok {
+		return FrameInfo{}, 0, errs.New("FRAME_UNAVAILABLE", fmt.Sprintf("Frame %s is not available.", frameID), "Call browser_snapshot without frame_id to list current frames.", map[string]any{"frame_id": frameID})
+	}
+	return f, idx, nil
+}
+
+// ResolveSelector resolves a CSS selector inside the specified frame (or main frame) to a live RemoteObject objectId.
+func (c *BrowserController) ResolveSelector(ctx context.Context, ps *PageState, frameID, selector string) (objectID string, cdpFrameID string, err error) {
+	frame, idx, err := c.ResolveFrame(ps, frameID)
+	if err != nil {
+		return "", "", err
+	}
+	selJSON, err := json.Marshal(selector)
+	if err != nil {
+		return "", "", err
+	}
+	expr := "(" + dom.QuerySelectorJS + ")(" + string(selJSON) + ")"
+	_, objID, err := c.evalInFrame(ctx, ps, frame.ID, expr, false, false, "chrome-control-target")
+	if err != nil {
+		if strings.Contains(err.Error(), "INVALID_SELECTOR:") {
+			return "", "", errs.New("INVALID_SELECTOR", fmt.Sprintf("Invalid CSS selector %q.", selector), "Provide a valid CSS selector.", map[string]any{"selector": selector})
+		}
+		return "", "", err
+	}
+	if objID == "" {
+		frameLabel := frameID
+		if frameLabel == "" {
+			frameLabel = fmt.Sprintf("frame_%d", idx)
+		}
+		return "", "", errs.New("ELEMENT_NOT_FOUND", fmt.Sprintf("No element matched selector %q.", selector), "Verify the CSS selector and frame_id, or call browser_snapshot to inspect available elements.", map[string]any{
+			"selector": selector,
+			"frame_id": frameLabel,
+		})
+	}
+	return objID, frame.ID, nil
 }
 
 func (c *BrowserController) releaseObject(sessionID, objectID string) {

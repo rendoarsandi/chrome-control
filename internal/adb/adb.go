@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os/exec"
 	"regexp"
@@ -60,9 +61,10 @@ func CanForward(endpoint string) bool {
 }
 
 var (
-	wirelessPattern = regexp.MustCompile(`^(?:\[[\da-fA-F:]+\]|[\w.-]+):\d{1,5}$`)
-	noDevicePattern = regexp.MustCompile(`(?i)error:\s*no such device\b`)
-	mdnsHeader      = regexp.MustCompile(`(?i)^list of discovered`)
+	wirelessPattern    = regexp.MustCompile(`^(?:\[[\da-fA-F:]+\]|[\w.-]+):\d{1,5}$`)
+	noDevicePattern    = regexp.MustCompile(`(?i)error:\s*no such device\b`)
+	mdnsHeader         = regexp.MustCompile(`(?i)^list of discovered`)
+	connectFailPattern = regexp.MustCompile(`(?i)\b(?:failed|cannot|unable)\s+to\s+connect\b`)
 )
 
 // MDNSService represents a wireless debugging service advertised over mDNS.
@@ -103,71 +105,70 @@ func ForwardChrome(ctx context.Context, cfg config.Config, run Runner, reconnect
 	}
 
 	serial := cfg.Serial
+	alreadyConnected := false
 	if serial == "" {
 		stdout, _, err := runADB(5*time.Second, "devices")
 		if err != nil {
 			return ForwardResult{}, wrapADBError(err)
 		}
-		var devices []string
-		for _, line := range strings.Split(stdout, "\n") {
-			parts := strings.Fields(strings.TrimSpace(line))
-			if len(parts) >= 2 && parts[1] == "device" {
-				devices = append(devices, parts[0])
-			}
-		}
+		devices := parseAuthorizedDevices(stdout)
 		if len(devices) != 1 {
 			var mdnsServices []MDNSService
+			var connectable []MDNSService
 			if len(devices) == 0 {
-				if mdnsOut, _, merr := runADB(1500*time.Millisecond, "mdns", "services"); merr == nil {
-					for _, rawLine := range strings.Split(mdnsOut, "\n") {
-						line := strings.TrimSpace(rawLine)
-						if line == "" || mdnsHeader.MatchString(line) {
-							continue
-						}
-						parts := strings.Fields(line)
-						var addr string
-						for _, p := range parts {
-							if wirelessPattern.MatchString(p) {
-								addr = p
-								break
+				if mdnsOut, _, merr := runADB(2500*time.Millisecond, "mdns", "services"); merr == nil {
+					mdnsServices = parseMDNSServices(mdnsOut)
+					connectable = connectableMDNSServices(mdnsServices)
+					if len(connectable) > 0 && uniqueMDNSDevice(connectable) {
+						for _, svc := range connectable {
+							cOut, cStderr, cErr := runADB(5*time.Second, "connect", svc.Address)
+							if adbConnectFailed(cOut, cStderr, cErr) {
+								continue
 							}
-						}
-						if addr != "" {
-							svcType := ""
-							if len(parts) > 1 {
-								svcType = parts[1]
+							if dOut, _, dErr := runADB(5*time.Second, "devices"); dErr == nil {
+								updated := parseAuthorizedDevices(dOut)
+								if len(updated) == 1 {
+									devices = updated
+									serial = updated[0]
+									alreadyConnected = true
+									break
+								}
+								if len(updated) > 1 {
+									devices = updated
+									break
+								}
 							}
-							mdnsServices = append(mdnsServices, MDNSService{
-								Name:    parts[0],
-								Type:    svcType,
-								Address: addr,
-							})
 						}
 					}
 				}
 			}
 
-			msg := "No authorized ADB device is connected."
-			recovery := "Pair and connect wireless debugging, then check adb devices. See the README Termux setup."
-			if len(devices) > 1 {
-				msg = "Multiple authorized ADB devices are connected."
-				recovery = "Set ANDROID_SERIAL to the intended device serial from adb devices."
-			} else if len(mdnsServices) > 0 {
-				recovery = fmt.Sprintf(`Discovered wireless ADB services via mDNS. Call browser_status with android_serial set to the connect address (e.g. %q).`, mdnsServices[0].Address)
+			if serial == "" {
+				msg := "No authorized ADB device is connected."
+				recovery := "Pair and connect wireless debugging, then check adb devices. See the README Termux setup."
+				if len(devices) > 1 {
+					msg = "Multiple authorized ADB devices are connected."
+					recovery = "Set ANDROID_SERIAL to the intended device serial from adb devices."
+				} else if len(connectable) > 0 {
+					recovery = fmt.Sprintf(`Discovered wireless ADB services via mDNS. Call browser_status with android_serial set to the connect address (e.g. %q).`, connectable[0].Address)
+				} else if len(mdnsServices) > 0 {
+					recovery = fmt.Sprintf(`Discovered wireless ADB services via mDNS. Call browser_status with android_serial set to the connect address (e.g. %q).`, mdnsServices[0].Address)
+				}
+				details := map[string]any{"devices": devices}
+				if devices == nil {
+					details["devices"] = []string{}
+				}
+				if len(mdnsServices) > 0 {
+					details["mdns_services"] = mdnsServices
+				}
+				return ForwardResult{}, errs.New("ADB_DEVICE_REQUIRED", msg, recovery, details)
 			}
-			details := map[string]any{"devices": devices}
-			if devices == nil {
-				details["devices"] = []string{}
-			}
-			if len(mdnsServices) > 0 {
-				details["mdns_services"] = mdnsServices
-			}
-			return ForwardResult{}, errs.New("ADB_DEVICE_REQUIRED", msg, recovery, details)
+		} else {
+			serial = devices[0]
 		}
-		serial = devices[0]
 	}
 
-	if wirelessPattern.MatchString(serial) {
+	if wirelessPattern.MatchString(serial) && !alreadyConnected {
 		if reconnect {
 			_, stderr, err := runADB(5*time.Second, "disconnect", serial)
 			if err != nil {
@@ -176,8 +177,37 @@ func ForwardChrome(ctx context.Context, cfg config.Config, run Runner, reconnect
 				}
 			}
 		}
-		if _, _, err := runADB(5*time.Second, "connect", serial); err != nil {
-			return ForwardResult{}, wrapADBError(err)
+		out, stderr, err := runADB(5*time.Second, "connect", serial)
+		if adbConnectFailed(out, stderr, err) {
+			connected := false
+			if mdnsOut, _, merr := runADB(2500*time.Millisecond, "mdns", "services"); merr == nil {
+				var sameHostSvcs []MDNSService
+				for _, svc := range connectableMDNSServices(parseMDNSServices(mdnsOut)) {
+					if sameHost(svc.Address, serial) && svc.Address != serial {
+						sameHostSvcs = append(sameHostSvcs, svc)
+					}
+				}
+				if len(sameHostSvcs) > 0 && uniqueMDNSDevice(sameHostSvcs) {
+					for _, cand := range sameHostSvcs {
+						cOut, cStderr, cErr := runADB(5*time.Second, "connect", cand.Address)
+						if !adbConnectFailed(cOut, cStderr, cErr) {
+							serial = cand.Address
+							connected = true
+							break
+						}
+					}
+				}
+			}
+			if !connected {
+				if err == nil {
+					detail := strings.TrimSpace(out + " " + stderr)
+					if detail == "" {
+						detail = "adb connect failed"
+					}
+					err = errors.New(detail)
+				}
+				return ForwardResult{}, wrapADBError(err)
+			}
 		}
 	}
 
@@ -199,6 +229,99 @@ func ForwardChrome(ctx context.Context, cfg config.Config, run Runner, reconnect
 	}
 	port, _ := strconv.Atoi(portStr)
 	return ForwardResult{Serial: serial, Port: port}, nil
+}
+
+func parseAuthorizedDevices(stdout string) []string {
+	var devices []string
+	for _, line := range strings.Split(stdout, "\n") {
+		parts := strings.Fields(strings.TrimSpace(line))
+		if len(parts) >= 2 && parts[1] == "device" {
+			devices = append(devices, parts[0])
+		}
+	}
+	return devices
+}
+
+func parseMDNSServices(stdout string) []MDNSService {
+	var svcs []MDNSService
+	for _, rawLine := range strings.Split(stdout, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || mdnsHeader.MatchString(line) {
+			continue
+		}
+		parts := strings.Fields(line)
+		var addr string
+		for _, p := range parts {
+			if wirelessPattern.MatchString(p) {
+				addr = p
+				break
+			}
+		}
+		if addr != "" {
+			svcType := ""
+			if len(parts) > 1 {
+				svcType = parts[1]
+			}
+			svcs = append(svcs, MDNSService{
+				Name:    parts[0],
+				Type:    svcType,
+				Address: addr,
+			})
+		}
+	}
+	return svcs
+}
+
+func connectableMDNSServices(services []MDNSService) []MDNSService {
+	var out []MDNSService
+	seen := make(map[string]bool, len(services))
+	for _, svc := range services {
+		t := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(svc.Type)), ".")
+		if strings.Contains(t, "pairing") {
+			continue
+		}
+		if t != "" && t != "_adb-tls-connect._tcp" && t != "_adb._tcp" {
+			continue
+		}
+		if svc.Address == "" || seen[svc.Address] {
+			continue
+		}
+		seen[svc.Address] = true
+		out = append(out, svc)
+	}
+	return out
+}
+
+func adbConnectFailed(stdout, stderr string, err error) bool {
+	if err != nil {
+		return true
+	}
+	return connectFailPattern.MatchString(stdout) || connectFailPattern.MatchString(stderr)
+}
+
+func sameHost(a, b string) bool {
+	ha, _, errA := net.SplitHostPort(strings.TrimSpace(a))
+	hb, _, errB := net.SplitHostPort(strings.TrimSpace(b))
+	if errA != nil || errB != nil {
+		return false
+	}
+	return strings.EqualFold(ha, hb)
+}
+
+func uniqueMDNSDevice(services []MDNSService) bool {
+	if len(services) <= 1 {
+		return len(services) == 1
+	}
+	first := services[0].Name
+	if first == "" {
+		return false
+	}
+	for _, s := range services[1:] {
+		if s.Name != first {
+			return false
+		}
+	}
+	return true
 }
 
 func wrapADBError(err error) error {

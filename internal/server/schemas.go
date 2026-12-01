@@ -41,6 +41,23 @@ func refProp() map[string]any {
 	}
 }
 
+func selectorProp() map[string]any {
+	return map[string]any{
+		"type":        "string",
+		"minLength":   1,
+		"maxLength":   2000,
+		"description": "CSS selector to target directly (alternative to ref; searches document and open shadow roots). Useful in loops without taking a snapshot first.",
+	}
+}
+
+func frameIDProp() map[string]any {
+	return map[string]any{
+		"type":        "string",
+		"pattern":     `^frame_\d+$`,
+		"description": "Snapshot frame ID (e.g. frame_1). Omit for main frame (frame_0).",
+	}
+}
+
 func waitForSchema() map[string]any {
 	return map[string]any{
 		"type": "object",
@@ -220,6 +237,10 @@ func parseWaitFor(args map[string]any) (*browser.WaitCondition, error) {
 	if !ok {
 		return nil, errs.New("INVALID_ARGUMENTS", "wait_for must be an object.", "Provide wait_for with text, text_absent, url, selector, or network_idle: true.", nil)
 	}
+	return parseWaitConditionMap(m)
+}
+
+func parseWaitConditionMap(m map[string]any) (*browser.WaitCondition, error) {
 	wc := &browser.WaitCondition{
 		State:       "visible",
 		IdleMS:      500,

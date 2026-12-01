@@ -91,17 +91,17 @@ The command runs **on the machine running the MCP client**. Desktop Antigravity 
 
 | Tool | Purpose |
 | --- | --- |
-| `browser_status` | Check connection, attempt configured ADB recovery (with mDNS wireless discovery), list tabs |
-| `browser_tabs` | List tabs with explicit IDs without waking suspended background renderers |
+| `browser_status` | Check connection, attempt configured ADB recovery (including automatic mDNS wireless discovery and port-rotation fallback), list stable `tab_id`s |
+| `browser_tabs` | List tabs with stable `tab_id`s without waking suspended background renderers |
 | `browser_select_tab` | Select and foreground a tab, return a snapshot |
 | `browser_new_tab`, `browser_close_tab` | Open or explicitly close a tab |
 | `browser_handle_dialog` | Accept or dismiss a JavaScript alert, confirmation or prompt |
-| `browser_snapshot` | Read bounded page text and interactive elements (`mode: "dom"`), accessibility tree (`"aria"`), or `"both"`. Supports `format: "compact"`, `viewport_only`, `scope`, `filter`, `roles`, `include_bbox`, and passive CAPTCHA/verification handoff (`human_interaction_required`) |
-| `browser_click`, `browser_hover`, `browser_fill` | Click (`button`, `click_count`, `modifiers`, `covered_by` diagnostics), hover, or fill (`press_enter`, `slowly`) using a current reference |
+| `browser_snapshot` | Read bounded page text and interactive elements (`mode: "dom"`), accessibility tree (`"aria"`), or `"both"`. Supports `frame_id` single-frame filtering, `format: "compact"` (`compact: true`), `viewport_only`, `scope`, `filter`, `roles`, `include_bbox`, and passive CAPTCHA/verification handoff (`human_interaction_required`) |
+| `browser_click`, `browser_hover`, `browser_fill` | Click (`button`, `click_count`, `modifiers`, `covered_by` diagnostics), hover, or fill (`press_enter`, `slowly`) using a snapshot `ref` or CSS `selector` (with optional `frame_id` for `click`/`fill`) |
 | `browser_drag` | Drag between two element refs or by pixel offset `(dx, dy)` |
-| `browser_batch` | Perform a guarded sequence of up to 10 known actions from one snapshot and observe once |
+| `browser_batch` | Perform a guarded sequence of up to 10 actions (`click`, `hover`, `fill`, `select`, `press`, `upload`, `wait`, `evaluate`) using snapshot refs or CSS `selector`/`frame_id` and observe once |
 | `browser_exec` | Run persistent JavaScript (embedded pure-Go `goja` runtime; accepts synchronous or `async`/`await` syntax) with helpers (`find_element`, `find_elements`, `click_text`, `fill_label`, etc.) |
-| `browser_upload` | Attach local host files via `DataTransfer` (works across devices) to a `file_input` ref or intercepted chooser |
+| `browser_upload` | Attach local host files via `DataTransfer` (works across devices) to a `file_input` `ref`, CSS `selector` + `frame_id`, or intercepted chooser, with optional `wait_for` / `wait_for_selector` / `wait_for_text` |
 | `browser_downloads` | List captured file downloads or save a download to an explicit local path |
 | `browser_cookies` | Inspect, set, delete, or clear cookies via CDP (including `HttpOnly`) |
 | `browser_select` | Select native dropdown options by value or visible label |

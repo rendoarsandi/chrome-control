@@ -12,30 +12,37 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/rendoarsandi/chrome-control/internal/browser"
 	"github.com/rendoarsandi/chrome-control/internal/config"
 )
 
 type mockCDP struct {
 	server *httptest.Server
 
-	mu              sync.Mutex
-	targets         []map[string]any
-	attachedTargets []string
-	cookies         []map[string]any
-	methodsCalled   []string
-	mouseEvents     []map[string]any
-	keyEvents       []map[string]any
-	insertedText    []string
-	annotatedMount  int
-	annotatedRemove int
-	coveredTarget   bool
-	challengeMode   bool
-	spawnPopupOnClk bool
-	navHistoryIdx   int
-	downloadDir     string
-	wsConn          *websocket.Conn
+	mu               sync.Mutex
+	targets          []map[string]any
+	attachedTargets  []string
+	cookies          []map[string]any
+	methodsCalled    []string
+	evalCalls        []map[string]any
+	uploadedPayloads []any
+	mouseEvents      []map[string]any
+	keyEvents        []map[string]any
+	insertedText     []string
+	annotatedMount   int
+	annotatedRemove  int
+	coveredTarget    bool
+	challengeMode    bool
+	spawnPopupOnClk  bool
+	multiFrame       bool
+	waitUnmatched    bool
+	dropGetTargets   int
+	navHistoryIdx    int
+	downloadDir      string
+	wsConn           *websocket.Conn
 }
 
 func newMockCDP(t *testing.T) *mockCDP {
@@ -84,7 +91,10 @@ func newMockCDP(t *testing.T) *mockCDP {
 			if err := json.Unmarshal(raw, &req); err != nil {
 				return
 			}
-			res := m.handleCDP(conn, req.SessionID, req.Method, req.Params)
+			res, sendResp := m.handleCDP(conn, req.SessionID, req.Method, req.Params)
+			if !sendResp {
+				continue
+			}
 			resp := map[string]any{"id": req.ID, "result": res}
 			b, _ := json.Marshal(resp)
 			m.mu.Lock()
@@ -114,37 +124,84 @@ func (m *mockCDP) sendEvent(sessionID, method string, params any) {
 	m.mu.Unlock()
 }
 
-func (m *mockCDP) handleCDP(_ *websocket.Conn, sessionID, method string, params map[string]any) map[string]any {
+func (m *mockCDP) handleCDP(conn *websocket.Conn, sessionID, method string, params map[string]any) (map[string]any, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.methodsCalled = append(m.methodsCalled, method)
 
+	emitSync := func(sid, evMethod string, evParams any) {
+		ev := map[string]any{"method": evMethod, "params": evParams}
+		if sid != "" {
+			ev["sessionId"] = sid
+		}
+		b, _ := json.Marshal(ev)
+		_ = conn.WriteMessage(websocket.TextMessage, b)
+	}
+
 	switch method {
 	case "Browser.setDownloadBehavior":
 		m.downloadDir, _ = params["downloadPath"].(string)
-		return map[string]any{}
+		return map[string]any{}, true
 
 	case "Target.getTargets":
-		return map[string]any{"targetInfos": m.targets}
+		if m.dropGetTargets > 0 {
+			m.dropGetTargets--
+			return nil, false
+		}
+		return map[string]any{"targetInfos": m.targets}, true
 
-	case "Target.activateTarget", "Page.bringToFront", "Page.enable", "Runtime.enable", "DOM.enable", "Network.enable", "Accessibility.enable", "Fetch.enable", "Fetch.disable", "Runtime.releaseObject", "Runtime.releaseObjectGroup", "Page.setInterceptFileChooserDialog":
-		return map[string]any{}
+	case "Runtime.enable":
+		if m.multiFrame && sessionID != "" {
+			emitSync(sessionID, "Runtime.executionContextCreated", map[string]any{
+				"context": map[string]any{
+					"id":      1,
+					"auxData": map[string]any{"isDefault": true, "frameId": "F_MAIN"},
+				},
+			})
+			emitSync(sessionID, "Runtime.executionContextCreated", map[string]any{
+				"context": map[string]any{
+					"id":      2,
+					"auxData": map[string]any{"isDefault": true, "frameId": "F_CHILD"},
+				},
+			})
+		}
+		return map[string]any{}, true
+
+	case "Target.activateTarget", "Page.bringToFront", "Page.enable", "DOM.enable", "Network.enable", "Accessibility.enable", "Fetch.enable", "Fetch.disable", "Runtime.releaseObject", "Runtime.releaseObjectGroup", "Page.setInterceptFileChooserDialog":
+		return map[string]any{}, true
 
 	case "Target.attachToTarget":
 		tid, _ := params["targetId"].(string)
 		m.attachedTargets = append(m.attachedTargets, tid)
-		return map[string]any{"sessionId": "S_" + tid}
+		return map[string]any{"sessionId": "S_" + tid}, true
 
 	case "Page.getFrameTree":
-		return map[string]any{
-			"frameTree": map[string]any{
-				"frame": map[string]any{
-					"id":   "F_MAIN",
-					"url":  "https://example.com/",
-					"name": "",
-				},
+		ft := map[string]any{
+			"frame": map[string]any{
+				"id":   "F_MAIN",
+				"url":  "https://example.com/",
+				"name": "",
 			},
 		}
+		if m.multiFrame {
+			ft["childFrames"] = []map[string]any{
+				{
+					"frame": map[string]any{
+						"id":       "F_CHILD",
+						"parentId": "F_MAIN",
+						"url":      "https://example.com/upload-frame",
+						"name":     "uploader",
+					},
+				},
+			}
+		}
+		return map[string]any{"frameTree": ft}, true
+
+	case "DOM.getFrameOwner":
+		return map[string]any{"backendNodeId": 101}, true
+
+	case "DOM.resolveNode":
+		return map[string]any{"object": map[string]any{"objectId": "OBJ_FRAME_HOST"}}, true
 
 	case "Page.getNavigationHistory":
 		return map[string]any{
@@ -154,13 +211,13 @@ func (m *mockCDP) handleCDP(_ *websocket.Conn, sessionID, method string, params 
 				{"id": 11, "url": "https://example.com/"},
 				{"id": 12, "url": "https://example.com/next"},
 			},
-		}
+		}, true
 
 	case "Page.navigateToHistoryEntry":
-		return map[string]any{}
+		return map[string]any{}, true
 
 	case "Page.reload":
-		return map[string]any{}
+		return map[string]any{}, true
 
 	case "Accessibility.getFullAXTree":
 		return map[string]any{
@@ -168,49 +225,83 @@ func (m *mockCDP) handleCDP(_ *websocket.Conn, sessionID, method string, params 
 				{"nodeId": "1", "role": map[string]any{"value": "RootWebArea"}, "name": map[string]any{"value": "Home"}, "childIds": []string{"2"}},
 				{"nodeId": "2", "role": map[string]any{"value": "button"}, "name": map[string]any{"value": "Continue"}},
 			},
-		}
+		}, true
 
 	case "Runtime.evaluate":
 		expr, _ := params["expression"].(string)
+		m.evalCalls = append(m.evalCalls, map[string]any{
+			"contextId":  params["contextId"],
+			"expression": expr,
+		})
 		if strings.Contains(expr, "document.readyState") {
-			return map[string]any{"result": map[string]any{"type": "string", "value": "complete"}}
+			return map[string]any{"result": map[string]any{"type": "string", "value": "complete"}}, true
 		}
 		if strings.Contains(expr, "document.title") {
-			return map[string]any{"result": map[string]any{"type": "string", "value": "Home"}}
+			return map[string]any{"result": map[string]any{"type": "string", "value": "Home"}}, true
 		}
 		if strings.Contains(expr, "data-chrome-control-som") {
 			m.annotatedRemove++
-			return map[string]any{"result": map[string]any{"type": "undefined"}}
+			return map[string]any{"result": map[string]any{"type": "undefined"}}, true
+		}
+		if strings.Contains(expr, "INVALID_SELECTOR:") {
+			if strings.Contains(expr, `"input[bad"`) {
+				return map[string]any{
+					"exceptionDetails": map[string]any{
+						"text":      "Uncaught",
+						"exception": map[string]any{"description": "Error: INVALID_SELECTOR: Invalid syntax"},
+					},
+				}, true
+			}
+			if strings.Contains(expr, `"#missing"`) {
+				return map[string]any{"result": map[string]any{"type": "object", "subtype": "null", "value": nil}}, true
+			}
+			if strings.Contains(expr, `file`) {
+				return map[string]any{"result": map[string]any{"type": "object", "objectId": "OBJ_FILE_INPUT"}}, true
+			}
+			return map[string]any{"result": map[string]any{"type": "object", "objectId": "OBJ_SEL_NODE"}}, true
+		}
+		if strings.Contains(expr, "text_absent") {
+			return map[string]any{"result": map[string]any{"type": "boolean", "value": !m.waitUnmatched}}, true
 		}
 		if strings.Contains(expr, "chrome-control.observation") {
-			return map[string]any{"result": map[string]any{"type": "object", "objectId": "OBJ_COLLECT"}}
+			return map[string]any{"result": map[string]any{"type": "object", "objectId": "OBJ_COLLECT"}}, true
 		}
-		return map[string]any{"result": map[string]any{"type": "object", "value": map[string]any{"title": "Home", "viewport": map[string]any{"width": 400, "height": 800}}}}
+		if strings.Contains(expr, "window.uploadDone") {
+			return map[string]any{"result": map[string]any{"type": "string", "value": "parsed-ok"}}, true
+		}
+		return map[string]any{"result": map[string]any{"type": "object", "value": map[string]any{"title": "Home", "viewport": map[string]any{"width": 400, "height": 800}}}}, true
 
 	case "Runtime.callFunctionOn":
 		fn, _ := params["functionDeclaration"].(string)
 		if strings.Contains(fn, "return this.data;") {
+			els := []map[string]any{
+				{"index": 0, "tag": "input", "role": "textbox", "name": "Email", "disabled": false, "in_viewport": true, "focused": true, "value": ""},
+				{"index": 1, "tag": "button", "role": "button", "name": "Continue", "disabled": false, "in_viewport": true},
+			}
+			if m.multiFrame {
+				els = []map[string]any{
+					{"index": 0, "tag": "input", "role": "file_input", "name": "Choose file", "type": "file", "accept": ".pdf", "multiple": true, "disabled": false, "in_viewport": true},
+					{"index": 1, "tag": "button", "role": "button", "name": "Upload", "disabled": false, "in_viewport": true},
+				}
+			}
 			data := map[string]any{
 				"stamp":              "stamp_1",
 				"title":              "Home",
 				"text":               "Welcome Home",
 				"text_truncated":     false,
 				"elements_truncated": false,
-				"elements": []map[string]any{
-					{"index": 0, "tag": "input", "role": "textbox", "name": "Email", "disabled": false, "in_viewport": true, "focused": true, "value": ""},
-					{"index": 1, "tag": "button", "role": "button", "name": "Continue", "disabled": false, "in_viewport": true},
-				},
+				"elements":           els,
 			}
 			if m.challengeMode {
 				data["challenge"] = map[string]any{"kind": "turnstile", "reason": "Detected a Cloudflare verification challenge."}
 			}
-			return map[string]any{"result": map[string]any{"type": "object", "value": data}}
+			return map[string]any{"result": map[string]any{"type": "object", "value": data}}, true
 		}
 		if strings.Contains(fn, "return this.nodes;") {
-			return map[string]any{"result": map[string]any{"type": "object", "objectId": "OBJ_NODES"}}
+			return map[string]any{"result": map[string]any{"type": "object", "objectId": "OBJ_NODES"}}, true
 		}
 		if strings.Contains(fn, "this[i]") {
-			return map[string]any{"result": map[string]any{"type": "object", "objectId": "OBJ_NODE"}}
+			return map[string]any{"result": map[string]any{"type": "object", "objectId": "OBJ_NODE"}}, true
 		}
 		if strings.Contains(fn, "checkStabilityMs") {
 			if m.coveredTarget {
@@ -218,23 +309,35 @@ func (m *mockCDP) handleCDP(_ *websocket.Conn, sessionID, method string, params 
 					"ok":         false,
 					"reason":     "covered",
 					"covered_by": map[string]any{"tag": "div", "role": "dialog", "text": "Cookie Banner"},
-				}}}
+				}}}, true
 			}
 			return map[string]any{"result": map[string]any{"type": "object", "value": map[string]any{
 				"ok": true, "x": 100.0, "y": 200.0, "left": 80.0, "top": 180.0, "width": 40.0, "height": 40.0,
-			}}}
+			}}}, true
+		}
+		if strings.Contains(fn, "this.tagName === 'INPUT' && this.type === 'file'") && strings.Contains(fn, "multiple:") {
+			return map[string]any{"result": map[string]any{"type": "object", "value": map[string]any{"file": true, "multiple": true, "attached": true}}}, true
+		}
+		if strings.Contains(fn, "new DataTransfer()") {
+			if args, ok := params["arguments"].([]any); ok && len(args) > 0 {
+				m.uploadedPayloads = append(m.uploadedPayloads, args[0])
+			}
+			return map[string]any{"result": map[string]any{"type": "object", "value": map[string]any{"ok": true, "count": 1}}}, true
 		}
 		if strings.Contains(fn, "HTMLInputElement.prototype") {
-			return map[string]any{"result": map[string]any{"type": "object", "value": map[string]any{"ok": true}}}
+			return map[string]any{"result": map[string]any{"type": "object", "value": map[string]any{"ok": true}}}, true
 		}
 		if strings.Contains(fn, "data-chrome-control-som") {
 			m.annotatedMount++
-			return map[string]any{"result": map[string]any{"type": "number", "value": 2}}
+			return map[string]any{"result": map[string]any{"type": "number", "value": 2}}, true
 		}
 		if strings.Contains(fn, "chrome-control.observation") {
-			return map[string]any{"result": map[string]any{"type": "string", "value": "stamp_1"}}
+			return map[string]any{"result": map[string]any{"type": "string", "value": "stamp_1"}}, true
 		}
-		return map[string]any{"result": map[string]any{"type": "object", "value": map[string]any{"ok": true}}}
+		if strings.Contains(fn, "clientLeft") {
+			return map[string]any{"result": map[string]any{"type": "object", "value": map[string]any{"ok": true, "ox": 10.0, "oy": 20.0}}}, true
+		}
+		return map[string]any{"result": map[string]any{"type": "object", "value": map[string]any{"ok": true}}}, true
 
 	case "Input.dispatchMouseEvent":
 		m.mouseEvents = append(m.mouseEvents, params)
@@ -242,33 +345,33 @@ func (m *mockCDP) handleCDP(_ *websocket.Conn, sessionID, method string, params 
 			m.spawnPopupOnClk = false
 			m.targets = append(m.targets, map[string]any{"targetId": "T_POPUP", "type": "page", "title": "Popup", "url": "https://example.com/popup"})
 		}
-		return map[string]any{}
+		return map[string]any{}, true
 
 	case "Input.dispatchKeyEvent":
 		m.keyEvents = append(m.keyEvents, params)
-		return map[string]any{}
+		return map[string]any{}, true
 
 	case "Input.insertText":
 		if txt, ok := params["text"].(string); ok {
 			m.insertedText = append(m.insertedText, txt)
 		}
-		return map[string]any{}
+		return map[string]any{}, true
 
 	case "Page.getLayoutMetrics":
 		return map[string]any{
 			"cssContentSize":    map[string]any{"x": 0, "y": 0, "width": 400, "height": 1200},
 			"contentSize":       map[string]any{"width": 400, "height": 1200},
 			"cssVisualViewport": map[string]any{"pageX": 0, "pageY": 0, "clientWidth": 400, "clientHeight": 800},
-		}
+		}, true
 
 	case "Page.captureScreenshot":
-		return map[string]any{"data": base64.StdEncoding.EncodeToString([]byte("FAKEJPEG"))}
+		return map[string]any{"data": base64.StdEncoding.EncodeToString([]byte("FAKEJPEG"))}, true
 
 	case "Page.printToPDF":
-		return map[string]any{"data": base64.StdEncoding.EncodeToString([]byte("%PDF-1.4"))}
+		return map[string]any{"data": base64.StdEncoding.EncodeToString([]byte("%PDF-1.4"))}, true
 
 	case "Network.getCookies":
-		return map[string]any{"cookies": m.cookies}
+		return map[string]any{"cookies": m.cookies}, true
 
 	case "Network.setCookie":
 		m.cookies = append(m.cookies, map[string]any{
@@ -280,7 +383,7 @@ func (m *mockCDP) handleCDP(_ *websocket.Conn, sessionID, method string, params 
 			"secure":   params["secure"],
 			"session":  true,
 		})
-		return map[string]any{"success": true}
+		return map[string]any{"success": true}, true
 
 	case "Network.deleteCookies":
 		name, _ := params["name"].(string)
@@ -291,13 +394,13 @@ func (m *mockCDP) handleCDP(_ *websocket.Conn, sessionID, method string, params 
 			}
 		}
 		m.cookies = kept
-		return map[string]any{}
+		return map[string]any{}, true
 
 	case "Network.clearBrowserCookies":
 		m.cookies = nil
-		return map[string]any{}
+		return map[string]any{}, true
 	}
-	return map[string]any{}
+	return map[string]any{}, true
 }
 
 func TestToolDiscoveryFullAndCompact(t *testing.T) {
@@ -540,4 +643,236 @@ func TestMCPStdioAndEndToEndTools(t *testing.T) {
 	if execRes["ok"] != true || execRes["result"] != "Continue" {
 		t.Fatalf("browser_exec failed: %#v", execRes)
 	}
+}
+
+func TestStableTabIDAndSessionTimeoutAutoRecovery(t *testing.T) {
+	mock := newMockCDP(t)
+	cfg, err := config.ReadConfig(func(k string) (string, bool) {
+		switch k {
+		case "CHROME_CDP_URL":
+			return mock.server.URL, true
+		case "CHROME_AUTO_ADB":
+			return "1", true
+		}
+		return "", false
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var adbMu sync.Mutex
+	var adbCalls [][]string
+	adbRunner := func(_ context.Context, _ string, args []string) (string, string, error) {
+		adbMu.Lock()
+		adbCalls = append(adbCalls, append([]string(nil), args...))
+		adbMu.Unlock()
+		if len(args) > 0 && args[0] == "devices" {
+			return "List of devices attached\nSER_MOCK\tdevice\n", "", nil
+		}
+		return "", "", nil
+	}
+	app := NewApp(cfg, Options{ADBRunner: adbRunner})
+	defer app.Close()
+
+	ctx := context.Background()
+	call := func(name string, args map[string]any) map[string]any {
+		t.Helper()
+		res, _ := app.MCP.CallTool(ctx, name, args)
+		return res.StructuredContent
+	}
+
+	st := call("browser_status", nil)
+	if st["ok"] != true {
+		t.Fatalf("status failed: %#v", st)
+	}
+	tabs := st["tabs"].([]browser.TabSummary)
+	if len(tabs) == 0 || tabs[0].TabID != "tab_T1" {
+		t.Fatalf("expected deterministic tab_T1, got %#v", tabs)
+	}
+
+	sel := call("browser_select_tab", map[string]any{"tab_id": "tab_T1"})
+	if sel["ok"] != true {
+		t.Fatalf("select failed: %#v", sel)
+	}
+
+	// Reconnect preserves tab_id and selected state.
+	st2 := call("browser_status", map[string]any{"reconnect": true})
+	if st2["ok"] != true {
+		t.Fatalf("reconnect status failed: %#v", st2)
+	}
+	tabs2 := st2["tabs"].([]browser.TabSummary)
+	if len(tabs2) == 0 || tabs2[0].TabID != "tab_T1" || !tabs2[0].Selected {
+		t.Fatalf("expected tab_T1 to remain stable and selected across reconnect, got %#v", tabs2)
+	}
+
+	// Simulate SESSION_TIMEOUT on Target.getTargets: browser_evaluate should auto-reconnect (and foreground Chrome via ADB) and succeed once.
+	adbMu.Lock()
+	adbCalls = nil
+	adbMu.Unlock()
+	mock.mu.Lock()
+	mock.dropGetTargets = 1
+	mock.mu.Unlock()
+
+	ev := call("browser_evaluate", map[string]any{"expression": "window.uploadDone", "snapshot": false})
+	if ev["ok"] != true || ev["result"] != "parsed-ok" || ev["tab_id"] != "tab_T1" {
+		t.Fatalf("expected SESSION_TIMEOUT auto-recovery on evaluate, got %#v", ev)
+	}
+	adbMu.Lock()
+	sawForeground := false
+	for _, c := range adbCalls {
+		if len(c) >= 4 && c[2] == "shell" && c[3] == "am" {
+			sawForeground = true
+			break
+		}
+	}
+	adbMu.Unlock()
+	if !sawForeground {
+		t.Fatalf("expected ADB am start foregrounding during SESSION_TIMEOUT recovery, got %v", adbCalls)
+	}
+
+	// Ref-based calls must NOT blindly retry on SESSION_TIMEOUT (refs belong to the dead session).
+	mock.mu.Lock()
+	mock.dropGetTargets = 1
+	mock.mu.Unlock()
+	refFail := call("browser_click", map[string]any{"ref": "s1:e1"})
+	if refFail["ok"] != false {
+		t.Fatalf("expected ref-based click not to retry on SESSION_TIMEOUT, got %#v", refFail)
+	}
+}
+
+func TestSelectorsSingleFrameSnapshotAndEnhancedBatch(t *testing.T) {
+	mock := newMockCDP(t)
+	mock.multiFrame = true
+	cfg, err := config.ReadConfig(func(k string) (string, bool) {
+		switch k {
+		case "CHROME_CDP_URL":
+			return mock.server.URL, true
+		case "CHROME_AUTO_ADB":
+			return "0", true
+		}
+		return "", false
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := NewApp(cfg, Options{})
+	defer app.Close()
+
+	ctx := context.Background()
+	call := func(name string, args map[string]any) map[string]any {
+		t.Helper()
+		res, _ := app.MCP.CallTool(ctx, name, args)
+		return res.StructuredContent
+	}
+
+	if sel := call("browser_select_tab", map[string]any{"tab_id": "tab_T1"}); sel["ok"] != true {
+		t.Fatalf("select tab failed: %#v", sel)
+	}
+
+	// 1. Single-frame compact snapshot targets only frame_1 (contextId 2) without evaluating main frame (contextId 1).
+	mock.mu.Lock()
+	mock.evalCalls = nil
+	mock.mu.Unlock()
+
+	snap := call("browser_snapshot", map[string]any{
+		"frame_id": "frame_1",
+		"compact":  true,
+		"roles":    []string{"file_input"},
+	})
+	if snap["ok"] != true || snap["frame_id"] != "frame_1" || snap["format"] != "compact" {
+		t.Fatalf("unexpected single-frame compact snapshot: %#v", snap)
+	}
+	frames := snap["frames"].([]map[string]any)
+	if len(frames) != 1 || frames[0]["frame_id"] != "frame_1" {
+		t.Fatalf("expected only frame_1 in frames, got %#v", frames)
+	}
+	if !strings.Contains(snap["elements_text"].(string), `file_input "Choose file" frame=frame_1 accept=".pdf" multiple`) {
+		t.Fatalf("unexpected compact elements_text: %q", snap["elements_text"])
+	}
+	mock.mu.Lock()
+	for _, ec := range mock.evalCalls {
+		if cid, ok := ec["contextId"].(float64); ok && int(cid) == 1 {
+			t.Fatalf("expected main frame (contextId 1) not to be evaluated when frame_id=frame_1, got %#v", ec)
+		}
+	}
+	mock.mu.Unlock()
+
+	// Invalid frame_id returns FRAME_UNAVAILABLE.
+	badFrame := call("browser_snapshot", map[string]any{"frame_id": "frame_99"})
+	if badFrame["ok"] != false {
+		t.Fatalf("expected FRAME_UNAVAILABLE, got %#v", badFrame)
+	}
+
+	// 2. Chained selector actions without snapshots or STALE_REF.
+	tmpFile := filepath.Join(t.TempDir(), "invoice.pdf")
+	if err := os.WriteFile(tmpFile, []byte("%PDF-1.4\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if clk := call("browser_click", map[string]any{"frame_id": "frame_1", "selector": ".dismiss-modal", "snapshot": false}); clk["ok"] != true {
+		t.Fatalf("selector click failed: %#v", clk)
+	}
+	if fil := call("browser_fill", map[string]any{"frame_id": "frame_1", "selector": "input[name='note']", "text": "hello", "snapshot": false}); fil["ok"] != true {
+		t.Fatalf("selector fill failed: %#v", fil)
+	}
+	upl := call("browser_upload", map[string]any{
+		"frame_id":          "frame_1",
+		"selector":          `input[type="file"]`,
+		"paths":             []string{tmpFile},
+		"wait_for_selector": ".upload-ready",
+		"wait_timeout_ms":   1500,
+		"snapshot":          false,
+	})
+	if upl["ok"] != true || upl["executed"] != true {
+		t.Fatalf("selector upload+wait failed: %#v", upl)
+	}
+	waitMap := upl["wait"].(map[string]any)
+	if waitMap["matched"] != true {
+		t.Fatalf("expected wait.matched=true, got %#v", waitMap)
+	}
+
+	// Missing / invalid selector errors.
+	if nf := call("browser_click", map[string]any{"selector": "#missing"}); nf["ok"] != false {
+		t.Fatalf("expected ELEMENT_NOT_FOUND, got %#v", nf)
+	}
+	if inv := call("browser_click", map[string]any{"selector": "input[bad"}); inv["ok"] != false {
+		t.Fatalf("expected INVALID_SELECTOR, got %#v", inv)
+	}
+
+	// 3. Enhanced browser_batch: selector click + selector upload + wait + evaluate in one call.
+	batchRes := call("browser_batch", map[string]any{
+		"snapshot": false,
+		"actions": []map[string]any{
+			{"action": "click", "frame_id": "frame_1", "selector": ".open-upload"},
+			{"action": "upload", "frame_id": "frame_1", "selector": `input[type="file"]`, "paths": []string{tmpFile}},
+			{"action": "wait", "frame_id": "frame_1", "selector": ".upload-ready", "timeout_ms": 1000},
+			{"action": "evaluate", "frame_id": "frame_1", "expression": "window.uploadDone"},
+		},
+	})
+	if batchRes["ok"] != true || batchRes["completed"] != true {
+		t.Fatalf("enhanced batch failed: %#v", batchRes)
+	}
+	results := batchRes["results"].([]map[string]any)
+	if len(results) != 4 || results[1]["action"] != "upload" || results[2]["action"] != "wait" || results[3]["result"] != "parsed-ok" {
+		t.Fatalf("unexpected batch step results: %#v", results)
+	}
+
+	// Batch wait_timeout stops before subsequent evaluate step.
+	mock.mu.Lock()
+	mock.waitUnmatched = true
+	mock.mu.Unlock()
+	stoppedBatch := call("browser_batch", map[string]any{
+		"snapshot": false,
+		"actions": []map[string]any{
+			{"action": "wait", "frame_id": "frame_1", "selector": ".never", "timeout_ms": 150},
+			{"action": "evaluate", "frame_id": "frame_1", "expression": "window.uploadDone"},
+		},
+	})
+	if stoppedBatch["ok"] != true || stoppedBatch["completed"] != false {
+		t.Fatalf("expected stopped batch, got %#v", stoppedBatch)
+	}
+	stopped := stoppedBatch["stopped"].(map[string]any)
+	if stopped["reason"] != "wait_timeout" || stopped["index"] != 0 {
+		t.Fatalf("expected wait_timeout at index 0, got %#v", stopped)
+	}
+	_ = time.Millisecond
 }

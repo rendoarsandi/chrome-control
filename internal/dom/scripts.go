@@ -499,3 +499,25 @@ const WaitForCheckJS = `function(cond) {
     (text_absent === undefined || !body.includes(text_absent)) &&
     (url === undefined || location.href.includes(url)) && ready;
 }`
+
+// QuerySelectorJS finds the first matching element in document or open shadow roots.
+const QuerySelectorJS = `function(selector) {
+  try {
+    let match = document.querySelector(selector);
+    if (!match) {
+      const roots = [document];
+      for (let i = 0; i < roots.length && !match; i++) {
+        for (const el of roots[i].querySelectorAll('*')) {
+          if (el.shadowRoot) {
+            match = el.shadowRoot.querySelector(selector);
+            if (match) break;
+            roots.push(el.shadowRoot);
+          }
+        }
+      }
+    }
+    return match || null;
+  } catch (e) {
+    throw new Error('INVALID_SELECTOR: ' + (e && e.message ? e.message : String(e)));
+  }
+}`

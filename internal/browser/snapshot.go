@@ -14,6 +14,7 @@ import (
 // SnapshotOptions configures BrowserController.Snapshot.
 type SnapshotOptions struct {
 	TabID        string
+	FrameID      string
 	MaxElements  int
 	MaxText      int
 	Mode         string // "dom", "aria", "both"
@@ -75,17 +76,21 @@ func (c *BrowserController) readFrameDOM(ctx context.Context, ps *PageState, fra
 	return nodesObjID, data, nil
 }
 
-func (c *BrowserController) readARIATree(ctx context.Context, ps *PageState, timeout time.Duration) (string, error) {
+func (c *BrowserController) readARIATree(ctx context.Context, ps *PageState, cdpFrameID string, timeout time.Duration) (string, error) {
 	actx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	c.mu.Lock()
 	cl := c.client
 	c.mu.Unlock()
 	_ = cl.Call(actx, ps.SessionID, "Accessibility.enable", nil, nil)
+	var params map[string]any
+	if cdpFrameID != "" {
+		params = map[string]any{"frameId": cdpFrameID}
+	}
 	var res struct {
 		Nodes []dom.AXNode `json:"nodes"`
 	}
-	if err := cl.Call(actx, ps.SessionID, "Accessibility.getFullAXTree", nil, &res); err != nil {
+	if err := cl.Call(actx, ps.SessionID, "Accessibility.getFullAXTree", params, &res); err != nil {
 		return "", err
 	}
 	return dom.FormatARIATree(res.Nodes), nil
@@ -131,10 +136,18 @@ func (c *BrowserController) Snapshot(ctx context.Context, opts SnapshotOptions) 
 	}
 
 	if opts.Mode == "aria" {
+		var ariaCDPFrameID string
+		if opts.FrameID != "" {
+			f, _, err := c.ResolveFrame(ps, opts.FrameID)
+			if err != nil {
+				return nil, err
+			}
+			ariaCDPFrameID = f.ID
+		}
 		c.ClearRefs()
 		snapshotID := fmt.Sprintf("snapshot_%s_%d", c.prefix, c.sequence.Add(1))
 		timeout := time.Duration(minInt(c.Config.ActionTimeout, 5000)) * time.Millisecond
-		rawAria, err := c.readARIATree(ctx, ps, timeout)
+		rawAria, err := c.readARIATree(ctx, ps, ariaCDPFrameID, timeout)
 		if err != nil {
 			if errors.Is(err, context.DeadlineExceeded) {
 				return nil, errs.New("SNAPSHOT_TIMEOUT", "The selected tab did not answer the accessibility snapshot request.", "Call browser_status with reconnect: true, then select the intended tab.", map[string]any{"tab_id": id})
@@ -161,6 +174,9 @@ func (c *BrowserController) Snapshot(ctx context.Context, opts SnapshotOptions) 
 			"frames":      []any{},
 			"elements":    []any{},
 		}
+		if opts.FrameID != "" {
+			out["frame_id"] = opts.FrameID
+		}
 		if len(rawAria) > opts.MaxText {
 			out["aria_truncated"] = true
 		}
@@ -182,6 +198,10 @@ func (c *BrowserController) Snapshot(ctx context.Context, opts SnapshotOptions) 
 	if len(opts.Roles) > 0 {
 		rolesVal = opts.Roles
 	}
+	var frameIDVal any
+	if opts.FrameID != "" {
+		frameIDVal = opts.FrameID
+	}
 	filterKeyBytes, _ := json.Marshal(map[string]any{
 		"viewport_only": opts.ViewportOnly,
 		"scope":         scopeVal,
@@ -189,6 +209,7 @@ func (c *BrowserController) Snapshot(ctx context.Context, opts SnapshotOptions) 
 		"roles":         rolesVal,
 		"include_bbox":  opts.IncludeBBox,
 		"format":        opts.Format,
+		"frame_id":      frameIDVal,
 	})
 	filterKey := string(filterKeyBytes)
 
@@ -199,12 +220,28 @@ func (c *BrowserController) Snapshot(ctx context.Context, opts SnapshotOptions) 
 		if len(pageFrames) == 0 {
 			pageFrames = []FrameInfo{{ID: ps.mainFrameID, URL: ps.currentURL()}}
 		}
-		maxFrames := len(pageFrames)
-		if maxFrames > 25 {
-			maxFrames = 25
+
+		var frameIndices []int
+		var ariaCDPFrameID string
+		if opts.FrameID != "" {
+			tf, tidx, err := c.ResolveFrame(ps, opts.FrameID)
+			if err != nil {
+				return nil, err
+			}
+			frameIndices = []int{tidx}
+			ariaCDPFrameID = tf.ID
+		} else {
+			maxFrames := len(pageFrames)
+			if maxFrames > 25 {
+				maxFrames = 25
+			}
+			frameIndices = make([]int, maxFrames)
+			for i := 0; i < maxFrames; i++ {
+				frameIndices[i] = i
+			}
 		}
 
-		framesOut := make([]map[string]any, 0, maxFrames)
+		framesOut := make([]map[string]any, 0, len(frameIndices))
 		warnings := make([]map[string]any, 0)
 		elements := make([]map[string]any, 0)
 		remainingElements := opts.MaxElements
@@ -216,17 +253,18 @@ func (c *BrowserController) Snapshot(ctx context.Context, opts SnapshotOptions) 
 		until := time.Now().Add(time.Duration(budgetMS) * time.Millisecond)
 		retry := false
 
-		for idx := 0; idx < maxFrames; idx++ {
+		for _, idx := range frameIndices {
 			frame := pageFrames[idx]
 			frameID := fmt.Sprintf("frame_%d", idx)
 			isMain := idx == 0
+			isPrimary := isMain || opts.FrameID != ""
 			rem := time.Until(until)
-			if rem <= 0 && !isMain {
+			if rem <= 0 && !isPrimary {
 				warnings = append(warnings, map[string]any{"message": "Snapshot time budget exhausted; remaining frames were skipped."})
 				break
 			}
 			frameTimeout := time.Duration(c.Config.ActionTimeout) * time.Millisecond
-			if !isMain {
+			if !isPrimary {
 				frameTimeout = 1500 * time.Millisecond
 			}
 			if rem > 0 && rem < frameTimeout {
@@ -246,11 +284,11 @@ func (c *BrowserController) Snapshot(ctx context.Context, opts SnapshotOptions) 
 				"includeBbox":  opts.IncludeBBox,
 			}, frameTimeout)
 			if err != nil {
-				if isMain && attempt == 0 && isContextDestroyedErr(err) {
+				if isPrimary && attempt == 0 && isContextDestroyedErr(err) {
 					retry = true
 					break
 				}
-				if isMain {
+				if isPrimary {
 					var ce *errs.ControlError
 					if errors.As(err, &ce) && ce.Code == "FRAME_TIMEOUT" {
 						return nil, errs.New("SNAPSHOT_TIMEOUT", "The selected tab did not answer the snapshot request.", "Call browser_status with reconnect: true, then select the intended tab. Keep Chrome foregrounded with the screen unlocked.", map[string]any{"tab_id": id})
@@ -351,7 +389,7 @@ func (c *BrowserController) Snapshot(ctx context.Context, opts SnapshotOptions) 
 				"message": fmt.Sprintf("No element matched scope selector %q.", opts.Scope),
 			})
 		}
-		if len(pageFrames) > 25 {
+		if opts.FrameID == "" && len(pageFrames) > 25 {
 			warnings = append(warnings, map[string]any{"message": "Only the first 25 frames were inspected."})
 		}
 
@@ -362,10 +400,13 @@ func (c *BrowserController) Snapshot(ctx context.Context, opts SnapshotOptions) 
 			"title":       title,
 			"frames":      framesOut,
 		}
+		if opts.FrameID != "" {
+			base["frame_id"] = opts.FrameID
+		}
 		if opts.Mode == "both" {
 			base["mode"] = "both"
 			ariaTimeout := time.Duration(minInt(c.Config.ActionTimeout, 3000)) * time.Millisecond
-			if rawAria, aerr := c.readARIATree(ctx, ps, ariaTimeout); aerr == nil {
+			if rawAria, aerr := c.readARIATree(ctx, ps, ariaCDPFrameID, ariaTimeout); aerr == nil {
 				base["aria_tree"] = truncateString(rawAria, opts.MaxText)
 				if len(rawAria) > opts.MaxText {
 					base["aria_truncated"] = true

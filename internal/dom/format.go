@@ -31,6 +31,14 @@ func FormatCompactElements(elements []map[string]any) string {
 		if ph, _ := el["placeholder"].(string); ph != "" {
 			parts = append(parts, "placeholder="+quoteJSON(truncateStr(ph, 80)))
 		}
+		if role == "file_input" {
+			if accept, _ := el["accept"].(string); accept != "" {
+				parts = append(parts, "accept="+quoteJSON(truncateStr(accept, 80)))
+			}
+			if mult, _ := el["multiple"].(bool); mult {
+				parts = append(parts, "multiple")
+			}
+		}
 		if checked, ok := el["checked"].(bool); ok {
 			if checked {
 				parts = append(parts, "checked")

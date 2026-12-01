@@ -32,6 +32,8 @@ type WaitCondition struct {
 type ActionArgs struct {
 	TabID        string
 	Ref          string
+	Selector     string
+	FrameID      string
 	SourceRef    string
 	TargetRef    string
 	Button       string
@@ -517,6 +519,12 @@ func (c *BrowserController) Action(ctx context.Context, name string, args Action
 			return nil, err
 		}
 		defer c.releaseObject(ps.SessionID, targetObjID)
+	} else if args.Selector != "" {
+		targetObjID, targetFrameID, err = c.ResolveSelector(ctx, ps, args.FrameID, args.Selector)
+		if err != nil {
+			return nil, err
+		}
+		defer c.releaseObject(ps.SessionID, targetObjID)
 	}
 
 	timeout := time.Duration(c.Config.ActionTimeout) * time.Millisecond
@@ -847,12 +855,8 @@ func (c *BrowserController) WaitFor(ctx context.Context, ps *PageState, cond *Wa
 	if hasDom {
 		frameID := ps.mainFrameID
 		if cond.FrameID != "" {
-			idx, err := strconv.Atoi(strings.TrimPrefix(cond.FrameID, "frame_"))
+			f, _, err := c.ResolveFrame(ps, cond.FrameID)
 			if err != nil {
-				return nil, errs.New("FRAME_UNAVAILABLE", "The wait frame no longer exists.", "Inspect page_info() and use a current frame_id.", nil)
-			}
-			f, ok := ps.frameByIndex(idx)
-			if !ok {
 				return nil, errs.New("FRAME_UNAVAILABLE", "The wait frame no longer exists.", "Inspect page_info() and use a current frame_id.", nil)
 			}
 			frameID = f.ID
@@ -1026,19 +1030,25 @@ func (c *BrowserController) Observe(ctx context.Context, ps *PageState, id strin
 
 // PlannedAction represents one step inside browser_batch.
 type PlannedAction struct {
-	Action     string   `json:"action"`
-	Ref        string   `json:"ref,omitempty"`
-	Button     string   `json:"button,omitempty"`
-	ClickCount int      `json:"click_count,omitempty"`
-	Modifiers  []string `json:"modifiers,omitempty"`
-	Text       string   `json:"text,omitempty"`
-	PressEnter bool     `json:"press_enter,omitempty"`
-	Slowly     bool     `json:"slowly,omitempty"`
-	Values     []string `json:"values,omitempty"`
-	Key        string   `json:"key,omitempty"`
+	Action       string         `json:"action"`
+	Ref          string         `json:"ref,omitempty"`
+	Selector     string         `json:"selector,omitempty"`
+	FrameID      string         `json:"frame_id,omitempty"`
+	Button       string         `json:"button,omitempty"`
+	ClickCount   int            `json:"click_count,omitempty"`
+	Modifiers    []string       `json:"modifiers,omitempty"`
+	Text         string         `json:"text,omitempty"`
+	PressEnter   bool           `json:"press_enter,omitempty"`
+	Slowly       bool           `json:"slowly,omitempty"`
+	Values       []string       `json:"values,omitempty"`
+	Key          string         `json:"key,omitempty"`
+	Paths        []string       `json:"paths,omitempty"`
+	Expression   string         `json:"expression,omitempty"`
+	WaitFor      *WaitCondition `json:"wait_for,omitempty"`
+	Milliseconds int            `json:"milliseconds,omitempty"`
 }
 
-// Batch executes up to 10 known actions from one snapshot, verifying node identity before each step.
+// Batch executes up to 10 known actions from one snapshot (or selector/wait/evaluate steps), verifying ref node identity before each step.
 func (c *BrowserController) Batch(ctx context.Context, tabID string, actions []PlannedAction, waitFor *WaitCondition, includeSnapshot bool) (map[string]any, error) {
 	ps, id, err := c.Page(ctx, tabID, false)
 	if err != nil {
@@ -1111,6 +1121,20 @@ func (c *BrowserController) Batch(ctx context.Context, tabID string, actions []P
 	results := make([]map[string]any, 0, len(actions))
 	var stopped map[string]any
 
+	recordActionErr := func(i int, err error) {
+		st := map[string]any{
+			"index":  i,
+			"reason": "action_error",
+			"error":  errs.Describe(err),
+		}
+		c.mu.Lock()
+		if mhe, _ := c.Outcome["may_have_executed"].(bool); mhe {
+			st["may_have_executed"] = true
+		}
+		c.mu.Unlock()
+		stopped = st
+	}
+
 	for i, act := range actions {
 		if err := c.assertActive(); err != nil {
 			return nil, err
@@ -1119,7 +1143,7 @@ func (c *BrowserController) Batch(ctx context.Context, tabID string, actions []P
 		hasDlg := ps.dialog != nil
 		hasChooser := ps.fileChooser != nil
 		ps.mu.Unlock()
-		if navigated.Load() || hasDlg || hasChooser {
+		if navigated.Load() || hasDlg || (hasChooser && act.Action != "upload") {
 			reason := "page_changed"
 			if hasDlg {
 				reason = "dialog_open"
@@ -1174,33 +1198,122 @@ func (c *BrowserController) Batch(ctx context.Context, tabID string, actions []P
 		if rem := time.Until(until); rem < stepTimeout {
 			stepTimeout = rem
 		}
-		aArgs := ActionArgs{
-			TabID:      id,
-			Ref:        act.Ref,
-			Button:     act.Button,
-			ClickCount: act.ClickCount,
-			Modifiers:  act.Modifiers,
-			Text:       act.Text,
-			PressEnter: act.PressEnter,
-			Slowly:     act.Slowly,
-			Values:     act.Values,
-			Key:        act.Key,
+
+		switch act.Action {
+		case "wait":
+			if act.WaitFor != nil {
+				wres, err := c.WaitFor(ctx, ps, act.WaitFor, id)
+				if err != nil {
+					recordActionErr(i, err)
+					break
+				}
+				if matched, _ := wres["matched"].(bool); !matched {
+					stopped = map[string]any{"index": i, "reason": "wait_timeout", "wait": wres}
+					break
+				}
+				results = append(results, map[string]any{"index": i, "action": "wait", "executed": true, "wait": wres})
+			} else {
+				if act.Milliseconds > 0 {
+					dur := time.Duration(act.Milliseconds) * time.Millisecond
+					if rem := time.Until(until); rem < dur {
+						dur = rem
+					}
+					if dur > 0 {
+						select {
+						case <-ctx.Done():
+							return nil, ctx.Err()
+						case <-time.After(dur):
+						}
+					}
+				}
+				results = append(results, map[string]any{"index": i, "action": "wait", "executed": true})
+			}
+
+		case "evaluate":
+			stepCtx, cancel := context.WithTimeout(ctx, stepTimeout)
+			evalOut, err := c.performEvaluate(stepCtx, ps, id, act.FrameID, act.Expression)
+			cancel()
+			if err != nil {
+				recordActionErr(i, err)
+				break
+			}
+			stepRes := map[string]any{"index": i, "action": "evaluate", "executed": true}
+			for _, k := range []string{"result", "result_text", "truncated"} {
+				if v, ok := evalOut[k]; ok {
+					stepRes[k] = v
+				}
+			}
+			results = append(results, stepRes)
+
+		case "upload":
+			stepCtx, cancel := context.WithTimeout(ctx, stepTimeout)
+			objID := t.objID
+			ownObj := false
+			if objID == "" {
+				if act.Selector != "" {
+					objID, _, err = c.ResolveSelector(stepCtx, ps, act.FrameID, act.Selector)
+				} else {
+					objID, err = c.resolveUploadChooser(stepCtx, ps)
+				}
+				if err != nil {
+					cancel()
+					recordActionErr(i, err)
+					break
+				}
+				ownObj = true
+			}
+			metaFiles, err := c.performUpload(stepCtx, ps, id, objID, act.Paths)
+			cancel()
+			if ownObj {
+				c.releaseObject(ps.SessionID, objID)
+			}
+			if err != nil {
+				recordActionErr(i, err)
+				break
+			}
+			results = append(results, map[string]any{"index": i, "action": "upload", "executed": true, "files": metaFiles})
+
+		default:
+			objID, frameID := t.objID, t.frameID
+			ownObj := false
+			if objID == "" && act.Selector != "" {
+				stepCtx, cancel := context.WithTimeout(ctx, stepTimeout)
+				objID, frameID, err = c.ResolveSelector(stepCtx, ps, act.FrameID, act.Selector)
+				cancel()
+				if err != nil {
+					recordActionErr(i, err)
+					break
+				}
+				ownObj = true
+			}
+			aArgs := ActionArgs{
+				TabID:      id,
+				Ref:        act.Ref,
+				Selector:   act.Selector,
+				FrameID:    act.FrameID,
+				Button:     act.Button,
+				ClickCount: act.ClickCount,
+				Modifiers:  act.Modifiers,
+				Text:       act.Text,
+				PressEnter: act.PressEnter,
+				Slowly:     act.Slowly,
+				Values:     act.Values,
+				Key:        act.Key,
+			}
+			err = c.perform(ctx, ps, id, act.Action, aArgs, objID, frameID, stepTimeout)
+			if ownObj {
+				c.releaseObject(ps.SessionID, objID)
+			}
+			if err != nil {
+				recordActionErr(i, err)
+				break
+			}
+			results = append(results, map[string]any{"index": i, "action": act.Action, "executed": true})
 		}
-		if err := c.perform(ctx, ps, id, act.Action, aArgs, t.objID, t.frameID, stepTimeout); err != nil {
-			st := map[string]any{
-				"index":  i,
-				"reason": "action_error",
-				"error":  errs.Describe(err),
-			}
-			c.mu.Lock()
-			if mhe, _ := c.Outcome["may_have_executed"].(bool); mhe {
-				st["may_have_executed"] = true
-			}
-			c.mu.Unlock()
-			stopped = st
+
+		if stopped != nil {
 			break
 		}
-		results = append(results, map[string]any{"index": i, "action": act.Action, "executed": true})
 		c.mu.Lock()
 		c.Outcome = map[string]any{
 			"action":   "batch",
@@ -1209,7 +1322,7 @@ func (c *BrowserController) Batch(ctx context.Context, tabID string, actions []P
 			"results":  append([]map[string]any(nil), results...),
 		}
 		c.mu.Unlock()
-		if i < len(actions)-1 {
+		if i < len(actions)-1 && act.Action != "wait" && act.Action != "evaluate" {
 			time.Sleep(100 * time.Millisecond)
 		}
 	}

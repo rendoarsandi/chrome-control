@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
 
@@ -36,49 +35,42 @@ var uploadMimeTypes = map[string]string{
 	".mp4": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime",
 }
 
-// Upload attaches local host files to a file_input ref or intercepted file chooser via DataTransfer.
-func (c *BrowserController) Upload(ctx context.Context, tabID, ref string, paths []string, waitFor *WaitCondition, includeSnapshot bool) (map[string]any, error) {
-	ps, id, err := c.Page(ctx, tabID, false)
-	if err != nil {
-		return nil, err
-	}
-	if dlg := ps.getDialog(); dlg != nil {
-		return nil, errs.New("DIALOG_OPEN", "A JavaScript dialog is blocking this tab.", "Call browser_handle_dialog.", map[string]any{"dialog": dlg})
-	}
+// UploadOptions configures BrowserController.Upload.
+type UploadOptions struct {
+	TabID           string
+	Ref             string
+	Selector        string
+	FrameID         string
+	Paths           []string
+	WaitFor         *WaitCondition
+	IncludeSnapshot bool
+}
 
+func (c *BrowserController) resolveUploadChooser(ctx context.Context, ps *PageState) (string, error) {
 	ps.mu.Lock()
 	chooser := ps.fileChooser
 	ps.mu.Unlock()
-
-	var targetObjID string
-	if ref != "" {
-		targetObjID, _, err = c.ResolveRef(ctx, ref, ps)
-		if err != nil {
-			return nil, err
-		}
-		defer c.releaseObject(ps.SessionID, targetObjID)
-	} else {
-		if chooser == nil {
-			return nil, errs.New("FILE_INPUT_REQUIRED", "No file input reference or intercepted file chooser is available.", "Use a file_input ref from browser_snapshot or click Browse files, then call browser_upload.", nil)
-		}
-		c.mu.Lock()
-		cl := c.client
-		c.mu.Unlock()
-		var resolved struct {
-			Object struct {
-				ObjectID string `json:"objectId"`
-			} `json:"object"`
-		}
-		if err := cl.Call(ctx, ps.SessionID, "DOM.resolveNode", map[string]any{
-			"backendNodeId": chooser.BackendNodeID,
-			"objectGroup":   "chrome-control-target",
-		}, &resolved); err != nil || resolved.Object.ObjectID == "" {
-			return nil, errs.New("FILE_INPUT_REQUIRED", "The intercepted file input is no longer available.", "Click Browse files again or use a file_input ref from browser_snapshot.", nil)
-		}
-		targetObjID = resolved.Object.ObjectID
-		defer c.releaseObject(ps.SessionID, targetObjID)
+	if chooser == nil {
+		return "", errs.New("FILE_INPUT_REQUIRED", "No file input reference, selector, or intercepted file chooser is available.", "Use a file_input ref from browser_snapshot, pass selector/frame_id, or click Browse files, then call browser_upload.", nil)
 	}
+	c.mu.Lock()
+	cl := c.client
+	c.mu.Unlock()
+	var resolved struct {
+		Object struct {
+			ObjectID string `json:"objectId"`
+		} `json:"object"`
+	}
+	if err := cl.Call(ctx, ps.SessionID, "DOM.resolveNode", map[string]any{
+		"backendNodeId": chooser.BackendNodeID,
+		"objectGroup":   "chrome-control-target",
+	}, &resolved); err != nil || resolved.Object.ObjectID == "" {
+		return "", errs.New("FILE_INPUT_REQUIRED", "The intercepted file input is no longer available.", "Click Browse files again, pass selector/frame_id, or use a file_input ref from browser_snapshot.", nil)
+	}
+	return resolved.Object.ObjectID, nil
+}
 
+func (c *BrowserController) performUpload(ctx context.Context, ps *PageState, id, targetObjID string, paths []string) ([]map[string]any, error) {
 	rawCheck, _, err := c.callOnObject(ctx, ps.SessionID, targetObjID, `function() {
 		return { file: this.tagName === 'INPUT' && this.type === 'file', multiple: Boolean(this.multiple), attached: Boolean(this.isConnected) };
 	}`, nil, true, false, "")
@@ -91,7 +83,7 @@ func (c *BrowserController) Upload(ctx context.Context, tabID, ref string, paths
 		Attached bool `json:"attached"`
 	}
 	if err := json.Unmarshal(rawCheck, &chk); err != nil || !chk.File || !chk.Attached {
-		return nil, errs.New("FILE_INPUT_REQUIRED", "The upload target is not a connected file input.", "Inspect a fresh snapshot and choose the correct file_input ref.", nil)
+		return nil, errs.New("FILE_INPUT_REQUIRED", "The upload target is not a connected file input.", "Inspect a fresh snapshot and choose the correct file_input ref or CSS selector.", nil)
 	}
 	if len(paths) > 1 && !chk.Multiple {
 		return nil, errs.New("FILE_COUNT_INVALID", "This input accepts only one file.", "Provide one file path for this upload control.", nil)
@@ -151,13 +143,49 @@ func (c *BrowserController) Upload(ctx context.Context, tabID, ref string, paths
 	ps.mu.Lock()
 	ps.fileChooser = nil
 	ps.mu.Unlock()
+	return metaFiles, nil
+}
+
+// Upload attaches local host files to a file_input ref, CSS selector, or intercepted file chooser via DataTransfer.
+func (c *BrowserController) Upload(ctx context.Context, opts UploadOptions) (map[string]any, error) {
+	ps, id, err := c.Page(ctx, opts.TabID, false)
+	if err != nil {
+		return nil, err
+	}
+	if dlg := ps.getDialog(); dlg != nil {
+		return nil, errs.New("DIALOG_OPEN", "A JavaScript dialog is blocking this tab.", "Call browser_handle_dialog.", map[string]any{"dialog": dlg})
+	}
+
+	var targetObjID string
+	if opts.Ref != "" {
+		targetObjID, _, err = c.ResolveRef(ctx, opts.Ref, ps)
+		if err != nil {
+			return nil, err
+		}
+	} else if opts.Selector != "" {
+		targetObjID, _, err = c.ResolveSelector(ctx, ps, opts.FrameID, opts.Selector)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		targetObjID, err = c.resolveUploadChooser(ctx, ps)
+		if err != nil {
+			return nil, err
+		}
+	}
+	defer c.releaseObject(ps.SessionID, targetObjID)
+
+	metaFiles, err := c.performUpload(ctx, ps, id, targetObjID, opts.Paths)
+	if err != nil {
+		return nil, err
+	}
 	c.ClearRefs()
 
 	return c.Observe(ctx, ps, id, map[string]any{
 		"action":   "upload",
 		"executed": true,
 		"files":    metaFiles,
-	}, waitFor, false, includeSnapshot, ObserveMeta{})
+	}, opts.WaitFor, false, opts.IncludeSnapshot, ObserveMeta{})
 }
 
 // ScreenshotOptions configures BrowserController.Screenshot.
@@ -1055,28 +1083,15 @@ func (c *BrowserController) Cookies(ctx context.Context, args CookieArgs) (map[s
 	}
 }
 
-// Evaluate runs a JavaScript expression in the main frame or specified frame_id.
-func (c *BrowserController) Evaluate(ctx context.Context, tabID, frameID, expression string, includeSnapshot bool) (map[string]any, error) {
-	ps, id, err := c.Page(ctx, tabID, false)
+func (c *BrowserController) performEvaluate(ctx context.Context, ps *PageState, id, frameID, expression string) (map[string]any, error) {
+	f, _, err := c.ResolveFrame(ps, frameID)
 	if err != nil {
-		return nil, err
+		return nil, errs.New("FRAME_UNAVAILABLE", "This frame is no longer available.", "Inspect a fresh snapshot and choose a current frame_id.", nil)
 	}
-	targetFrameID := ps.mainFrameID
-	if frameID != "" {
-		idx, err := strconv.Atoi(strings.TrimPrefix(frameID, "frame_"))
-		if err != nil {
-			return nil, errs.New("FRAME_UNAVAILABLE", "This frame is no longer available.", "Inspect a fresh snapshot and choose a current frame_id.", nil)
-		}
-		f, ok := ps.frameByIndex(idx)
-		if !ok {
-			return nil, errs.New("FRAME_UNAVAILABLE", "This frame is no longer available.", "Inspect a fresh snapshot and choose a current frame_id.", nil)
-		}
-		targetFrameID = f.ID
-	}
+	targetFrameID := f.ID
 	if dlg := ps.getDialog(); dlg != nil {
 		return nil, errs.New("DIALOG_OPEN", "A JavaScript dialog is blocking evaluation.", "Call browser_handle_dialog.", map[string]any{"dialog": dlg})
 	}
-	c.ClearRefs()
 	if err := c.NoteInput("evaluate", id); err != nil {
 		return nil, err
 	}
@@ -1099,6 +1114,23 @@ func (c *BrowserController) Evaluate(ctx context.Context, tabID, frameID, expres
 	} else {
 		out["result"] = resultVal
 	}
+	return out, nil
+}
+
+// Evaluate runs a JavaScript expression in the main frame or specified frame_id.
+func (c *BrowserController) Evaluate(ctx context.Context, tabID, frameID, expression string, includeSnapshot bool) (map[string]any, error) {
+	ps, id, err := c.Page(ctx, tabID, false)
+	if err != nil {
+		return nil, err
+	}
+	out, err := c.performEvaluate(ctx, ps, id, frameID, expression)
+	if err != nil {
+		if mhe, _ := c.CopyOutcome()["may_have_executed"].(bool); mhe {
+			c.ClearRefs()
+		}
+		return nil, err
+	}
+	c.ClearRefs()
 	if !includeSnapshot {
 		out["refs_invalidated"] = true
 		return out, nil
