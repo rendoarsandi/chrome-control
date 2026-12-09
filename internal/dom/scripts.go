@@ -485,10 +485,26 @@ const WaitForCheckJS = `function(cond) {
     }
     return parts.join('\n');
   };
+  const queryShadow = (sel) => {
+    let match = document.querySelector(sel);
+    if (!match) {
+      const roots = [document];
+      for (let i = 0; i < roots.length && !match; i++) {
+        for (const el of roots[i].querySelectorAll('*')) {
+          if (el.shadowRoot) {
+            match = el.shadowRoot.querySelector(sel);
+            if (match) break;
+            roots.push(el.shadowRoot);
+          }
+        }
+      }
+    }
+    return match || null;
+  };
   const body = (text !== undefined || text_absent !== undefined) ? collectText() : '';
   let ready = true;
   if (selector) {
-    const node = document.querySelector(selector);
+    const node = queryShadow(selector);
     const box = node?.getBoundingClientRect();
     const visible = !!(node && box.width && box.height &&
       (node.checkVisibility ? node.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) : getComputedStyle(node).display !== 'none'));

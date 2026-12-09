@@ -159,6 +159,7 @@ func (c *BrowserController) frameViewportOffset(ctx context.Context, ps *PageSta
 	curX, curY := localX, localY
 
 	for curID != "" && curID != ps.mainFrameID {
+		_ = c.ensureDOMEnabled(ctx, ps)
 		var owner struct {
 			BackendNodeID int `json:"backendNodeId"`
 		}
@@ -492,6 +493,9 @@ func (c *BrowserController) Action(ctx context.Context, name string, args Action
 	if dlg := ps.getDialog(); dlg != nil {
 		return nil, errs.New("DIALOG_OPEN", "A JavaScript dialog is blocking this tab.", "Call browser_handle_dialog to accept or dismiss it.", map[string]any{"dialog": dlg})
 	}
+	if ps.isCrashed() && name != "navigate" && name != "reload" && name != "back" && name != "forward" {
+		return nil, targetCrashedError(id)
+	}
 
 	c.mu.Lock()
 	beforeTabIDs := make(map[string]bool, len(c.tabInfo))
@@ -541,6 +545,9 @@ func (c *BrowserController) Action(ctx context.Context, name string, args Action
 				"dialog":            dlg,
 			})
 		}
+		if ps.isCrashed() {
+			return nil, targetCrashedError(id)
+		}
 		return nil, err
 	}
 	if name != "wait" {
@@ -551,12 +558,33 @@ func (c *BrowserController) Action(ctx context.Context, name string, args Action
 		c.ClearRefs()
 	}
 
-	return c.Observe(ctx, ps, id, map[string]any{"action": name, "executed": true}, args.WaitFor, name == "wait", includeSnapshot, ObserveMeta{
+	res, err := c.Observe(ctx, ps, id, map[string]any{"action": name, "executed": true}, args.WaitFor, name == "wait", includeSnapshot, ObserveMeta{
 		BeforeTabIDs:    beforeTabIDs,
 		BeforeDownloads: beforeDownloads,
 		HasDownloads:    true,
 		PrevSnapshot:    prevSnapshot,
 	})
+	if err != nil {
+		return nil, err
+	}
+	if name == "navigate" && isWebHTTPURL(args.URL) {
+		finalURL := ps.currentURL()
+		if finalURL == "" || strings.EqualFold(finalURL, "about:blank") {
+			res["redirect_warning"] = map[string]any{
+				"code":          "UNEXPECTED_ABOUT_BLANK",
+				"requested_url": args.URL,
+				"current_url":   finalURL,
+				"message":       "The page redirected to about:blank after navigation. This commonly happens when a website's anti-DevTools script detects remote control or closes the page.",
+				"recovery":      "Open the URL manually in Chrome without console_messages enabled, or check whether the site blocks DevTools sessions.",
+			}
+		}
+	}
+	return res, nil
+}
+
+func isWebHTTPURL(raw string) bool {
+	low := strings.ToLower(strings.TrimSpace(raw))
+	return strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://")
 }
 
 func (c *BrowserController) perform(ctx context.Context, ps *PageState, id, name string, args ActionArgs, targetObjID, targetFrameID string, timeout time.Duration) error {
@@ -853,27 +881,33 @@ func (c *BrowserController) WaitFor(ctx context.Context, ps *PageState, cond *Wa
 
 	hasDom := cond.Text != nil || cond.TextAbsent != nil || cond.URL != nil || cond.Selector != nil
 	if hasDom {
-		frameID := ps.mainFrameID
 		if cond.FrameID != "" {
-			f, _, err := c.ResolveFrame(ps, cond.FrameID)
-			if err != nil {
+			if !strings.HasPrefix(cond.FrameID, "frame_") {
 				return nil, errs.New("FRAME_UNAVAILABLE", "The wait frame no longer exists.", "Inspect page_info() and use a current frame_id.", nil)
 			}
-			frameID = f.ID
+			if idx, err := strconv.Atoi(strings.TrimPrefix(cond.FrameID, "frame_")); err != nil || idx < 0 {
+				return nil, errs.New("FRAME_UNAVAILABLE", "The wait frame no longer exists.", "Inspect page_info() and use a current frame_id.", nil)
+			}
 		}
 		condJSON, _ := json.Marshal(cond)
 		expr := "(" + dom.WaitForCheckJS + ")(" + string(condJSON) + ")"
 
+		// Re-resolve frame_id on each poll so replacing an iframe DOM node mid-wait does not pin to a stale CDP frame ID.
+		everResolved := cond.FrameID == ""
 		matched := false
 		for {
-			tctx, cancel := context.WithTimeout(ctx, 1000*time.Millisecond)
-			raw, _, err := c.evalInFrame(tctx, ps, frameID, expr, true, false, "")
-			cancel()
-			if err == nil {
-				var ok bool
-				if json.Unmarshal(raw, &ok) == nil && ok {
-					matched = true
-					break
+			f, _, rerr := c.ResolveFrame(ps, cond.FrameID)
+			if rerr == nil {
+				everResolved = true
+				tctx, cancel := context.WithTimeout(ctx, 1000*time.Millisecond)
+				raw, _, err := c.evalInFrame(tctx, ps, f.ID, expr, true, false, "")
+				cancel()
+				if err == nil {
+					var ok bool
+					if json.Unmarshal(raw, &ok) == nil && ok {
+						matched = true
+						break
+					}
 				}
 			}
 			if !time.Now().Before(deadline) {
@@ -889,6 +923,9 @@ func (c *BrowserController) WaitFor(ctx context.Context, ps *PageState, cond *Wa
 			return nil, err
 		}
 		if !matched {
+			if !everResolved {
+				return nil, errs.New("FRAME_UNAVAILABLE", "The wait frame no longer exists.", "Inspect page_info() and use a current frame_id.", nil)
+			}
 			return map[string]any{
 				"matched":    false,
 				"timeout_ms": timeoutMS,
@@ -1010,7 +1047,7 @@ func (c *BrowserController) Observe(ctx context.Context, ps *PageState, id strin
 		return output, nil
 	}
 
-	snap, err := c.Snapshot(ctx, SnapshotOptions{TabID: id})
+	snap, err := c.Snapshot(ctx, SnapshotOptions{TabID: id, MaxText: 2000})
 	if err != nil {
 		output["observation_error"] = errs.Describe(err)
 		output["recovery"] = "Inspect the page before repeating any completed actions."
@@ -1023,6 +1060,7 @@ func (c *BrowserController) Observe(ctx context.Context, ps *PageState, id strin
 		if changes := dom.DiffSnapshots(meta.PrevSnapshot, currFull); changes != nil {
 			output["changes"] = changes
 		}
+		snap = dom.ElideUnchangedFrameText(meta.PrevSnapshot, snap)
 	}
 	output["snapshot"] = snap
 	return output, nil

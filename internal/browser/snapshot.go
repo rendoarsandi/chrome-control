@@ -99,21 +99,28 @@ func (c *BrowserController) readARIATree(ctx context.Context, ps *PageState, cdp
 // Snapshot inspects the page DOM and/or accessibility tree, retaining actual DOM nodes for refs.
 func (c *BrowserController) Snapshot(ctx context.Context, opts SnapshotOptions) (map[string]any, error) {
 	if opts.MaxElements <= 0 {
-		opts.MaxElements = 160
+		opts.MaxElements = 80
 	}
 	if opts.MaxText <= 0 {
-		opts.MaxText = 12000
+		opts.MaxText = 4000
 	}
 	if opts.Mode == "" {
 		opts.Mode = "dom"
 	}
 	if opts.Format == "" {
-		opts.Format = "json"
+		if c.Config.SnapshotFormat != "" {
+			opts.Format = c.Config.SnapshotFormat
+		} else {
+			opts.Format = "compact"
+		}
 	}
 
 	ps, id, err := c.Page(ctx, opts.TabID, false)
 	if err != nil {
 		return nil, err
+	}
+	if ps.isCrashed() {
+		return nil, targetCrashedError(id)
 	}
 	c.mu.Lock()
 	c.snapshotCount++
@@ -360,14 +367,21 @@ func (c *BrowserController) Snapshot(ctx context.Context, opts SnapshotOptions) 
 			})
 			c.mu.Unlock()
 
-			framesOut = append(framesOut, map[string]any{
-				"frame_id":           frameID,
-				"url":                frame.URL,
-				"name":               frame.Name,
-				"text":               data.Text,
-				"text_truncated":     data.TextTruncated,
-				"elements_truncated": data.ElementsTruncated,
-			})
+			frameRec := map[string]any{
+				"frame_id": frameID,
+				"url":      frame.URL,
+				"text":     data.Text,
+			}
+			if frame.Name != "" {
+				frameRec["name"] = frame.Name
+			}
+			if data.TextTruncated {
+				frameRec["text_truncated"] = true
+			}
+			if data.ElementsTruncated {
+				frameRec["elements_truncated"] = true
+			}
+			framesOut = append(framesOut, frameRec)
 			remainingElements -= len(data.Elements)
 			if remainingElements < 0 {
 				remainingElements = 0

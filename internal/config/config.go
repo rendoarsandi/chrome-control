@@ -17,6 +17,7 @@ type Config struct {
 	Package        string
 	Socket         string
 	ToolMode       string
+	SnapshotFormat string
 	HelperFiles    []string
 	FlowDir        string
 	ActionTimeout  int // milliseconds
@@ -73,6 +74,14 @@ func ReadConfig(lookup func(string) (string, bool)) (Config, error) {
 		toolMode = v
 	}
 
+	snapshotFormat := "compact"
+	if v, ok := get("CHROME_SNAPSHOT_FORMAT"); ok {
+		if v != "compact" && v != "json" {
+			return Config{}, fmt.Errorf("CHROME_SNAPSHOT_FORMAT must be compact or json.")
+		}
+		snapshotFormat = v
+	}
+
 	var helperFiles []string
 	if raw, ok := get("CHROME_HELPER_FILES"); ok {
 		if err := json.Unmarshal([]byte(raw), &helperFiles); err != nil {
@@ -117,6 +126,7 @@ func ReadConfig(lookup func(string) (string, bool)) (Config, error) {
 		Package:        pkg,
 		Socket:         socket,
 		ToolMode:       toolMode,
+		SnapshotFormat: snapshotFormat,
 		HelperFiles:    helperFiles,
 		FlowDir:        flowDir,
 		ActionTimeout:  actionTimeout,

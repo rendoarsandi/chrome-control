@@ -118,6 +118,94 @@ func FormatCompactElements(elements []map[string]any) string {
 	return strings.Join(lines, "\n")
 }
 
+// CompactSnapshot converts a full JSON snapshot map into its compact text representation.
+// If the snapshot is already compact or has no elements list, it is returned as-is.
+func CompactSnapshot(snap map[string]any) map[string]any {
+	if snap == nil {
+		return nil
+	}
+	if snap["format"] == "compact" {
+		return snap
+	}
+	els := asMapSlice(snap["elements"])
+	if els == nil {
+		return snap
+	}
+	out := make(map[string]any, len(snap)+2)
+	for k, v := range snap {
+		if k == "elements" || k == "reference_help" {
+			continue
+		}
+		out[k] = v
+	}
+	out["format"] = "compact"
+	out["element_count"] = len(els)
+	out["elements_text"] = FormatCompactElements(els)
+	return out
+}
+
+// ElideUnchangedFrameText returns a copy of current whose frames omit "text" (marking
+// "text_unchanged": true instead) whenever the tab and URL match previous and the frame's
+// text is identical to the previous snapshot. Neither input map is mutated.
+func ElideUnchangedFrameText(previous, current map[string]any) map[string]any {
+	if previous == nil || current == nil {
+		return current
+	}
+	if previous["tab_id"] != current["tab_id"] || previous["url"] != current["url"] {
+		return current
+	}
+	prevFrames := asMapSlice(previous["frames"])
+	currFrames := asMapSlice(current["frames"])
+	if len(prevFrames) == 0 || len(currFrames) == 0 {
+		return current
+	}
+	type frameKey struct {
+		id  string
+		url string
+	}
+	prevText := make(map[frameKey]string, len(prevFrames))
+	for _, f := range prevFrames {
+		fid, _ := f["frame_id"].(string)
+		furl, _ := f["url"].(string)
+		if txt, ok := f["text"].(string); ok && txt != "" {
+			prevText[frameKey{id: fid, url: furl}] = txt
+		}
+	}
+	if len(prevText) == 0 {
+		return current
+	}
+	changedAny := false
+	newFrames := make([]map[string]any, len(currFrames))
+	for i, f := range currFrames {
+		fid, _ := f["frame_id"].(string)
+		furl, _ := f["url"].(string)
+		txt, _ := f["text"].(string)
+		if txt != "" && prevText[frameKey{id: fid, url: furl}] == txt {
+			changedAny = true
+			cloned := make(map[string]any, len(f))
+			for k, v := range f {
+				if k == "text" || k == "text_truncated" {
+					continue
+				}
+				cloned[k] = v
+			}
+			cloned["text_unchanged"] = true
+			newFrames[i] = cloned
+		} else {
+			newFrames[i] = f
+		}
+	}
+	if !changedAny {
+		return current
+	}
+	out := make(map[string]any, len(current))
+	for k, v := range current {
+		out[k] = v
+	}
+	out["frames"] = newFrames
+	return out
+}
+
 // DiffSnapshots computes a concise diff summary between two full snapshots of the same tab.
 func DiffSnapshots(previous, current map[string]any) map[string]any {
 	if previous == nil || current == nil {

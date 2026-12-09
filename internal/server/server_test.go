@@ -17,6 +17,7 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/rendoarsandi/chrome-control/internal/browser"
 	"github.com/rendoarsandi/chrome-control/internal/config"
+	"github.com/rendoarsandi/chrome-control/internal/errs"
 )
 
 type mockCDP struct {
@@ -37,11 +38,13 @@ type mockCDP struct {
 	coveredTarget    bool
 	challengeMode    bool
 	spawnPopupOnClk  bool
-	multiFrame       bool
-	waitUnmatched    bool
-	dropGetTargets   int
-	navHistoryIdx    int
-	downloadDir      string
+	multiFrame         bool
+	waitUnmatched      bool
+	waitMatchContextID int
+	dropGetTargets     int
+	navHistoryIdx        int
+	redirectToAboutBlank bool
+	downloadDir          string
 	wsConn           *websocket.Conn
 }
 
@@ -203,6 +206,38 @@ func (m *mockCDP) handleCDP(conn *websocket.Conn, sessionID, method string, para
 	case "DOM.resolveNode":
 		return map[string]any{"object": map[string]any{"objectId": "OBJ_FRAME_HOST"}}, true
 
+	case "Page.createIsolatedWorld":
+		fid, _ := params["frameId"].(string)
+		cid := 1
+		switch fid {
+		case "F_MAIN":
+			cid = 1
+		case "F_CHILD":
+			cid = 2
+		case "F_CHILD_2":
+			cid = 3
+		default:
+			cid = 10
+		}
+		return map[string]any{"executionContextId": cid}, true
+
+	case "Page.navigate":
+		targetURL, _ := params["url"].(string)
+		finalURL := targetURL
+		if m.redirectToAboutBlank {
+			finalURL = "about:blank"
+		}
+		if sessionID != "" {
+			emitSync(sessionID, "Page.frameNavigated", map[string]any{
+				"frame": map[string]any{
+					"id":   "F_MAIN",
+					"url":  finalURL,
+					"name": "",
+				},
+			})
+		}
+		return map[string]any{"frameId": "F_MAIN"}, true
+
 	case "Page.getNavigationHistory":
 		return map[string]any{
 			"currentIndex": m.navHistoryIdx,
@@ -261,6 +296,10 @@ func (m *mockCDP) handleCDP(conn *websocket.Conn, sessionID, method string, para
 			return map[string]any{"result": map[string]any{"type": "object", "objectId": "OBJ_SEL_NODE"}}, true
 		}
 		if strings.Contains(expr, "text_absent") {
+			if m.waitMatchContextID > 0 {
+				cid, _ := params["contextId"].(float64)
+				return map[string]any{"result": map[string]any{"type": "boolean", "value": int(cid) == m.waitMatchContextID}}, true
+			}
 			return map[string]any{"result": map[string]any{"type": "boolean", "value": !m.waitUnmatched}}, true
 		}
 		if strings.Contains(expr, "chrome-control.observation") {
@@ -517,7 +556,7 @@ func TestMCPStdioAndEndToEndTools(t *testing.T) {
 	mock.mu.Unlock()
 
 	// 4. Click with covered_by error
-	fullSnap := call("browser_snapshot", nil)
+	fullSnap := call("browser_snapshot", map[string]any{"format": "json"})
 	els := fullSnap["elements"].([]map[string]any)
 	emailRef := els[0]["ref"].(string)
 	btnRef := els[1]["ref"].(string)
@@ -535,7 +574,7 @@ func TestMCPStdioAndEndToEndTools(t *testing.T) {
 	mock.mu.Unlock()
 
 	// 5. Click with modifiers + popup detection
-	fullSnap = call("browser_snapshot", nil)
+	fullSnap = call("browser_snapshot", map[string]any{"format": "json"})
 	els = fullSnap["elements"].([]map[string]any)
 	btnRef = els[1]["ref"].(string)
 	clk := call("browser_click", map[string]any{"ref": btnRef, "button": "right", "click_count": 2, "modifiers": []string{"Shift"}})
@@ -544,7 +583,7 @@ func TestMCPStdioAndEndToEndTools(t *testing.T) {
 	}
 
 	// 6. Fill slowly + press_enter, hover, drag, forward, reload
-	fullSnap = call("browser_snapshot", nil)
+	fullSnap = call("browser_snapshot", map[string]any{"format": "json"})
 	els = fullSnap["elements"].([]map[string]any)
 	emailRef = els[0]["ref"].(string)
 	btnRef = els[1]["ref"].(string)
@@ -552,12 +591,12 @@ func TestMCPStdioAndEndToEndTools(t *testing.T) {
 	if fillRes["ok"] != true || strings.Join(mock.insertedText, "") != "go" {
 		t.Fatalf("fill slowly failed: %#v inserted=%v", fillRes, mock.insertedText)
 	}
-	fullSnap = call("browser_snapshot", nil)
+	fullSnap = call("browser_snapshot", map[string]any{"format": "json"})
 	els = fullSnap["elements"].([]map[string]any)
 	if hov := call("browser_hover", map[string]any{"ref": els[1]["ref"]}); hov["ok"] != true {
 		t.Fatalf("hover failed: %#v", hov)
 	}
-	fullSnap = call("browser_snapshot", nil)
+	fullSnap = call("browser_snapshot", map[string]any{"format": "json"})
 	els = fullSnap["elements"].([]map[string]any)
 	if drg := call("browser_drag", map[string]any{"source_ref": els[1]["ref"], "dx": 50, "dy": 0, "steps": 3}); drg["ok"] != true {
 		t.Fatalf("drag failed: %#v", drg)
@@ -876,3 +915,331 @@ func TestSelectorsSingleFrameSnapshotAndEnhancedBatch(t *testing.T) {
 	}
 	_ = time.Millisecond
 }
+
+func TestWaitForReResolvesReplacedFrame(t *testing.T) {
+	mock := newMockCDP(t)
+	mock.multiFrame = true
+	mock.waitMatchContextID = 3
+	cfg, err := config.ReadConfig(func(k string) (string, bool) {
+		switch k {
+		case "CHROME_CDP_URL":
+			return mock.server.URL, true
+		case "CHROME_AUTO_ADB":
+			return "0", true
+		}
+		return "", false
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := NewApp(cfg, Options{})
+	defer app.Close()
+
+	ctx := context.Background()
+	call := func(name string, args map[string]any) map[string]any {
+		t.Helper()
+		res, _ := app.MCP.CallTool(ctx, name, args)
+		return res.StructuredContent
+	}
+
+	if sel := call("browser_select_tab", map[string]any{"tab_id": "tab_T1"}); sel["ok"] != true {
+		t.Fatalf("select tab failed: %#v", sel)
+	}
+
+	doneEmit := make(chan struct{})
+	go func() {
+		defer close(doneEmit)
+		time.Sleep(120 * time.Millisecond)
+		mock.sendEvent("S_T1", "Page.frameDetached", map[string]any{"frameId": "F_CHILD"})
+		mock.sendEvent("S_T1", "Page.frameAttached", map[string]any{"frameId": "F_CHILD_2", "parentFrameId": "F_MAIN"})
+		mock.sendEvent("S_T1", "Page.frameNavigated", map[string]any{
+			"frame": map[string]any{
+				"id":       "F_CHILD_2",
+				"parentId": "F_MAIN",
+				"url":      "https://example.com/upload-frame?v=2",
+				"name":     "uploader",
+			},
+		})
+		mock.sendEvent("S_T1", "Runtime.executionContextCreated", map[string]any{
+			"context": map[string]any{
+				"id":      3,
+				"auxData": map[string]any{"isDefault": true, "frameId": "F_CHILD_2"},
+			},
+		})
+	}()
+
+	res := call("browser_wait", map[string]any{
+		"wait_for": map[string]any{
+			"frame_id":   "frame_1",
+			"selector":   ".upload-ready",
+			"timeout_ms": 2000,
+		},
+		"snapshot": false,
+	})
+	<-doneEmit
+	if res["ok"] != true {
+		t.Fatalf("expected ok=true, got %#v", res)
+	}
+	waitRes, ok := res["wait"].(map[string]any)
+	if !ok || waitRes["matched"] != true {
+		t.Fatalf("expected wait.matched=true after frame replacement, got %#v", res)
+	}
+
+	mock.mu.Lock()
+	sawCtx3 := false
+	for _, ec := range mock.evalCalls {
+		if cid, ok := ec["contextId"].(float64); ok && int(cid) == 3 {
+			sawCtx3 = true
+			break
+		}
+	}
+	mock.mu.Unlock()
+	if !sawCtx3 {
+		t.Fatalf("expected WaitFor to re-resolve frame_1 to new contextId 3")
+	}
+
+	missing := call("browser_wait", map[string]any{
+		"wait_for": map[string]any{
+			"frame_id":   "frame_99",
+			"selector":   ".missing",
+			"timeout_ms": 150,
+		},
+		"snapshot": false,
+	})
+	waitErr, ok := missing["wait_error"].(errs.ErrorDescription)
+	if !ok || waitErr.Code != "FRAME_UNAVAILABLE" {
+		t.Fatalf("expected wait_error FRAME_UNAVAILABLE, got %#v", missing)
+	}
+}
+
+func TestLazyRuntimeAndIsolatedWorld(t *testing.T) {
+	mock := newMockCDP(t)
+	defer mock.server.Close()
+
+	cfg, err := config.ReadConfig(func(k string) (string, bool) {
+		switch k {
+		case "CHROME_CDP_URL":
+			return mock.server.URL, true
+		case "CHROME_AUTO_ADB":
+			return "0", true
+		}
+		return "", false
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := NewApp(cfg, Options{})
+	defer app.Close()
+
+	ctx := context.Background()
+	call := func(name string, args map[string]any) map[string]any {
+		t.Helper()
+		res, _ := app.MCP.CallTool(ctx, name, args)
+		return res.StructuredContent
+	}
+
+	if sel := call("browser_select_tab", map[string]any{"tab_id": "tab_T1"}); sel["ok"] != true {
+		t.Fatalf("select tab failed: %#v", sel)
+	}
+	if snap := call("browser_snapshot", map[string]any{}); snap["ok"] != true {
+		t.Fatalf("snapshot failed: %#v", snap)
+	}
+	// Main-frame evaluate should also not require Runtime.enable.
+	if ev := call("browser_evaluate", map[string]any{"expression": "document.title", "snapshot": false}); ev["ok"] != true {
+		t.Fatalf("evaluate failed: %#v", ev)
+	}
+	// Network watching should not enable Runtime.enable either.
+	if nw := call("browser_network_requests", map[string]any{"action": "watch"}); nw["ok"] != true {
+		t.Fatalf("network watch failed: %#v", nw)
+	}
+
+	countMethod := func(name string) int {
+		mock.mu.Lock()
+		defer mock.mu.Unlock()
+		n := 0
+		for _, m := range mock.methodsCalled {
+			if m == name {
+				n++
+			}
+		}
+		return n
+	}
+
+	if got := countMethod("Runtime.enable"); got != 0 {
+		t.Fatalf("expected Runtime.enable not to be called before console_messages, got %d", got)
+	}
+	if got := countMethod("DOM.enable"); got != 0 {
+		t.Fatalf("expected DOM.enable not to be called during basic attach/snapshot, got %d", got)
+	}
+	if got := countMethod("Page.createIsolatedWorld"); got == 0 {
+		t.Fatalf("expected Page.createIsolatedWorld to be called for isolated DOM evaluation")
+	}
+
+	// Explicitly watching console messages lazily enables Runtime.enable.
+	if cw := call("browser_console_messages", map[string]any{"action": "watch"}); cw["ok"] != true {
+		t.Fatalf("console watch failed: %#v", cw)
+	}
+	if got := countMethod("Runtime.enable"); got != 1 {
+		t.Fatalf("expected Runtime.enable to be called once after console_messages, got %d", got)
+	}
+}
+
+func TestUnexpectedAboutBlankRedirectAndTargetCrash(t *testing.T) {
+	mock := newMockCDP(t)
+	mock.redirectToAboutBlank = true
+	defer mock.server.Close()
+
+	cfg, err := config.ReadConfig(func(k string) (string, bool) {
+		switch k {
+		case "CHROME_CDP_URL":
+			return mock.server.URL, true
+		case "CHROME_AUTO_ADB":
+			return "0", true
+		}
+		return "", false
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := NewApp(cfg, Options{})
+	defer app.Close()
+
+	ctx := context.Background()
+	call := func(name string, args map[string]any) map[string]any {
+		t.Helper()
+		res, _ := app.MCP.CallTool(ctx, name, args)
+		return res.StructuredContent
+	}
+
+	if sel := call("browser_select_tab", map[string]any{"tab_id": "tab_T1"}); sel["ok"] != true {
+		t.Fatalf("select tab failed: %#v", sel)
+	}
+
+	nav := call("browser_navigate", map[string]any{"url": "https://protected.example.com/"})
+	if nav["ok"] != true {
+		t.Fatalf("navigate failed: %#v", nav)
+	}
+	warn, ok := nav["redirect_warning"].(map[string]any)
+	if !ok || warn["code"] != "UNEXPECTED_ABOUT_BLANK" {
+		t.Fatalf("expected redirect_warning UNEXPECTED_ABOUT_BLANK, got %#v", nav)
+	}
+
+	// Simulate renderer crash event.
+	mock.sendEvent("S_T1", "Inspector.targetCrashed", map[string]any{})
+	time.Sleep(50 * time.Millisecond)
+
+	crashedSnap := call("browser_snapshot", map[string]any{})
+	if crashedSnap["ok"] != false {
+		t.Fatalf("expected crashed snapshot to fail, got %#v", crashedSnap)
+	}
+	errObj, ok := crashedSnap["error"].(errs.ErrorDescription)
+	if !ok || errObj.Code != "TARGET_CRASHED" {
+		t.Fatalf("expected TARGET_CRASHED error, got %#v", crashedSnap)
+	}
+
+	// Navigating recovers from crashed state.
+	mock.mu.Lock()
+	mock.redirectToAboutBlank = false
+	mock.mu.Unlock()
+	recovered := call("browser_navigate", map[string]any{"url": "https://example.com/"})
+	if recovered["ok"] != true {
+		t.Fatalf("expected navigate to recover crashed tab, got %#v", recovered)
+	}
+	if _, hasWarn := recovered["redirect_warning"]; hasWarn {
+		t.Fatalf("did not expect redirect_warning on normal navigation, got %#v", recovered["redirect_warning"])
+	}
+}
+
+func TestCompactDefaultsAndActionTextElision(t *testing.T) {
+	mock := newMockCDP(t)
+	cfg, err := config.ReadConfig(func(k string) (string, bool) {
+		switch k {
+		case "CHROME_CDP_URL":
+			return mock.server.URL, true
+		case "CHROME_AUTO_ADB":
+			return "0", true
+		}
+		return "", false
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := NewApp(cfg, Options{})
+	defer app.Close()
+
+	ctx := context.Background()
+	call := func(name string, args map[string]any) map[string]any {
+		res, ok := app.MCP.CallTool(ctx, name, args)
+		if !ok {
+			t.Fatalf("tool %s not registered", name)
+		}
+		return res.StructuredContent
+	}
+
+	st := call("browser_status", nil)
+	tabsRaw, _ := json.Marshal(st["tabs"])
+	var tabs []struct {
+		TabID string `json:"tab_id"`
+	}
+	_ = json.Unmarshal(tabsRaw, &tabs)
+	_ = call("browser_select_tab", map[string]any{"tab_id": tabs[0].TabID})
+
+	// 1. Default browser_snapshot is compact and smaller than json format.
+	defaultSnap := call("browser_snapshot", nil)
+	if defaultSnap["format"] != "compact" || defaultSnap["elements_text"] == nil {
+		t.Fatalf("expected compact default snapshot, got %#v", defaultSnap)
+	}
+	if _, hasEls := defaultSnap["elements"]; hasEls {
+		t.Fatalf("expected no elements array in default compact snapshot")
+	}
+	jsonSnap := call("browser_snapshot", map[string]any{"format": "json"})
+	if jsonSnap["elements"] == nil {
+		t.Fatalf("expected elements array when format=json, got %#v", jsonSnap)
+	}
+	defaultBytes, _ := json.Marshal(defaultSnap)
+	jsonBytes, _ := json.Marshal(jsonSnap)
+	if len(defaultBytes) >= len(jsonBytes) {
+		t.Fatalf("expected compact snapshot (%d bytes) to be smaller than json snapshot (%d bytes)", len(defaultBytes), len(jsonBytes))
+	}
+
+	// 2. Action on the same URL returns a compact snapshot and elides unchanged frame text.
+	els := jsonSnap["elements"].([]map[string]any)
+	hov := call("browser_hover", map[string]any{"ref": els[1]["ref"]})
+	if hov["ok"] != true {
+		t.Fatalf("hover failed: %#v", hov)
+	}
+	hovSnap, _ := hov["snapshot"].(map[string]any)
+	if hovSnap == nil || hovSnap["format"] != "compact" {
+		t.Fatalf("expected compact action snapshot, got %#v", hovSnap)
+	}
+	frames, _ := hovSnap["frames"].([]map[string]any)
+	if len(frames) == 0 || frames[0]["text_unchanged"] != true {
+		t.Fatalf("expected unchanged frame text to be elided on action, got %#v", frames)
+	}
+	if _, hasText := frames[0]["text"]; hasText {
+		t.Fatalf("expected frame text key to be omitted when unchanged, got %#v", frames[0])
+	}
+
+	// 3. browser_exec keeps structured page_info() inside JS but returns a compact final snapshot.
+	execRes := call("browser_exec", map[string]any{
+		"code": `
+			var info = page_info();
+			if (!Array.isArray(info.elements) || info.elements.length === 0) {
+				throw new Error("expected structured elements inside browser_exec");
+			}
+			var btn = await find_element("Continue");
+			btn.name;
+		`,
+	})
+	if execRes["ok"] != true || execRes["result"] != "Continue" {
+		t.Fatalf("browser_exec failed: %#v", execRes)
+	}
+	execSnap, _ := execRes["snapshot"].(map[string]any)
+	if execSnap == nil || execSnap["format"] != "compact" || execSnap["elements_text"] == nil {
+		t.Fatalf("expected compact final snapshot from browser_exec, got %#v", execSnap)
+	}
+	if _, hasEls := execSnap["elements"]; hasEls {
+		t.Fatalf("expected no elements array in compact browser_exec final snapshot")
+	}
+}
+

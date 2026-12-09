@@ -89,12 +89,16 @@ type PageState struct {
 	TargetID  string
 	SessionID string
 
-	mu            sync.Mutex
-	mainFrameID   string
-	frames        map[string]*FrameInfo
-	frameOrder    []string
-	frameContexts map[string]int // frameID -> default world executionContextId
-	url           string
+	mu               sync.Mutex
+	mainFrameID      string
+	frames           map[string]*FrameInfo
+	frameOrder       []string
+	frameContexts    map[string]int // frameID -> default (main) world executionContextId
+	isolatedContexts map[string]int // frameID -> isolated world executionContextId
+	runtimeEnabled   bool
+	domEnabled       bool
+	crashed          bool
+	url              string
 	title         string
 	dialog        *DialogInfo
 	dialogWaiters []chan struct{}
@@ -176,6 +180,27 @@ func (p *PageState) contextIDForFrame(frameID string) int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.frameContexts[frameID]
+}
+
+func (p *PageState) isolatedContextIDForFrame(frameID string) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.isolatedContexts[frameID]
+}
+
+func (p *PageState) isCrashed() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.crashed
+}
+
+func targetCrashedError(tabID string) error {
+	return errs.New(
+		"TARGET_CRASHED",
+		"The browser tab crashed or was terminated by the page.",
+		"Reload the tab, navigate to another URL, or open a new tab before retrying. If the site uses aggressive anti-DevTools scripts, avoid enabling browser_console_messages on it.",
+		map[string]any{"tab_id": tabID},
+	)
 }
 
 func (p *PageState) addNavListener(fn func(string)) func() {
@@ -916,13 +941,14 @@ func (c *BrowserController) attachPage(ctx context.Context, tabID string, info T
 	}
 
 	ps := &PageState{
-		TabID:         tabID,
-		TargetID:      info.TargetID,
-		SessionID:     attachRes.SessionID,
-		frames:        make(map[string]*FrameInfo),
-		frameContexts: make(map[string]int),
-		url:           info.URL,
-		title:         info.Title,
+		TabID:            tabID,
+		TargetID:         info.TargetID,
+		SessionID:        attachRes.SessionID,
+		frames:           make(map[string]*FrameInfo),
+		frameContexts:    make(map[string]int),
+		isolatedContexts: make(map[string]int),
+		url:              info.URL,
+		title:            info.Title,
 	}
 
 	c.subscribePageEvents(cl, ps)
@@ -931,11 +957,6 @@ func (c *BrowserController) attachPage(ctx context.Context, tabID string, info T
 		ps.close()
 		return nil, err
 	}
-	if err := cl.Call(actx, ps.SessionID, "Runtime.enable", nil, nil); err != nil {
-		ps.close()
-		return nil, err
-	}
-	_ = cl.Call(actx, ps.SessionID, "DOM.enable", nil, nil)
 
 	var treeRes struct {
 		FrameTree frameTreeNode `json:"frameTree"`
@@ -1011,12 +1032,18 @@ func (c *BrowserController) subscribePageEvents(cl *cdp.Client, ps *PageState) {
 						delete(ps.frameContexts, fid)
 					}
 				}
+				for fid, cid := range ps.isolatedContexts {
+					if cid == p.ExecutionContextID {
+						delete(ps.isolatedContexts, fid)
+					}
+				}
 				ps.mu.Unlock()
 			}
 		}),
 		cl.Subscribe(sid, "Runtime.executionContextsCleared", func(ev cdp.Event) {
 			ps.mu.Lock()
 			ps.frameContexts = make(map[string]int)
+			ps.isolatedContexts = make(map[string]int)
 			ps.mu.Unlock()
 		}),
 		cl.Subscribe(sid, "Page.frameAttached", func(ev cdp.Event) {
@@ -1054,9 +1081,12 @@ func (c *BrowserController) subscribePageEvents(cl *cdp.Client, ps *PageState) {
 					ps.frameOrder = append(ps.frameOrder, f.ID)
 				}
 				ps.frames[f.ID] = f
+				delete(ps.frameContexts, f.ID)
+				delete(ps.isolatedContexts, f.ID)
 				if p.Frame.ParentID == "" {
 					ps.mainFrameID = f.ID
 					ps.url = f.URL
+					ps.crashed = false
 				}
 				listeners := append(([]func(string))(nil), ps.navListeners...)
 				ps.mu.Unlock()
@@ -1075,6 +1105,7 @@ func (c *BrowserController) subscribePageEvents(cl *cdp.Client, ps *PageState) {
 				ps.mu.Lock()
 				delete(ps.frames, p.FrameID)
 				delete(ps.frameContexts, p.FrameID)
+				delete(ps.isolatedContexts, p.FrameID)
 				ps.mu.Unlock()
 			}
 		}),
@@ -1122,6 +1153,13 @@ func (c *BrowserController) subscribePageEvents(cl *cdp.Client, ps *PageState) {
 		}),
 		cl.Subscribe(sid, "Fetch.requestPaused", func(ev cdp.Event) {
 			go c.handleFetchPaused(cl, ps, ev)
+		}),
+		cl.Subscribe(sid, "Inspector.targetCrashed", func(ev cdp.Event) {
+			ps.mu.Lock()
+			ps.crashed = true
+			ps.frameContexts = make(map[string]int)
+			ps.isolatedContexts = make(map[string]int)
+			ps.mu.Unlock()
 		}),
 	)
 }
@@ -1375,8 +1413,170 @@ func (c *BrowserController) releaseObject(sessionID, objectID string) {
 	}()
 }
 
-// evalInFrame evaluates a JS expression in a frame's default execution context.
+// ensureRuntimeEnabled lazily enables the Runtime CDP domain for this page session.
+// Kept lazy because eager Runtime.enable causes Chrome to serialize console.* arguments
+// (triggering anti-DevTools scripts that redirect pages to about:blank).
+func (c *BrowserController) ensureRuntimeEnabled(ctx context.Context, ps *PageState) error {
+	ps.mu.Lock()
+	if ps.runtimeEnabled {
+		ps.mu.Unlock()
+		return nil
+	}
+	ps.mu.Unlock()
+
+	c.mu.Lock()
+	cl := c.client
+	c.mu.Unlock()
+	if cl == nil {
+		return errs.New("NOT_CONNECTED", "Not connected to Chrome.", "Call browser_status or browser_tabs first.", nil)
+	}
+	if err := cl.Call(ctx, ps.SessionID, "Runtime.enable", nil, nil); err != nil {
+		return err
+	}
+	ps.mu.Lock()
+	ps.runtimeEnabled = true
+	ps.mu.Unlock()
+	return nil
+}
+
+// EnsureRuntimeEnabled lazily enables Runtime events on the selected tab (for console_messages).
+func (c *BrowserController) EnsureRuntimeEnabled(ctx context.Context, tabID string) error {
+	ps, _, err := c.Page(ctx, tabID, false)
+	if err != nil {
+		return err
+	}
+	return c.ensureRuntimeEnabled(ctx, ps)
+}
+
+// ensureDOMEnabled lazily enables the DOM CDP domain only when DOM.* methods are needed.
+func (c *BrowserController) ensureDOMEnabled(ctx context.Context, ps *PageState) error {
+	ps.mu.Lock()
+	if ps.domEnabled {
+		ps.mu.Unlock()
+		return nil
+	}
+	ps.mu.Unlock()
+
+	c.mu.Lock()
+	cl := c.client
+	c.mu.Unlock()
+	if cl == nil {
+		return errs.New("NOT_CONNECTED", "Not connected to Chrome.", "Call browser_status or browser_tabs first.", nil)
+	}
+	if err := cl.Call(ctx, ps.SessionID, "DOM.enable", nil, nil); err != nil {
+		return err
+	}
+	ps.mu.Lock()
+	ps.domEnabled = true
+	ps.mu.Unlock()
+	return nil
+}
+
+// ensureIsolatedWorld returns (or creates) an isolated JS execution context for frameID
+// via Page.createIsolatedWorld, avoiding Runtime.enable and keeping helper globals out of
+// the page's main JS world.
+func (c *BrowserController) ensureIsolatedWorld(ctx context.Context, ps *PageState, frameID string) (int, error) {
+	if frameID == "" {
+		ps.mu.Lock()
+		frameID = ps.mainFrameID
+		ps.mu.Unlock()
+	}
+	if frameID == "" {
+		return 0, nil
+	}
+	if ctxID := ps.isolatedContextIDForFrame(frameID); ctxID > 0 {
+		return ctxID, nil
+	}
+
+	c.mu.Lock()
+	cl := c.client
+	c.mu.Unlock()
+	if cl == nil {
+		return 0, errs.New("NOT_CONNECTED", "Not connected to Chrome.", "Call browser_status or browser_tabs first.", nil)
+	}
+	var res struct {
+		ExecutionContextID int `json:"executionContextId"`
+	}
+	if err := cl.Call(ctx, ps.SessionID, "Page.createIsolatedWorld", map[string]any{
+		"frameId":             frameID,
+		"worldName":           "chrome-control",
+		"grantUniveralAccess": false,
+	}, &res); err != nil {
+		return 0, err
+	}
+	if res.ExecutionContextID > 0 {
+		ps.mu.Lock()
+		ps.isolatedContexts[frameID] = res.ExecutionContextID
+		ps.mu.Unlock()
+	}
+	return res.ExecutionContextID, nil
+}
+
+// evalInFrame evaluates a JS expression in a frame's isolated execution context.
 func (c *BrowserController) evalInFrame(ctx context.Context, ps *PageState, frameID, expression string, returnByValue, awaitPromise bool, objectGroup string) (json.RawMessage, string, error) {
+	if ps.isCrashed() {
+		return nil, "", targetCrashedError(ps.TabID)
+	}
+	ps.mu.Lock()
+	targetFrameID := frameID
+	if targetFrameID == "" {
+		targetFrameID = ps.mainFrameID
+	}
+	ps.mu.Unlock()
+
+	for attempt := 0; attempt < 2; attempt++ {
+		ctxID, err := c.ensureIsolatedWorld(ctx, ps, targetFrameID)
+		if err != nil {
+			// Fallback to main world only if isolated world creation is unsupported
+			// for this target (e.g., non-standard frame or test mock).
+			if targetFrameID == "" || targetFrameID == ps.mainFrameID {
+				return c.evalWithContext(ctx, ps, 0, expression, returnByValue, awaitPromise, objectGroup)
+			}
+			if fallbackID := ps.contextIDForFrame(targetFrameID); fallbackID > 0 {
+				return c.evalWithContext(ctx, ps, fallbackID, expression, returnByValue, awaitPromise, objectGroup)
+			}
+			return nil, "", fmt.Errorf("frame execution context not available for %s: %w", targetFrameID, err)
+		}
+		val, objID, err := c.evalWithContext(ctx, ps, ctxID, expression, returnByValue, awaitPromise, objectGroup)
+		if err != nil && attempt == 0 && targetFrameID != "" && isContextDestroyedErr(err) {
+			ps.mu.Lock()
+			delete(ps.isolatedContexts, targetFrameID)
+			ps.mu.Unlock()
+			continue
+		}
+		return val, objID, err
+	}
+	return nil, "", fmt.Errorf("frame execution context not available for %s", targetFrameID)
+}
+
+// evalInMainWorld evaluates a JS expression in the page's default (main) JS world.
+// Used by browser_evaluate so user scripts can access page globals (window.*).
+// For the main frame, Runtime.evaluate is called without contextId so Runtime.enable is not needed.
+func (c *BrowserController) evalInMainWorld(ctx context.Context, ps *PageState, frameID, expression string, returnByValue, awaitPromise bool, objectGroup string) (json.RawMessage, string, error) {
+	if ps.isCrashed() {
+		return nil, "", targetCrashedError(ps.TabID)
+	}
+	ps.mu.Lock()
+	mainID := ps.mainFrameID
+	ps.mu.Unlock()
+
+	var ctxID int
+	if frameID != "" && frameID != mainID {
+		ctxID = ps.contextIDForFrame(frameID)
+		if ctxID == 0 {
+			if err := c.ensureRuntimeEnabled(ctx, ps); err == nil {
+				ctxID = ps.contextIDForFrame(frameID)
+			}
+		}
+		if ctxID == 0 {
+			// Fall back to isolated world for cross-frame evaluation if main-world context is unavailable.
+			return c.evalInFrame(ctx, ps, frameID, expression, returnByValue, awaitPromise, objectGroup)
+		}
+	}
+	return c.evalWithContext(ctx, ps, ctxID, expression, returnByValue, awaitPromise, objectGroup)
+}
+
+func (c *BrowserController) evalWithContext(ctx context.Context, ps *PageState, ctxID int, expression string, returnByValue, awaitPromise bool, objectGroup string) (json.RawMessage, string, error) {
 	c.mu.Lock()
 	cl := c.client
 	c.mu.Unlock()
@@ -1388,13 +1588,7 @@ func (c *BrowserController) evalInFrame(ctx context.Context, ps *PageState, fram
 	if objectGroup != "" {
 		params["objectGroup"] = objectGroup
 	}
-	if frameID != "" && frameID != ps.mainFrameID {
-		if ctxID := ps.contextIDForFrame(frameID); ctxID > 0 {
-			params["contextId"] = ctxID
-		} else {
-			return nil, "", fmt.Errorf("frame execution context not available for %s", frameID)
-		}
-	} else if ctxID := ps.contextIDForFrame(ps.mainFrameID); ctxID > 0 {
+	if ctxID > 0 {
 		params["contextId"] = ctxID
 	}
 

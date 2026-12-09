@@ -12,6 +12,7 @@ import (
 	"github.com/rendoarsandi/chrome-control/internal/adb"
 	"github.com/rendoarsandi/chrome-control/internal/browser"
 	"github.com/rendoarsandi/chrome-control/internal/config"
+	"github.com/rendoarsandi/chrome-control/internal/dom"
 	"github.com/rendoarsandi/chrome-control/internal/errs"
 	execjs "github.com/rendoarsandi/chrome-control/internal/exec"
 	"github.com/rendoarsandi/chrome-control/internal/flow"
@@ -466,11 +467,11 @@ func (a *App) registerTools() {
 		objSchema(map[string]any{
 			"tab_id":        tabProp(),
 			"frame_id":      frameIDProp(),
-			"max_elements":  map[string]any{"type": "integer", "minimum": 1, "maximum": 500, "default": 160},
-			"max_text":      map[string]any{"type": "integer", "minimum": 100, "maximum": 50000, "default": 12000},
+			"max_elements":  map[string]any{"type": "integer", "minimum": 1, "maximum": 500, "default": 80},
+			"max_text":      map[string]any{"type": "integer", "minimum": 100, "maximum": 50000, "default": 4000},
 			"mode":          map[string]any{"type": "string", "enum": []string{"dom", "aria", "both"}, "default": "dom"},
-			"format":        map[string]any{"type": "string", "enum": []string{"json", "compact"}, "default": "json"},
-			"compact":       map[string]any{"type": "boolean", "default": false, "description": `Shorthand for format: "compact".`},
+			"format":        map[string]any{"type": "string", "enum": []string{"json", "compact"}, "default": a.cfg.SnapshotFormat},
+			"compact":       map[string]any{"type": "boolean", "default": a.cfg.SnapshotFormat == "compact", "description": `Shorthand for format: "compact".`},
 			"viewport_only": map[string]any{"type": "boolean", "default": false},
 			"scope":         map[string]any{"type": "string", "minLength": 1, "maxLength": 2000},
 			"filter":        map[string]any{"type": "string", "minLength": 1, "maxLength": 500},
@@ -493,10 +494,16 @@ func (a *App) registerTools() {
 			}
 			format, hasFormat := argString(args, "format")
 			if !hasFormat || format == "" {
-				if argBool(args, "compact", false) {
-					format = "compact"
+				if v, ok := args["compact"].(bool); ok {
+					if v {
+						format = "compact"
+					} else {
+						format = "json"
+					}
+				} else if a.cfg.SnapshotFormat != "" {
+					format = a.cfg.SnapshotFormat
 				} else {
-					format = "json"
+					format = "compact"
 				}
 			}
 			if format != "json" && format != "compact" {
@@ -507,8 +514,8 @@ func (a *App) registerTools() {
 			val, err := br.Snapshot(ctx, browser.SnapshotOptions{
 				TabID:        tabID,
 				FrameID:      frameID,
-				MaxElements:  argInt(args, "max_elements", 160),
-				MaxText:      argInt(args, "max_text", 12000),
+				MaxElements:  argInt(args, "max_elements", 80),
+				MaxText:      argInt(args, "max_text", 4000),
 				Mode:         mode,
 				Format:       format,
 				ViewportOnly: argBool(args, "viewport_only", false),
@@ -909,6 +916,9 @@ func (a *App) registerTools() {
 			if err != nil {
 				return mcp.ToolResult{}, err
 			}
+			if err := br.EnsureRuntimeEnabled(ctx, id); err != nil {
+				return mcp.ToolResult{}, err
+			}
 			act := strValDef(args, "action", "drain")
 			if act == "watch" {
 				return okResult(map[string]any{"tab_id": id, "watching": true, "newly_started": newlyStarted, "scope": "selected_page"}), nil
@@ -1200,7 +1210,7 @@ func (a *App) registerTools() {
 			"tab_id":              tabProp(),
 			"code":                map[string]any{"type": "string", "minLength": 1, "maxLength": 50000},
 			"timeout_ms":          map[string]any{"type": "integer", "minimum": 100, "maximum": a.cfg.RequestTimeout - 1000, "default": a.cfg.RequestTimeout - 2000},
-			"observation":         map[string]any{"type": "string", "enum": []string{"auto", "manual"}, "default": "auto"},
+			"observation":         map[string]any{"type": "string", "enum": []string{"auto", "manual"}, "default": "manual"},
 			"helper_files":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "maxItems": 5},
 			"include_snapshot":    map[string]any{"type": "boolean", "default": true},
 			"wait_for":            waitForSchema(),
@@ -1348,7 +1358,7 @@ func (a *App) runExec(ctx context.Context, br *browser.BrowserController, args m
 	if timeoutMS < 100 || timeoutMS > a.cfg.RequestTimeout-1000 {
 		timeoutMS = a.cfg.RequestTimeout - 2000
 	}
-	observation := strValDef(args, "observation", "auto")
+	observation := strValDef(args, "observation", "manual")
 	includeSnap := argBool(args, "include_snapshot", true)
 	wf, err := parseWaitFor(args)
 	if err != nil {
@@ -1477,6 +1487,15 @@ func (a *App) runExec(ctx context.Context, br *browser.BrowserController, args m
 		for k, v := range provided {
 			input[k] = v
 		}
+		// Inside browser_exec JS, page_info() defaults to structured JSON so helpers like
+		// find_element/find_elements/click_text/fill_label can inspect elements[].
+		if name == "page_info" {
+			if _, hasFmt := input["format"]; !hasFmt {
+				if _, hasComp := input["compact"]; !hasComp {
+					input["format"] = "json"
+				}
+			}
+		}
 		if !op.readOnly && step != nil {
 			step.MayHaveExecuted = true
 		}
@@ -1569,6 +1588,9 @@ func (a *App) runExec(ctx context.Context, br *browser.BrowserController, args m
 					cached, _ = br.CurrentSnapshot(ctx, id)
 				}
 				if cached != nil {
+					if a.cfg.SnapshotFormat != "json" {
+						cached = dom.CompactSnapshot(cached)
+					}
 					out["snapshot"] = cached
 					finalSnapID, _ = cached["snapshot_id"].(string)
 					reused = true

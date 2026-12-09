@@ -56,6 +56,9 @@ func (c *BrowserController) resolveUploadChooser(ctx context.Context, ps *PageSt
 	c.mu.Lock()
 	cl := c.client
 	c.mu.Unlock()
+	if err := c.ensureDOMEnabled(ctx, ps); err != nil {
+		return "", errs.New("FILE_INPUT_REQUIRED", "Failed to enable DOM inspection for the intercepted file input.", "Click Browse files again, pass selector/frame_id, or use a file_input ref from browser_snapshot.", nil)
+	}
 	var resolved struct {
 		Object struct {
 			ObjectID string `json:"objectId"`
@@ -1095,7 +1098,7 @@ func (c *BrowserController) performEvaluate(ctx context.Context, ps *PageState, 
 	if err := c.NoteInput("evaluate", id); err != nil {
 		return nil, err
 	}
-	raw, _, err := c.evalInFrame(ctx, ps, targetFrameID, expression, true, true, "")
+	raw, _, err := c.evalInMainWorld(ctx, ps, targetFrameID, expression, true, true, "")
 	if err != nil {
 		return nil, err
 	}
