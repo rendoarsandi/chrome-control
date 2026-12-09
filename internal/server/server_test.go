@@ -5,6 +5,9 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -447,8 +450,8 @@ func TestToolDiscoveryFullAndCompact(t *testing.T) {
 	fullApp := NewApp(fullCfg, Options{})
 	defer fullApp.Close()
 	fullTools := fullApp.MCP.ListTools()
-	if len(fullTools) != 33 {
-		t.Fatalf("expected 33 tools in full mode, got %d", len(fullTools))
+	if len(fullTools) != 43 {
+		t.Fatalf("expected 43 tools in full mode, got %d", len(fullTools))
 	}
 
 	compactCfg, _ := config.ReadConfig(func(k string) (string, bool) {
@@ -1242,4 +1245,155 @@ func TestCompactDefaultsAndActionTextElision(t *testing.T) {
 		t.Fatalf("expected no elements array in compact browser_exec final snapshot")
 	}
 }
+
+func TestAndroidAppControlToolsAndExecWithoutChrome(t *testing.T) {
+	// Create a valid 200x400 PNG for screencap mock
+	img := image.NewRGBA(image.Rect(0, 0, 200, 400))
+	for y := 0; y < 400; y++ {
+		for x := 0; x < 200; x++ {
+			img.SetRGBA(x, y, color.RGBA{R: 50, G: 100, B: 200, A: 255})
+		}
+	}
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, img); err != nil {
+		t.Fatal(err)
+	}
+	pngBytes := pngBuf.Bytes()
+
+	sampleXML := `<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy rotation="0">
+  <node index="0" text="Search" resource-id="com.android.settings:id/search_bar" class="android.widget.EditText" package="com.android.settings" content-desc="Search settings" clickable="true" enabled="true" focusable="true" focused="false" scrollable="false" long-clickable="false" checkable="false" checked="false" password="false" selected="false" bounds="[40,120][1040,240]" />
+  <node index="1" text="Wi-Fi" resource-id="com.android.settings:id/wifi_row" class="android.widget.Button" package="com.android.settings" content-desc="" clickable="true" enabled="true" focusable="true" focused="false" scrollable="false" long-clickable="false" checkable="false" checked="false" password="false" selected="false" bounds="[40,300][1040,460]" />
+</hierarchy>`
+
+	var adbCalls []string
+	runner := func(_ context.Context, _ string, args []string) (string, string, error) {
+		line := strings.Join(args, " ")
+		adbCalls = append(adbCalls, line)
+		switch {
+		case line == "devices":
+			return "List of devices attached\nPHONE_99\tdevice\n", "", nil
+		case strings.Contains(line, "wm size"):
+			return "Physical size: 1080x2400\n", "", nil
+		case strings.Contains(line, "dumpsys window displays"):
+			return "mCurrentFocus=Window{1 u0 com.android.settings/.Settings}\n", "", nil
+		case strings.Contains(line, "dumpsys power"):
+			return "mWakefulness=Awake\n", "", nil
+		case strings.Contains(line, "uiautomator dump /dev/tty"):
+			return sampleXML, "", nil
+		case strings.Contains(line, "pm list packages"):
+			return "package:com.android.settings\npackage:com.example.notes\n", "", nil
+		case strings.Contains(line, "monkey -p com.example.notes"):
+			return "Events injected: 1\n", "", nil
+		default:
+			return "", "", nil
+		}
+	}
+	bytesRunner := func(ctx context.Context, name string, args []string) ([]byte, string, error) {
+		if strings.Contains(strings.Join(args, " "), "screencap -p") {
+			return pngBytes, "", nil
+		}
+		out, stderr, err := runner(ctx, name, args)
+		return []byte(out), stderr, err
+	}
+
+	// Point CHROME_CDP_URL to an unreachable port to prove app_* works without Chrome!
+	cfg, err := config.ReadConfig(func(k string) (string, bool) {
+		switch k {
+		case "CHROME_CDP_URL":
+			return "http://127.0.0.1:1", true
+		case "CHROME_AUTO_ADB":
+			return "0", true
+		default:
+			return "", false
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	app := NewApp(cfg, Options{ADBRunner: runner, ADBBytesRunner: bytesRunner})
+	defer app.Close()
+
+	ctx := context.Background()
+	call := func(name string, args map[string]any) map[string]any {
+		t.Helper()
+		res, ok := app.MCP.CallTool(ctx, name, args)
+		if !ok || res.StructuredContent == nil {
+			t.Fatalf("%s returned ok=%v structured=%v", name, ok, res.StructuredContent)
+		}
+		return res.StructuredContent
+	}
+
+	st := call("app_status", map[string]any{})
+	if st["ok"] != true || st["android_serial"] != "PHONE_99" || st["package"] != "com.android.settings" {
+		t.Fatalf("unexpected app_status: %#v", st)
+	}
+
+	snap := call("app_snapshot", map[string]any{})
+	if snap["ok"] != true || snap["format"] != "compact" || !strings.Contains(snap["elements_text"].(string), `button "Wi-Fi"`) {
+		t.Fatalf("unexpected app_snapshot: %#v", snap)
+	}
+
+	tap := call("app_tap", map[string]any{"ref": "a2", "snapshot": false})
+	if tap["ok"] != true || tap["x"] != 540 || tap["y"] != 380 {
+		t.Fatalf("unexpected app_tap: %#v", tap)
+	}
+
+	sw := call("app_swipe", map[string]any{"direction": "up", "snapshot": false})
+	if sw["ok"] != true || sw["direction"] != "up" {
+		t.Fatalf("unexpected app_swipe: %#v", sw)
+	}
+
+	typ := call("app_type", map[string]any{"text": "wifi", "press_enter": true, "snapshot": false})
+	if typ["ok"] != true || typ["press_enter"] != true {
+		t.Fatalf("unexpected app_type: %#v", typ)
+	}
+
+	key := call("app_key", map[string]any{"key": "home", "snapshot": false})
+	if key["ok"] != true || key["keycode"] != "KEYCODE_HOME" {
+		t.Fatalf("unexpected app_key: %#v", key)
+	}
+
+	list := call("app_manage", map[string]any{"operation": "list", "filter": "notes"})
+	if list["ok"] != true || list["count"] != 1 {
+		t.Fatalf("unexpected app_manage list: %#v", list)
+	}
+
+	launch := call("app_manage", map[string]any{"operation": "launch", "package": "com.example.notes", "snapshot": false})
+	if launch["ok"] != true || launch["package"] != "com.example.notes" {
+		t.Fatalf("unexpected app_manage launch: %#v", launch)
+	}
+
+	waitRes := call("app_wait", map[string]any{"text": "Wi-Fi", "timeout_ms": 2000})
+	if waitRes["ok"] != true || waitRes["matched"] != true {
+		t.Fatalf("unexpected app_wait: %#v", waitRes)
+	}
+
+	shotRes, ok := app.MCP.CallTool(ctx, "app_screenshot", map[string]any{"annotate": true, "max_dim": 300})
+	if !ok || shotRes.IsError || len(shotRes.Content) < 2 || shotRes.Content[1].Type != "image" {
+		t.Fatalf("unexpected app_screenshot: %#v", shotRes)
+	}
+
+	// Verify app_* helpers work inside browser_exec even in compact mode and without Chrome running!
+	compactCfg := cfg
+	compactCfg.ToolMode = "compact"
+	compactApp := NewApp(compactCfg, Options{ADBRunner: runner, ADBBytesRunner: bytesRunner})
+	defer compactApp.Close()
+
+	execRes, ok := compactApp.MCP.CallTool(ctx, "browser_exec", map[string]any{
+		"code": `
+			var s = app_snapshot();
+			if (!Array.isArray(s.elements) || s.elements.length !== 2) {
+				throw new Error("expected 2 elements from app_snapshot()");
+			}
+			var t = app_tap({ ref: s.elements[1].ref, snapshot: false });
+			t.x + "," + t.y;
+		`,
+	})
+	if !ok || execRes.IsError || execRes.StructuredContent["ok"] != true || execRes.StructuredContent["result"] != "540,380" {
+		t.Fatalf("browser_exec app_* helper failed: %#v", execRes.StructuredContent)
+	}
+}
+
 

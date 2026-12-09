@@ -20,6 +20,9 @@ import (
 // Runner executes an external command with bounded output and context cancellation.
 type Runner func(ctx context.Context, name string, args []string) (stdout, stderr string, err error)
 
+// BytesRunner executes an external command returning bounded raw bytes (e.g. for screencap PNG).
+type BytesRunner func(ctx context.Context, name string, args []string) (stdout []byte, stderr string, err error)
+
 // DefaultRunner executes commands via exec.CommandContext using argument arrays.
 func DefaultRunner(ctx context.Context, name string, args []string) (string, string, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
@@ -28,6 +31,16 @@ func DefaultRunner(ctx context.Context, name string, args []string) (string, str
 	cmd.Stderr = &limitedWriter{buf: &errBuf, max: 64 * 1024}
 	err := cmd.Run()
 	return outBuf.String(), errBuf.String(), err
+}
+
+// DefaultBytesRunner executes commands via exec.CommandContext with a 16 MiB stdout cap for binary output.
+func DefaultBytesRunner(ctx context.Context, name string, args []string) ([]byte, string, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &limitedWriter{buf: &outBuf, max: 16 * 1024 * 1024}
+	cmd.Stderr = &limitedWriter{buf: &errBuf, max: 64 * 1024}
+	err := cmd.Run()
+	return outBuf.Bytes(), errBuf.String(), err
 }
 
 type limitedWriter struct {
@@ -80,20 +93,12 @@ type ForwardResult struct {
 	Port   int
 }
 
-// ForwardChrome wakes Chrome on the target Android device and establishes local ADB port forwarding.
-func ForwardChrome(ctx context.Context, cfg config.Config, run Runner, reconnect bool) (ForwardResult, error) {
+// ResolveDevice locates and connects to an authorized ADB device (including mDNS wireless discovery
+// and port-rotation fallback when an explicit wireless IP:port goes stale).
+func ResolveDevice(ctx context.Context, configuredSerial string, run Runner, reconnect bool) (string, error) {
 	if run == nil {
 		run = DefaultRunner
 	}
-	if !CanForward(cfg.Endpoint) {
-		return ForwardResult{}, errs.New(
-			"CDP_UNAVAILABLE",
-			"The configured remote CDP endpoint is unreachable.",
-			"Check CHROME_CDP_URL and the forwarding tunnel on the machine running this server.",
-			nil,
-		)
-	}
-	u, _ := url.Parse(cfg.Endpoint)
 
 	runADB := func(timeout time.Duration, args ...string) (string, string, error) {
 		if err := ctx.Err(); err != nil {
@@ -104,12 +109,12 @@ func ForwardChrome(ctx context.Context, cfg config.Config, run Runner, reconnect
 		return run(tctx, "adb", args)
 	}
 
-	serial := cfg.Serial
+	serial := strings.TrimSpace(configuredSerial)
 	alreadyConnected := false
 	if serial == "" {
 		stdout, _, err := runADB(5*time.Second, "devices")
 		if err != nil {
-			return ForwardResult{}, wrapADBError(err)
+			return "", wrapADBError(err)
 		}
 		devices := parseAuthorizedDevices(stdout)
 		if len(devices) != 1 {
@@ -150,9 +155,9 @@ func ForwardChrome(ctx context.Context, cfg config.Config, run Runner, reconnect
 					msg = "Multiple authorized ADB devices are connected."
 					recovery = "Set ANDROID_SERIAL to the intended device serial from adb devices."
 				} else if len(connectable) > 0 {
-					recovery = fmt.Sprintf(`Discovered wireless ADB services via mDNS. Call browser_status with android_serial set to the connect address (e.g. %q).`, connectable[0].Address)
+					recovery = fmt.Sprintf(`Discovered wireless ADB services via mDNS. Call browser_status or app_status with android_serial set to the connect address (e.g. %q).`, connectable[0].Address)
 				} else if len(mdnsServices) > 0 {
-					recovery = fmt.Sprintf(`Discovered wireless ADB services via mDNS. Call browser_status with android_serial set to the connect address (e.g. %q).`, mdnsServices[0].Address)
+					recovery = fmt.Sprintf(`Discovered wireless ADB services via mDNS. Call browser_status or app_status with android_serial set to the connect address (e.g. %q).`, mdnsServices[0].Address)
 				}
 				details := map[string]any{"devices": devices}
 				if devices == nil {
@@ -161,7 +166,7 @@ func ForwardChrome(ctx context.Context, cfg config.Config, run Runner, reconnect
 				if len(mdnsServices) > 0 {
 					details["mdns_services"] = mdnsServices
 				}
-				return ForwardResult{}, errs.New("ADB_DEVICE_REQUIRED", msg, recovery, details)
+				return "", errs.New("ADB_DEVICE_REQUIRED", msg, recovery, details)
 			}
 		} else {
 			serial = devices[0]
@@ -173,7 +178,7 @@ func ForwardChrome(ctx context.Context, cfg config.Config, run Runner, reconnect
 			_, stderr, err := runADB(5*time.Second, "disconnect", serial)
 			if err != nil {
 				if ctx.Err() != nil || (!noDevicePattern.MatchString(stderr) && !noDevicePattern.MatchString(err.Error())) {
-					return ForwardResult{}, wrapADBError(err)
+					return "", wrapADBError(err)
 				}
 			}
 		}
@@ -206,9 +211,40 @@ func ForwardChrome(ctx context.Context, cfg config.Config, run Runner, reconnect
 					}
 					err = errors.New(detail)
 				}
-				return ForwardResult{}, wrapADBError(err)
+				return "", wrapADBError(err)
 			}
 		}
+	}
+	return serial, nil
+}
+
+// ForwardChrome wakes Chrome on the target Android device and establishes local ADB port forwarding.
+func ForwardChrome(ctx context.Context, cfg config.Config, run Runner, reconnect bool) (ForwardResult, error) {
+	if run == nil {
+		run = DefaultRunner
+	}
+	if !CanForward(cfg.Endpoint) {
+		return ForwardResult{}, errs.New(
+			"CDP_UNAVAILABLE",
+			"The configured remote CDP endpoint is unreachable.",
+			"Check CHROME_CDP_URL and the forwarding tunnel on the machine running this server.",
+			nil,
+		)
+	}
+	u, _ := url.Parse(cfg.Endpoint)
+
+	serial, err := ResolveDevice(ctx, cfg.Serial, run, reconnect)
+	if err != nil {
+		return ForwardResult{}, err
+	}
+
+	runADB := func(timeout time.Duration, args ...string) (string, string, error) {
+		if err := ctx.Err(); err != nil {
+			return "", "", err
+		}
+		tctx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		return run(tctx, "adb", args)
 	}
 
 	if _, _, err := runADB(5*time.Second,

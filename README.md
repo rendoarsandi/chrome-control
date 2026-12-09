@@ -1,6 +1,6 @@
 # Chrome Control MCP (Go)
 
-Control your existing Android Chrome from Codex, Claude Code, Antigravity, or another MCP client. The assistant supplies the reasoning; this lightweight **pure-Go** binary supplies browser tools over **MCP stdio** by speaking Chrome DevTools Protocol (CDP) directly over WebSocket. It never calls an AI provider and requires no AI API key.
+Control your existing Android Chrome **and native Android apps** from Codex, Claude Code, Antigravity, or another MCP client. The assistant supplies the reasoning; this lightweight **pure-Go** binary supplies browser tools (via Chrome DevTools Protocol over WebSocket) and native Android app automation tools (via ADB `uiautomator`, `screencap`, `input`, and `am`/`pm`) over **MCP stdio**. It never calls an AI provider and requires no AI API key.
 
 Requires Go 1.22+ (to build from source), Chrome, and an accessible CDP endpoint. On Termux, use Android wireless debugging and ADB to expose that endpoint locally. **No Node.js, Python, Playwright, CGO, bundled Chromium, or Chrome extension is needed.**
 
@@ -87,7 +87,9 @@ claude mcp list
 
 The command runs **on the machine running the MCP client**. Desktop Antigravity cannot execute a Termux path directly. Either build this binary on the desktop and forward the phone's Chrome socket using desktop ADB (`adb -s DEVICE_SERIAL forward tcp:9222 localabstract:chrome_devtools_remote`), or run the Termux binary over an authenticated SSH connection. Set `CHROME_AUTO_ADB` to `"0"` if managing forwarding yourself.
 
-## Tools (33 in `full` mode, 3 in `compact` mode)
+## Tools (43 in `full` mode: 33 `browser_*` + 10 `app_*`; 3 in `compact` mode)
+
+### Browser tools (`browser_*`)
 
 | Tool | Purpose |
 | --- | --- |
@@ -119,7 +121,22 @@ The command runs **on the machine running the MCP client**. Desktop Antigravity 
 | `browser_flow` | Capture first-party JSON API requests, save parameterized flows, list schemas, and replay over HTTP or in-page fetch |
 | `browser_media` | Inspect, control, download, or record video and audio from the selected tab to a local file path |
 
-Set `CHROME_TOOL_MODE=compact` to expose only `browser_status`, `browser_exec`, and `browser_screenshot` (all other tools remain callable inside `browser_exec`).
+### Native Android app tools (`app_*`, works even when Chrome is closed)
+
+| Tool | Purpose |
+| --- | --- |
+| `app_status` | Check ADB device connectivity (with automatic mDNS wireless discovery and port-rotation fallback), screen size, wake/lock state, and foreground app/activity |
+| `app_snapshot` | Dump Android's accessibility UI hierarchy via `uiautomator` and return compact or JSON elements with refs (`a1`, `a2`, …), labels, resource IDs, flags, and diff `changes` |
+| `app_screenshot` | Capture the Android screen via `screencap` as a JPEG (`max_dim` default `1280`, optional `annotate: true` Set-of-Marks ref overlays, `flag_secure_suspected` detection) |
+| `app_tap` | Tap or long-press by snapshot `ref`, visible `text`, `resource_id`, or pixel `(x, y)` coordinates |
+| `app_swipe` | Swipe or scroll by `direction` (`up`, `down`, `left`, `right`, optionally inside a `ref` container) or explicit `(x1, y1, x2, y2)` |
+| `app_type` | Type printable ASCII text into the focused field (or tap `ref` first) with optional `clear` and `press_enter` |
+| `app_key` | Press Android navigation/hardware keys (`back`, `home`, `recents`, `enter`, `delete`, `wakeup`, `volume_up`, `notifications`, `quick_settings`, or `KEYCODE_*`) |
+| `app_manage` | `launch` a package/activity, `open_uri` deep links, `stop` an app, `list` installed packages, or inspect the `current` foreground app |
+| `app_wait` | Wait for UI `text`, `text_absent`, `resource_id`, `package`, `package_absent`, or a bounded millisecond delay |
+| `app_batch` | Run up to 10 sequential Android actions (`tap`, `swipe`, `type`, `key`, `launch`, `open_uri`, `stop`, `wait`) and capture one final UI snapshot |
+
+Set `CHROME_TOOL_MODE=compact` to expose only `browser_status`, `browser_exec`, and `browser_screenshot` (all other `browser_*` and `app_*` tools remain callable inside `browser_exec`).
 
 ## Configuration
 

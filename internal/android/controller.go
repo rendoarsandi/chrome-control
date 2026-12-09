@@ -1,0 +1,1358 @@
+package android
+
+import (
+	"context"
+	"fmt"
+	"net/url"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/rendoarsandi/chrome-control/internal/adb"
+	"github.com/rendoarsandi/chrome-control/internal/config"
+	"github.com/rendoarsandi/chrome-control/internal/errs"
+)
+
+var (
+	packagePattern  = regexp.MustCompile(`^[a-zA-Z0-9._]{2,200}$`)
+	activityPattern = regexp.MustCompile(`^[a-zA-Z0-9._/$]{1,250}$`)
+	keycodePattern  = regexp.MustCompile(`^(?:KEYCODE_[A-Z0-9_]+|\d{1,4})$`)
+	dumpTmpPath     = "/data/local/tmp/chrome_control_ui.xml"
+)
+
+// Options configures Controller (primarily for testing).
+type Options struct {
+	ADBRunner      adb.Runner
+	ADBBytesRunner adb.BytesRunner
+}
+
+// Controller manages native Android app automation over ADB without requiring Chrome CDP.
+type Controller struct {
+	mu           sync.Mutex
+	cfg          config.Config
+	run          adb.Runner
+	runBytes     adb.BytesRunner
+	serial       string
+	screenW      int
+	screenH      int
+	snapSeq      int
+	lastSnapID   string
+	lastSnapshot map[string]any
+	refs         map[string]Element
+	lastElements []Element
+}
+
+// NewController creates a new Android app controller.
+func NewController(cfg config.Config, opts Options) *Controller {
+	run := opts.ADBRunner
+	runBytes := opts.ADBBytesRunner
+	if run == nil {
+		run = adb.DefaultRunner
+	}
+	if runBytes == nil {
+		if opts.ADBRunner != nil {
+			r := opts.ADBRunner
+			runBytes = func(ctx context.Context, name string, args []string) ([]byte, string, error) {
+				out, stderr, err := r(ctx, name, args)
+				return []byte(out), stderr, err
+			}
+		} else {
+			runBytes = adb.DefaultBytesRunner
+		}
+	}
+	return &Controller{
+		cfg:      cfg,
+		run:      run,
+		runBytes: runBytes,
+		refs:     make(map[string]Element),
+	}
+}
+
+// SetSerial updates the configured device serial (e.g. from browser_status or app_status).
+func (c *Controller) SetSerial(serial string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.cfg.Serial = strings.TrimSpace(serial)
+	c.serial = ""
+	c.screenW = 0
+	c.screenH = 0
+	c.clearRefsLocked()
+}
+
+// ResolvedSerial returns the active ADB serial if resolved.
+func (c *Controller) ResolvedSerial() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.serial
+}
+
+func (c *Controller) clearRefsLocked() {
+	c.refs = make(map[string]Element)
+	c.lastElements = nil
+}
+
+// ClearRefs invalidates previously issued UI element refs after an input action.
+func (c *Controller) ClearRefs() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.clearRefsLocked()
+}
+
+func (c *Controller) ensureSerial(ctx context.Context, reconnect bool) (string, error) {
+	c.mu.Lock()
+	cached := c.serial
+	configured := c.cfg.Serial
+	run := c.run
+	c.mu.Unlock()
+
+	if cached != "" && !reconnect {
+		return cached, nil
+	}
+	serial, err := adb.ResolveDevice(ctx, configured, run, reconnect)
+	if err != nil {
+		return "", err
+	}
+	c.mu.Lock()
+	c.serial = serial
+	if c.cfg.Serial != "" && c.cfg.Serial != serial {
+		c.cfg.Serial = serial
+	}
+	c.mu.Unlock()
+	return serial, nil
+}
+
+func (c *Controller) runADB(ctx context.Context, timeout time.Duration, args ...string) (string, string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", "", err
+	}
+	tctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return c.run(tctx, "adb", args)
+}
+
+func (c *Controller) runADBBytes(ctx context.Context, timeout time.Duration, args ...string) ([]byte, string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
+	}
+	tctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return c.runBytes(tctx, "adb", args)
+}
+
+func (c *Controller) actionTimeout() time.Duration {
+	c.mu.Lock()
+	ms := c.cfg.ActionTimeout
+	c.mu.Unlock()
+	if ms < 1000 {
+		ms = 8000
+	}
+	return time.Duration(ms) * time.Millisecond
+}
+
+func (c *Controller) ensureScreenSize(ctx context.Context, serial string) (int, int) {
+	c.mu.Lock()
+	w, h := c.screenW, c.screenH
+	c.mu.Unlock()
+	if w > 0 && h > 0 {
+		return w, h
+	}
+	out, _, err := c.runADB(ctx, 4*time.Second, "-s", serial, "shell", "wm", "size")
+	if err == nil {
+		w, h = ParseScreenSize(out)
+		if w > 0 && h > 0 {
+			c.mu.Lock()
+			c.screenW, c.screenH = w, h
+			c.mu.Unlock()
+			return w, h
+		}
+	}
+	return 1080, 2400
+}
+
+func (c *Controller) currentForeground(ctx context.Context, serial string) (pkg, activity string) {
+	out, _, err := c.runADB(ctx, 4*time.Second, "-s", serial, "shell", "dumpsys", "window", "displays")
+	if err == nil {
+		pkg, activity = ParseForeground(out)
+	}
+	if pkg == "" {
+		if out2, _, err2 := c.runADB(ctx, 4*time.Second, "-s", serial, "shell", "dumpsys", "activity", "activities"); err2 == nil {
+			pkg, activity = ParseForeground(out2)
+		}
+	}
+	return pkg, activity
+}
+
+// StatusOptions configures Controller.Status.
+type StatusOptions struct {
+	Reconnect     bool
+	AndroidSerial string
+}
+
+// Status checks ADB connectivity and inspects foreground app, screen size, and power/lock state.
+func (c *Controller) Status(ctx context.Context, opts StatusOptions) (map[string]any, error) {
+	if strings.TrimSpace(opts.AndroidSerial) != "" {
+		c.SetSerial(opts.AndroidSerial)
+	}
+	serial, err := c.ensureSerial(ctx, opts.Reconnect || strings.TrimSpace(opts.AndroidSerial) != "")
+	if err != nil {
+		return nil, err
+	}
+	w, h := c.ensureScreenSize(ctx, serial)
+	pkg, act := c.currentForeground(ctx, serial)
+
+	out := map[string]any{
+		"connected":      true,
+		"android_serial": serial,
+		"screen":         map[string]any{"width": w, "height": h},
+	}
+	if pkg != "" {
+		out["package"] = pkg
+	}
+	if act != "" {
+		out["activity"] = act
+	}
+	if powerOut, _, perr := c.runADB(ctx, 4*time.Second, "-s", serial, "shell", "dumpsys", "power"); perr == nil {
+		awakeKnown, awake, lockedKnown, locked := ParsePowerState(powerOut)
+		if awakeKnown {
+			out["screen_awake"] = awake
+		}
+		if lockedKnown {
+			out["locked"] = locked
+		}
+	}
+	return out, nil
+}
+
+// SnapshotOptions configures Controller.Snapshot.
+type SnapshotOptions struct {
+	Format          string // "compact" or "json"
+	Filter          string
+	InteractiveOnly bool
+	IncludeBounds   bool
+	MaxElements     int
+}
+
+func (c *Controller) dumpUIXML(ctx context.Context, serial string) (string, error) {
+	timeout := c.actionTimeout()
+	if timeout < 8*time.Second {
+		timeout = 8 * time.Second
+	}
+	// Fast path: dump directly to /dev/tty in one ADB round-trip.
+	rawBytes, stderr, err := c.runADBBytes(ctx, timeout, "-s", serial, "shell", "uiautomator", "dump", "/dev/tty")
+	raw := string(rawBytes)
+	if err == nil && strings.Contains(raw, "</hierarchy>") {
+		return raw, nil
+	}
+	// Fallback path: write to /data/local/tmp and cat it.
+	_, dumpErr, err2 := c.runADB(ctx, timeout, "-s", serial, "shell", "uiautomator", "dump", dumpTmpPath)
+	if err2 != nil {
+		detail := strings.TrimSpace(dumpErr)
+		if detail == "" {
+			detail = strings.TrimSpace(stderr)
+		}
+		if detail == "" {
+			detail = err2.Error()
+		}
+		return "", errs.New(
+			"UI_DUMP_FAILED",
+			"Failed to dump Android UI hierarchy: "+detail,
+			"Ensure the screen is unlocked and not mid-animation. Fall back to app_screenshot and coordinate app_tap on games or FLAG_SECURE screens.",
+			nil,
+		)
+	}
+	fileBytes, catStderr, err3 := c.runADBBytes(ctx, timeout, "-s", serial, "shell", "cat", dumpTmpPath)
+	_, _, _ = c.runADB(ctx, 2*time.Second, "-s", serial, "shell", "rm", "-f", dumpTmpPath)
+	if err3 != nil || !strings.Contains(string(fileBytes), "</hierarchy>") {
+		detail := strings.TrimSpace(catStderr)
+		if detail == "" && err3 != nil {
+			detail = err3.Error()
+		}
+		if detail == "" {
+			detail = "empty uiautomator XML"
+		}
+		return "", errs.New(
+			"UI_DUMP_FAILED",
+			"Failed to read Android UI hierarchy: "+detail,
+			"Try again after the screen settles, or use app_screenshot and coordinate app_tap.",
+			nil,
+		)
+	}
+	return string(fileBytes), nil
+}
+
+// Snapshot dumps the current Android UI accessibility hierarchy and caches refs (a1, a2, ...).
+func (c *Controller) Snapshot(ctx context.Context, opts SnapshotOptions) (map[string]any, error) {
+	serial, err := c.ensureSerial(ctx, false)
+	if err != nil {
+		return nil, err
+	}
+	rawXML, err := c.dumpUIXML(ctx, serial)
+	if err != nil {
+		return nil, err
+	}
+	elements, rootPkg, rotation, truncated, err := ParseHierarchy(rawXML, ParseOptions{
+		Filter:          opts.Filter,
+		InteractiveOnly: opts.InteractiveOnly,
+		MaxElements:     opts.MaxElements,
+	})
+	if err != nil {
+		return nil, errs.New("UI_PARSE_FAILED", err.Error(), "Retry app_snapshot or use app_screenshot for visual inspection.", nil)
+	}
+
+	fgPkg, fgAct := c.currentForeground(ctx, serial)
+	if fgPkg == "" {
+		fgPkg = rootPkg
+	}
+	w, h := c.ensureScreenSize(ctx, serial)
+
+	c.mu.Lock()
+	c.snapSeq++
+	snapID := fmt.Sprintf("asnap_%d", c.snapSeq)
+	prevSnap := c.lastSnapshot
+	refMap := make(map[string]Element, len(elements))
+	for _, el := range elements {
+		refMap[el.Ref] = el
+	}
+	c.refs = refMap
+	c.lastElements = append([]Element(nil), elements...)
+	c.lastSnapID = snapID
+	defaultFormat := c.cfg.SnapshotFormat
+	c.mu.Unlock()
+
+	format := strings.TrimSpace(opts.Format)
+	if format == "" {
+		format = defaultFormat
+	}
+	if format != "json" {
+		format = "compact"
+	}
+
+	internalSnap := map[string]any{
+		"snapshot_id": snapID,
+		"package":     fgPkg,
+		"activity":    fgAct,
+		"_elements":   elements,
+	}
+	changes := DiffSnapshots(prevSnap, internalSnap)
+
+	c.mu.Lock()
+	c.lastSnapshot = internalSnap
+	c.mu.Unlock()
+
+	snap := map[string]any{
+		"snapshot_id":    snapID,
+		"android_serial": serial,
+		"package":        fgPkg,
+		"activity":       fgAct,
+		"rotation":       rotation,
+		"screen":         map[string]any{"width": w, "height": h},
+		"element_count":  len(elements),
+		"format":         format,
+	}
+	if truncated {
+		snap["truncated"] = true
+	}
+	if changes != nil {
+		snap["changes"] = changes
+	}
+	if format == "compact" {
+		snap["elements_text"] = FormatCompactElements(elements, opts.IncludeBounds)
+	} else {
+		snap["elements"] = elements
+	}
+	return snap, nil
+}
+
+// ScreenshotOptions configures Controller.Screenshot.
+type ScreenshotOptions struct {
+	MaxDim   int
+	Annotate bool
+}
+
+// Screenshot captures the Android display as a base64 JPEG with optional Set-of-Marks ref boxes.
+func (c *Controller) Screenshot(ctx context.Context, opts ScreenshotOptions) (string, map[string]any, error) {
+	serial, err := c.ensureSerial(ctx, false)
+	if err != nil {
+		return "", nil, err
+	}
+	var elems []Element
+	var snapID string
+	if opts.Annotate {
+		c.mu.Lock()
+		hasRefs := len(c.lastElements) > 0
+		elems = append([]Element(nil), c.lastElements...)
+		snapID = c.lastSnapID
+		c.mu.Unlock()
+		if !hasRefs {
+			if _, serr := c.Snapshot(ctx, SnapshotOptions{}); serr == nil {
+				c.mu.Lock()
+				elems = append([]Element(nil), c.lastElements...)
+				snapID = c.lastSnapID
+				c.mu.Unlock()
+			}
+		}
+	}
+
+	timeout := c.actionTimeout()
+	if timeout < 10*time.Second {
+		timeout = 10 * time.Second
+	}
+	pngBytes, stderr, err := c.runADBBytes(ctx, timeout, "-s", serial, "exec-out", "screencap", "-p")
+	if err != nil {
+		detail := strings.TrimSpace(stderr)
+		if detail == "" {
+			detail = err.Error()
+		}
+		return "", nil, errs.New("SCREENSHOT_FAILED", "Failed to capture Android screen: "+detail, "Check adb devices and ensure the device is connected and awake.", nil)
+	}
+	b64, meta, err := ProcessScreenshot(pngBytes, opts.MaxDim, elems, opts.Annotate)
+	if err != nil {
+		return "", nil, errs.New("SCREENSHOT_FAILED", err.Error(), "Retry app_screenshot; FLAG_SECURE apps may block screenshots.", nil)
+	}
+	meta["android_serial"] = serial
+	if opts.Annotate && snapID != "" {
+		meta["snapshot_id"] = snapID
+	}
+	return b64, meta, nil
+}
+
+func (c *Controller) resolveTarget(ctx context.Context, ref, text, resourceID string) (Element, error) {
+	if ref != "" {
+		c.mu.Lock()
+		el, ok := c.refs[ref]
+		c.mu.Unlock()
+		if !ok {
+			return Element{}, errs.New("STALE_REF", fmt.Sprintf("Unknown or stale Android UI ref %q.", ref), "Call app_snapshot first to get fresh a1/a2 refs.", nil)
+		}
+		return el, nil
+	}
+	// Convenience targeting by text or resource_id: check cached elements first, then refresh snapshot once.
+	find := func(list []Element) (Element, bool) {
+		tLower := strings.ToLower(strings.TrimSpace(text))
+		idLower := strings.ToLower(strings.TrimSpace(resourceID))
+		// Exact match pass
+		for _, el := range list {
+			if idLower != "" && (strings.EqualFold(el.ResourceID, idLower) || strings.EqualFold(el.ShortID, idLower)) {
+				return el, true
+			}
+			if tLower != "" && (strings.EqualFold(el.Text, tLower) || strings.EqualFold(el.ContentDesc, tLower)) {
+				return el, true
+			}
+		}
+		// Substring match pass
+		for _, el := range list {
+			if idLower != "" && (strings.Contains(strings.ToLower(el.ResourceID), idLower) || strings.Contains(strings.ToLower(el.ShortID), idLower)) {
+				return el, true
+			}
+			if tLower != "" && (strings.Contains(strings.ToLower(el.Text), tLower) || strings.Contains(strings.ToLower(el.ContentDesc), tLower)) {
+				return el, true
+			}
+		}
+		return Element{}, false
+	}
+
+	c.mu.Lock()
+	cached := append([]Element(nil), c.lastElements...)
+	c.mu.Unlock()
+	if el, ok := find(cached); ok {
+		return el, nil
+	}
+	if _, err := c.Snapshot(ctx, SnapshotOptions{}); err != nil {
+		return Element{}, err
+	}
+	c.mu.Lock()
+	fresh := append([]Element(nil), c.lastElements...)
+	c.mu.Unlock()
+	if el, ok := find(fresh); ok {
+		return el, nil
+	}
+	return Element{}, errs.New("ELEMENT_NOT_FOUND", "No matching Android UI element found.", "Inspect app_snapshot to verify visible text/resource_id, or scroll first.", nil)
+}
+
+// WaitOptions configures post-action or standalone waiting on Android UI conditions.
+type WaitOptions struct {
+	Text          string
+	TextAbsent    string
+	ResourceID    string
+	Package       string
+	PackageAbsent string
+	MS            int
+	TimeoutMS     int
+}
+
+// Wait waits for a UI condition or bounded delay.
+func (c *Controller) Wait(ctx context.Context, opts WaitOptions) (map[string]any, error) {
+	hasCond := opts.Text != "" || opts.TextAbsent != "" || opts.ResourceID != "" || opts.Package != "" || opts.PackageAbsent != ""
+	if !hasCond {
+		ms := opts.MS
+		if ms <= 0 {
+			ms = 500
+		}
+		if ms > 5000 {
+			ms = 5000
+		}
+		timer := time.NewTimer(time.Duration(ms) * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+		return map[string]any{"waited_ms": ms, "matched": true}, nil
+	}
+
+	timeoutMS := opts.TimeoutMS
+	if timeoutMS <= 0 {
+		timeoutMS = 8000
+	}
+	if timeoutMS > 25000 {
+		timeoutMS = 25000
+	}
+	deadline := time.Now().Add(time.Duration(timeoutMS) * time.Millisecond)
+	started := time.Now()
+	var lastSnap map[string]any
+
+	for {
+		snap, err := c.Snapshot(ctx, SnapshotOptions{})
+		if err == nil {
+			lastSnap = snap
+			if c.matchesWait(opts, snap) {
+				return map[string]any{
+					"matched":    true,
+					"elapsed_ms": time.Since(started).Milliseconds(),
+					"snapshot":   snap,
+				}, nil
+			}
+		}
+		if time.Now().After(deadline) {
+			return nil, errs.New("WAIT_TIMEOUT", fmt.Sprintf("Android wait condition not met within %d ms.", timeoutMS), "Inspect app_snapshot or app_screenshot to see the current screen state.", map[string]any{"last_snapshot": lastSnap})
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(350 * time.Millisecond):
+		}
+	}
+}
+
+func (c *Controller) matchesWait(opts WaitOptions, snap map[string]any) bool {
+	pkg, _ := snap["package"].(string)
+	if opts.Package != "" && !strings.EqualFold(pkg, opts.Package) {
+		return false
+	}
+	if opts.PackageAbsent != "" && strings.EqualFold(pkg, opts.PackageAbsent) {
+		return false
+	}
+	c.mu.Lock()
+	elems := append([]Element(nil), c.lastElements...)
+	c.mu.Unlock()
+
+	if opts.Text != "" {
+		needle := strings.ToLower(opts.Text)
+		found := false
+		for _, el := range elems {
+			if strings.Contains(strings.ToLower(el.Text), needle) || strings.Contains(strings.ToLower(el.ContentDesc), needle) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	if opts.TextAbsent != "" {
+		needle := strings.ToLower(opts.TextAbsent)
+		for _, el := range elems {
+			if strings.Contains(strings.ToLower(el.Text), needle) || strings.Contains(strings.ToLower(el.ContentDesc), needle) {
+				return false
+			}
+		}
+	}
+	if opts.ResourceID != "" {
+		needle := strings.ToLower(opts.ResourceID)
+		found := false
+		for _, el := range elems {
+			if strings.Contains(strings.ToLower(el.ResourceID), needle) || strings.EqualFold(el.ShortID, needle) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *Controller) observeAfterAction(ctx context.Context, payload map[string]any, waitFor *WaitOptions, includeSnapshot bool) map[string]any {
+	if waitFor != nil {
+		wres, werr := c.Wait(ctx, *waitFor)
+		if werr != nil {
+			payload["wait_error"] = errs.Describe(werr)
+		} else {
+			if snap, ok := wres["snapshot"].(map[string]any); ok && includeSnapshot {
+				payload["snapshot"] = snap
+				delete(wres, "snapshot")
+				payload["wait"] = wres
+				return payload
+			}
+			payload["wait"] = wres
+		}
+	}
+	if includeSnapshot {
+		snap, serr := c.Snapshot(ctx, SnapshotOptions{})
+		if serr != nil {
+			payload["observation_error"] = errs.Describe(serr)
+		} else {
+			payload["snapshot"] = snap
+		}
+	}
+	return payload
+}
+
+// TapOptions configures Controller.Tap.
+type TapOptions struct {
+	Ref             string
+	Text            string
+	ResourceID      string
+	X               *int
+	Y               *int
+	LongPress       bool
+	DurationMS      int
+	TapCount        int
+	WaitFor         *WaitOptions
+	IncludeSnapshot bool
+}
+
+// Tap taps or long-presses an element (by ref, text, resource_id) or explicit pixel coordinates.
+func (c *Controller) Tap(ctx context.Context, opts TapOptions) (map[string]any, error) {
+	serial, err := c.ensureSerial(ctx, false)
+	if err != nil {
+		return nil, err
+	}
+	var x, y int
+	var targetMeta map[string]any
+	if opts.Ref != "" || opts.Text != "" || opts.ResourceID != "" {
+		el, err := c.resolveTarget(ctx, opts.Ref, opts.Text, opts.ResourceID)
+		if err != nil {
+			return nil, err
+		}
+		x, y = el.Bounds.CX, el.Bounds.CY
+		targetMeta = map[string]any{"ref": el.Ref, "label": el.DisplayLabel(), "resource_id": el.ResourceID}
+	} else if opts.X != nil && opts.Y != nil {
+		x, y = *opts.X, *opts.Y
+	} else {
+		return nil, errs.New("INVALID_ARGUMENTS", "Provide ref, text, resource_id, or both x and y coordinates.", "Inspect app_snapshot for refs or app_screenshot for coordinates.", nil)
+	}
+	if x < 0 || y < 0 {
+		return nil, errs.New("INVALID_ARGUMENTS", "Tap coordinates must be non-negative.", "Use valid screen pixel coordinates.", nil)
+	}
+
+	if opts.LongPress {
+		dur := opts.DurationMS
+		if dur <= 0 {
+			dur = 700
+		}
+		if dur > 5000 {
+			dur = 5000
+		}
+		if _, stderr, err := c.runADB(ctx, c.actionTimeout(), "-s", serial, "shell", "input", "swipe",
+			strconv.Itoa(x), strconv.Itoa(y), strconv.Itoa(x), strconv.Itoa(y), strconv.Itoa(dur)); err != nil {
+			return nil, wrapInputErr("long_press", stderr, err)
+		}
+	} else {
+		count := opts.TapCount
+		if count < 1 {
+			count = 1
+		}
+		if count > 3 {
+			count = 3
+		}
+		for i := 0; i < count; i++ {
+			if _, stderr, err := c.runADB(ctx, c.actionTimeout(), "-s", serial, "shell", "input", "tap",
+				strconv.Itoa(x), strconv.Itoa(y)); err != nil {
+				return nil, wrapInputErr("tap", stderr, err)
+			}
+			if i+1 < count {
+				time.Sleep(80 * time.Millisecond)
+			}
+		}
+	}
+
+	c.ClearRefs()
+	out := map[string]any{
+		"action":     "tap",
+		"executed":   true,
+		"x":          x,
+		"y":          y,
+		"long_press": opts.LongPress,
+	}
+	if targetMeta != nil {
+		out["target"] = targetMeta
+	}
+	return c.observeAfterAction(ctx, out, opts.WaitFor, opts.IncludeSnapshot), nil
+}
+
+// SwipeOptions configures Controller.Swipe.
+type SwipeOptions struct {
+	Direction       string // "up", "down", "left", "right"
+	Ref             string
+	Distance        float64 // 0.1..0.9 of box/screen
+	X1, Y1, X2, Y2  *int
+	DurationMS      int
+	WaitFor         *WaitOptions
+	IncludeSnapshot bool
+}
+
+// Swipe performs a directional scroll/swipe or an explicit coordinate swipe.
+func (c *Controller) Swipe(ctx context.Context, opts SwipeOptions) (map[string]any, error) {
+	serial, err := c.ensureSerial(ctx, false)
+	if err != nil {
+		return nil, err
+	}
+	var x1, y1, x2, y2 int
+	if opts.X1 != nil && opts.Y1 != nil && opts.X2 != nil && opts.Y2 != nil {
+		x1, y1, x2, y2 = *opts.X1, *opts.Y1, *opts.X2, *opts.Y2
+	} else if opts.Direction != "" {
+		var box Rect
+		if opts.Ref != "" {
+			el, err := c.resolveTarget(ctx, opts.Ref, "", "")
+			if err != nil {
+				return nil, err
+			}
+			box = el.Bounds
+		} else {
+			w, h := c.ensureScreenSize(ctx, serial)
+			box = Rect{X: 0, Y: 0, Width: w, Height: h, CX: w / 2, CY: h / 2}
+		}
+		dist := opts.Distance
+		if dist <= 0 {
+			dist = 0.55
+		}
+		if dist < 0.1 {
+			dist = 0.1
+		}
+		if dist > 0.9 {
+			dist = 0.9
+		}
+		halfDX := int(float64(box.Width) * dist / 2)
+		halfDY := int(float64(box.Height) * dist / 2)
+		switch strings.ToLower(strings.TrimSpace(opts.Direction)) {
+		case "up":
+			// Swipe finger up (scrolls content down)
+			x1, x2 = box.CX, box.CX
+			y1, y2 = box.CY+halfDY, box.CY-halfDY
+		case "down":
+			// Swipe finger down (scrolls content up)
+			x1, x2 = box.CX, box.CX
+			y1, y2 = box.CY-halfDY, box.CY+halfDY
+		case "left":
+			y1, y2 = box.CY, box.CY
+			x1, x2 = box.CX+halfDX, box.CX-halfDX
+		case "right":
+			y1, y2 = box.CY, box.CY
+			x1, x2 = box.CX-halfDX, box.CX+halfDX
+		default:
+			return nil, errs.New("INVALID_ARGUMENTS", "direction must be up, down, left, or right.", "Pass a valid swipe direction or explicit x1,y1,x2,y2 coordinates.", nil)
+		}
+	} else {
+		return nil, errs.New("INVALID_ARGUMENTS", "Provide direction or explicit x1, y1, x2, y2 coordinates.", "Example: direction: \"up\" to scroll down.", nil)
+	}
+
+	dur := opts.DurationMS
+	if dur <= 0 {
+		dur = 300
+	}
+	if dur < 50 {
+		dur = 50
+	}
+	if dur > 5000 {
+		dur = 5000
+	}
+
+	if _, stderr, err := c.runADB(ctx, c.actionTimeout(), "-s", serial, "shell", "input", "swipe",
+		strconv.Itoa(x1), strconv.Itoa(y1), strconv.Itoa(x2), strconv.Itoa(y2), strconv.Itoa(dur)); err != nil {
+		return nil, wrapInputErr("swipe", stderr, err)
+	}
+
+	c.ClearRefs()
+	out := map[string]any{
+		"action":      "swipe",
+		"executed":    true,
+		"from":        map[string]any{"x": x1, "y": y1},
+		"to":          map[string]any{"x": x2, "y": y2},
+		"duration_ms": dur,
+	}
+	if opts.Direction != "" {
+		out["direction"] = opts.Direction
+	}
+	return c.observeAfterAction(ctx, out, opts.WaitFor, opts.IncludeSnapshot), nil
+}
+
+// TypeOptions configures Controller.Type.
+type TypeOptions struct {
+	Ref             string
+	Text            string
+	Clear           bool
+	PressEnter      bool
+	WaitFor         *WaitOptions
+	IncludeSnapshot bool
+}
+
+// Type focuses an optional ref, optionally clears existing input, and types ASCII text via ADB.
+func (c *Controller) Type(ctx context.Context, opts TypeOptions) (map[string]any, error) {
+	serial, err := c.ensureSerial(ctx, false)
+	if err != nil {
+		return nil, err
+	}
+	// Validate ASCII before sending any keystrokes (Android `input text` only accepts printable ASCII).
+	for _, r := range opts.Text {
+		if r == '\n' || r == '\r' || r == '\t' {
+			continue
+		}
+		if r < 32 || r > 126 {
+			return nil, errs.New(
+				"UNSUPPORTED_CHARACTERS",
+				fmt.Sprintf("Android adb input text only supports printable ASCII characters (found %q).", r),
+				"Use ASCII characters, or paste Unicode text through an app/clipboard workflow.",
+				nil,
+			)
+		}
+	}
+
+	if opts.Ref != "" {
+		el, err := c.resolveTarget(ctx, opts.Ref, "", "")
+		if err != nil {
+			return nil, err
+		}
+		if _, stderr, err := c.runADB(ctx, c.actionTimeout(), "-s", serial, "shell", "input", "tap",
+			strconv.Itoa(el.Bounds.CX), strconv.Itoa(el.Bounds.CY)); err != nil {
+			return nil, wrapInputErr("tap_before_type", stderr, err)
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+
+	if opts.Clear {
+		// Move to end, select all (Ctrl+A via keycombination on API 33+ or fallback move-end + DEL burst).
+		_, _, _ = c.runADB(ctx, c.actionTimeout(), "-s", serial, "shell", "input", "keycombination", "113", "29")
+		_, _, _ = c.runADB(ctx, c.actionTimeout(), "-s", serial, "shell", "input", "keyevent", "KEYCODE_DEL")
+	}
+
+	normalized := strings.ReplaceAll(opts.Text, "\r\n", "\n")
+	lines := strings.Split(normalized, "\n")
+	for li, line := range lines {
+		segments := strings.Split(line, "\t")
+		for si, seg := range segments {
+			if seg != "" {
+				encoded := encodeInputText(seg)
+				if _, stderr, err := c.runADB(ctx, c.actionTimeout(), "-s", serial, "shell", "input", "text", encoded); err != nil {
+					return nil, wrapInputErr("type", stderr, err)
+				}
+			}
+			if si+1 < len(segments) {
+				if _, stderr, err := c.runADB(ctx, c.actionTimeout(), "-s", serial, "shell", "input", "keyevent", "KEYCODE_TAB"); err != nil {
+					return nil, wrapInputErr("tab", stderr, err)
+				}
+			}
+		}
+		if li+1 < len(lines) {
+			if _, stderr, err := c.runADB(ctx, c.actionTimeout(), "-s", serial, "shell", "input", "keyevent", "KEYCODE_ENTER"); err != nil {
+				return nil, wrapInputErr("enter", stderr, err)
+			}
+		}
+	}
+
+	if opts.PressEnter {
+		if _, stderr, err := c.runADB(ctx, c.actionTimeout(), "-s", serial, "shell", "input", "keyevent", "KEYCODE_ENTER"); err != nil {
+			return nil, wrapInputErr("enter", stderr, err)
+		}
+	}
+
+	c.ClearRefs()
+	out := map[string]any{
+		"action":      "type",
+		"executed":    true,
+		"length":      len(opts.Text),
+		"press_enter": opts.PressEnter,
+	}
+	if opts.Ref != "" {
+		out["ref"] = opts.Ref
+	}
+	return c.observeAfterAction(ctx, out, opts.WaitFor, opts.IncludeSnapshot), nil
+}
+
+// encodeInputText formats printable ASCII for `adb shell input text` safely through /system/bin/sh.
+func encodeInputText(s string) string {
+	// Android's `input text` interprets `%s` as space. Single-quoting prevents /system/bin/sh expansion.
+	withSpaces := strings.ReplaceAll(s, " ", "%s")
+	return shellQuote(withSpaces)
+}
+
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+var namedKeys = map[string]string{
+	"back":             "KEYCODE_BACK",
+	"home":             "KEYCODE_HOME",
+	"recents":          "KEYCODE_APP_SWITCH",
+	"app_switch":       "KEYCODE_APP_SWITCH",
+	"overview":         "KEYCODE_APP_SWITCH",
+	"enter":            "KEYCODE_ENTER",
+	"return":           "KEYCODE_ENTER",
+	"tab":              "KEYCODE_TAB",
+	"space":            "KEYCODE_SPACE",
+	"escape":           "KEYCODE_ESCAPE",
+	"esc":              "KEYCODE_ESCAPE",
+	"delete":           "KEYCODE_DEL",
+	"backspace":        "KEYCODE_DEL",
+	"forward_delete":   "KEYCODE_FORWARD_DEL",
+	"power":            "KEYCODE_POWER",
+	"wakeup":           "KEYCODE_WAKEUP",
+	"wake":             "KEYCODE_WAKEUP",
+	"sleep":            "KEYCODE_SLEEP",
+	"volume_up":        "KEYCODE_VOLUME_UP",
+	"volume_down":      "KEYCODE_VOLUME_DOWN",
+	"volume_mute":      "KEYCODE_VOLUME_MUTE",
+	"menu":             "KEYCODE_MENU",
+	"search":           "KEYCODE_SEARCH",
+	"up":               "KEYCODE_DPAD_UP",
+	"down":             "KEYCODE_DPAD_DOWN",
+	"left":             "KEYCODE_DPAD_LEFT",
+	"right":            "KEYCODE_DPAD_RIGHT",
+	"center":           "KEYCODE_DPAD_CENTER",
+	"media_play_pause": "KEYCODE_MEDIA_PLAY_PAUSE",
+	"media_next":       "KEYCODE_MEDIA_NEXT",
+	"media_prev":       "KEYCODE_MEDIA_PREVIOUS",
+	"copy":             "KEYCODE_COPY",
+	"paste":            "KEYCODE_PASTE",
+	"cut":              "KEYCODE_CUT",
+	"notifications":    "STATUSBAR_NOTIFICATIONS",
+	"quick_settings":   "STATUSBAR_SETTINGS",
+}
+
+// KeyOptions configures Controller.Key.
+type KeyOptions struct {
+	Key             string
+	LongPress       bool
+	WaitFor         *WaitOptions
+	IncludeSnapshot bool
+}
+
+// Key sends an Android hardware/navigation keyevent (or statusbar shortcut).
+func (c *Controller) Key(ctx context.Context, opts KeyOptions) (map[string]any, error) {
+	serial, err := c.ensureSerial(ctx, false)
+	if err != nil {
+		return nil, err
+	}
+	raw := strings.TrimSpace(opts.Key)
+	if raw == "" {
+		return nil, errs.New("INVALID_ARGUMENTS", "key is required.", "Use a named key such as back, home, recents, enter, wakeup, or a KEYCODE_* name.", nil)
+	}
+	resolved, ok := namedKeys[strings.ToLower(raw)]
+	if !ok {
+		upper := strings.ToUpper(raw)
+		if keycodePattern.MatchString(upper) {
+			resolved = upper
+		} else {
+			return nil, errs.New("INVALID_ARGUMENTS", fmt.Sprintf("Unsupported Android key %q.", raw), "Use back, home, recents, enter, tab, delete, wakeup, volume_up, notifications, or a KEYCODE_* name.", nil)
+		}
+	}
+
+	if resolved == "STATUSBAR_NOTIFICATIONS" {
+		if _, stderr, err := c.runADB(ctx, c.actionTimeout(), "-s", serial, "shell", "cmd", "statusbar", "expand-notifications"); err != nil {
+			return nil, wrapInputErr("notifications", stderr, err)
+		}
+	} else if resolved == "STATUSBAR_SETTINGS" {
+		if _, stderr, err := c.runADB(ctx, c.actionTimeout(), "-s", serial, "shell", "cmd", "statusbar", "expand-settings"); err != nil {
+			return nil, wrapInputErr("quick_settings", stderr, err)
+		}
+	} else {
+		args := []string{"-s", serial, "shell", "input", "keyevent"}
+		if opts.LongPress {
+			args = append(args, "--longpress")
+		}
+		args = append(args, resolved)
+		if _, stderr, err := c.runADB(ctx, c.actionTimeout(), args...); err != nil {
+			return nil, wrapInputErr("keyevent", stderr, err)
+		}
+	}
+
+	c.ClearRefs()
+	out := map[string]any{
+		"action":   "key",
+		"executed": true,
+		"key":      raw,
+		"keycode":  resolved,
+	}
+	return c.observeAfterAction(ctx, out, opts.WaitFor, opts.IncludeSnapshot), nil
+}
+
+// ManageOptions configures Controller.Manage.
+type ManageOptions struct {
+	Operation       string // "launch", "stop", "list", "current", "open_uri"
+	Package         string
+	Activity        string
+	URI             string
+	Filter          string
+	IncludeSystem   bool
+	WaitFor         *WaitOptions
+	IncludeSnapshot bool
+}
+
+// Manage launches, stops, lists, or inspects Android apps.
+func (c *Controller) Manage(ctx context.Context, opts ManageOptions) (map[string]any, error) {
+	serial, err := c.ensureSerial(ctx, false)
+	if err != nil {
+		return nil, err
+	}
+	op := strings.ToLower(strings.TrimSpace(opts.Operation))
+	switch op {
+	case "current":
+		pkg, act := c.currentForeground(ctx, serial)
+		w, h := c.ensureScreenSize(ctx, serial)
+		return map[string]any{
+			"operation":      "current",
+			"android_serial": serial,
+			"package":        pkg,
+			"activity":       act,
+			"screen":         map[string]any{"width": w, "height": h},
+		}, nil
+
+	case "list":
+		args := []string{"-s", serial, "shell", "pm", "list", "packages"}
+		if !opts.IncludeSystem {
+			args = append(args, "-3")
+		}
+		stdout, stderr, err := c.runADB(ctx, c.actionTimeout(), args...)
+		if err != nil {
+			return nil, wrapInputErr("list_packages", stderr, err)
+		}
+		pkgs := ParsePackages(stdout, opts.Filter)
+		sort.Strings(pkgs)
+		truncated := false
+		if len(pkgs) > 200 {
+			pkgs = pkgs[:200]
+			truncated = true
+		}
+		out := map[string]any{
+			"operation": "list",
+			"packages":  pkgs,
+			"count":     len(pkgs),
+		}
+		if truncated {
+			out["truncated"] = true
+		}
+		return out, nil
+
+	case "launch":
+		pkg := strings.TrimSpace(opts.Package)
+		if !packagePattern.MatchString(pkg) {
+			return nil, errs.New("INVALID_ARGUMENTS", "Valid Android package name is required for launch.", "Call app_manage with operation: \"list\" to find package names.", nil)
+		}
+		act := strings.TrimSpace(opts.Activity)
+		if act != "" {
+			if !activityPattern.MatchString(act) {
+				return nil, errs.New("INVALID_ARGUMENTS", "Invalid Android activity name.", "Use a component class name such as .MainActivity or com.example.MainActivity.", nil)
+			}
+			comp := pkg + "/" + act
+			if _, stderr, err := c.runADB(ctx, c.actionTimeout(), "-s", serial, "shell", "am", "start", "-n", comp); err != nil {
+				return nil, wrapInputErr("launch", stderr, err)
+			}
+		} else {
+			// Try monkey launcher intent first (works for virtually all user apps without knowing activity name).
+			outStr, stderr, err := c.runADB(ctx, c.actionTimeout(), "-s", serial, "shell", "monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1")
+			if err != nil || strings.Contains(strings.ToLower(outStr), "no activities found") {
+				// Fallback to am start MAIN/LAUNCHER with package restriction.
+				if _, stderr2, err2 := c.runADB(ctx, c.actionTimeout(), "-s", serial, "shell", "am", "start",
+					"-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", "-p", pkg); err2 != nil {
+					if stderr2 != "" {
+						stderr = stderr2
+					}
+					if err == nil {
+						err = err2
+					}
+					return nil, wrapInputErr("launch", stderr, err)
+				}
+			}
+		}
+		c.ClearRefs()
+		res := map[string]any{
+			"action":    "launch",
+			"operation": "launch",
+			"executed":  true,
+			"package":   pkg,
+		}
+		if act != "" {
+			res["activity"] = act
+		}
+		return c.observeAfterAction(ctx, res, opts.WaitFor, opts.IncludeSnapshot), nil
+
+	case "open_uri":
+		rawURI := strings.TrimSpace(opts.URI)
+		parsed, uerr := url.Parse(rawURI)
+		if uerr != nil || parsed.Scheme == "" || len(rawURI) > 2048 {
+			return nil, errs.New("INVALID_ARGUMENTS", "Valid URI with scheme is required for open_uri.", "Example: https://example.com or tel:123456.", nil)
+		}
+		args := []string{"-s", serial, "shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", shellQuote(rawURI)}
+		if pkg := strings.TrimSpace(opts.Package); pkg != "" {
+			if !packagePattern.MatchString(pkg) {
+				return nil, errs.New("INVALID_ARGUMENTS", "Invalid Android package name.", "Use a valid Android package identifier.", nil)
+			}
+			args = append(args, "-p", pkg)
+		}
+		if _, stderr, err := c.runADB(ctx, c.actionTimeout(), args...); err != nil {
+			return nil, wrapInputErr("open_uri", stderr, err)
+		}
+		c.ClearRefs()
+		res := map[string]any{
+			"action":    "open_uri",
+			"operation": "open_uri",
+			"executed":  true,
+			"uri":       rawURI,
+		}
+		return c.observeAfterAction(ctx, res, opts.WaitFor, opts.IncludeSnapshot), nil
+
+	case "stop":
+		pkg := strings.TrimSpace(opts.Package)
+		if !packagePattern.MatchString(pkg) {
+			return nil, errs.New("INVALID_ARGUMENTS", "Valid Android package name is required for stop.", "Pass the package name from app_manage list or app_status.", nil)
+		}
+		if _, stderr, err := c.runADB(ctx, c.actionTimeout(), "-s", serial, "shell", "am", "force-stop", pkg); err != nil {
+			return nil, wrapInputErr("stop", stderr, err)
+		}
+		c.ClearRefs()
+		res := map[string]any{
+			"action":    "stop",
+			"operation": "stop",
+			"executed":  true,
+			"package":   pkg,
+		}
+		return c.observeAfterAction(ctx, res, opts.WaitFor, opts.IncludeSnapshot), nil
+
+	default:
+		return nil, errs.New("INVALID_ARGUMENTS", fmt.Sprintf("Unsupported app_manage operation %q.", opts.Operation), "Use launch, stop, list, current, or open_uri.", nil)
+	}
+}
+
+// BatchStep represents one step inside Controller.Batch.
+type BatchStep struct {
+	Action     string
+	Ref        string
+	Text       string
+	ResourceID string
+	X, Y       *int
+	X1, Y1     *int
+	X2, Y2     *int
+	Direction  string
+	Distance   float64
+	DurationMS int
+	LongPress  bool
+	TapCount   int
+	Clear      bool
+	PressEnter bool
+	Key        string
+	Package    string
+	Activity   string
+	URI        string
+	Wait       *WaitOptions
+}
+
+// BatchOptions configures Controller.Batch.
+type BatchOptions struct {
+	Actions         []BatchStep
+	WaitFor         *WaitOptions
+	IncludeSnapshot bool
+}
+
+// Batch runs up to 10 sequential Android actions and takes a single UI snapshot at the end.
+func (c *Controller) Batch(ctx context.Context, opts BatchOptions) (map[string]any, error) {
+	if len(opts.Actions) == 0 || len(opts.Actions) > 10 {
+		return nil, errs.New("INVALID_ARGUMENTS", "actions must contain between 1 and 10 steps.", "Pass a non-empty array of up to 10 app actions.", nil)
+	}
+	// Resolve any pre-snapshot refs up front so step 1 doesn't invalidate step 2's ref from the same snapshot!
+	resolvedCoords := make([]*Rect, len(opts.Actions))
+	for i, step := range opts.Actions {
+		if step.Ref != "" {
+			el, err := c.resolveTarget(ctx, step.Ref, "", "")
+			if err != nil {
+				return nil, err
+			}
+			b := el.Bounds
+			resolvedCoords[i] = &b
+		}
+	}
+
+	results := make([]map[string]any, 0, len(opts.Actions))
+	var stopped map[string]any
+
+	for i, step := range opts.Actions {
+		var (
+			stepRes map[string]any
+			err     error
+		)
+		switch strings.ToLower(strings.TrimSpace(step.Action)) {
+		case "tap":
+			tOpts := TapOptions{
+				Text:            step.Text,
+				ResourceID:      step.ResourceID,
+				X:               step.X,
+				Y:               step.Y,
+				LongPress:       step.LongPress,
+				DurationMS:      step.DurationMS,
+				TapCount:        step.TapCount,
+				IncludeSnapshot: false,
+			}
+			if b := resolvedCoords[i]; b != nil {
+				cx, cy := b.CX, b.CY
+				tOpts.X, tOpts.Y = &cx, &cy
+			}
+			stepRes, err = c.Tap(ctx, tOpts)
+		case "swipe":
+			sOpts := SwipeOptions{
+				Direction:       step.Direction,
+				Distance:        step.Distance,
+				X1:              step.X1,
+				Y1:              step.Y1,
+				X2:              step.X2,
+				Y2:              step.Y2,
+				DurationMS:      step.DurationMS,
+				IncludeSnapshot: false,
+			}
+			if b := resolvedCoords[i]; b != nil && sOpts.Direction != "" && sOpts.X1 == nil {
+				// Compute coordinates from the pre-resolved ref container.
+				dist := sOpts.Distance
+				if dist <= 0 {
+					dist = 0.55
+				}
+				if dist < 0.1 {
+					dist = 0.1
+				}
+				if dist > 0.9 {
+					dist = 0.9
+				}
+				halfDX := int(float64(b.Width) * dist / 2)
+				halfDY := int(float64(b.Height) * dist / 2)
+				var x1, y1, x2, y2 int
+				validDir := true
+				switch strings.ToLower(strings.TrimSpace(sOpts.Direction)) {
+				case "up":
+					x1, x2, y1, y2 = b.CX, b.CX, b.CY+halfDY, b.CY-halfDY
+				case "down":
+					x1, x2, y1, y2 = b.CX, b.CX, b.CY-halfDY, b.CY+halfDY
+				case "left":
+					y1, y2, x1, x2 = b.CY, b.CY, b.CX+halfDX, b.CX-halfDX
+				case "right":
+					y1, y2, x1, x2 = b.CY, b.CY, b.CX-halfDX, b.CX+halfDX
+				default:
+					validDir = false
+				}
+				if validDir {
+					sOpts.X1, sOpts.Y1, sOpts.X2, sOpts.Y2 = &x1, &y1, &x2, &y2
+				}
+			}
+			stepRes, err = c.Swipe(ctx, sOpts)
+		case "type":
+			if b := resolvedCoords[i]; b != nil {
+				cx, cy := b.CX, b.CY
+				if _, terr := c.Tap(ctx, TapOptions{X: &cx, Y: &cy, IncludeSnapshot: false}); terr != nil {
+					err = terr
+					break
+				}
+				time.Sleep(150 * time.Millisecond)
+			}
+			stepRes, err = c.Type(ctx, TypeOptions{
+				Text:            step.Text,
+				Clear:           step.Clear,
+				PressEnter:      step.PressEnter,
+				IncludeSnapshot: false,
+			})
+		case "key":
+			stepRes, err = c.Key(ctx, KeyOptions{
+				Key:             step.Key,
+				LongPress:       step.LongPress,
+				IncludeSnapshot: false,
+			})
+		case "launch":
+			stepRes, err = c.Manage(ctx, ManageOptions{
+				Operation:       "launch",
+				Package:         step.Package,
+				Activity:        step.Activity,
+				IncludeSnapshot: false,
+			})
+		case "open_uri":
+			stepRes, err = c.Manage(ctx, ManageOptions{
+				Operation:       "open_uri",
+				URI:             step.URI,
+				Package:         step.Package,
+				IncludeSnapshot: false,
+			})
+		case "stop":
+			stepRes, err = c.Manage(ctx, ManageOptions{
+				Operation:       "stop",
+				Package:         step.Package,
+				IncludeSnapshot: false,
+			})
+		case "wait":
+			wOpts := WaitOptions{MS: 500}
+			if step.Wait != nil {
+				wOpts = *step.Wait
+			}
+			stepRes, err = c.Wait(ctx, wOpts)
+			if stepRes != nil {
+				delete(stepRes, "snapshot")
+			}
+		default:
+			err = errs.New("INVALID_ARGUMENTS", fmt.Sprintf("Unsupported app_batch action %q at index %d.", step.Action, i), "Use tap, swipe, type, key, launch, open_uri, stop, or wait.", nil)
+		}
+
+		if err != nil {
+			stopped = map[string]any{
+				"index":  i,
+				"action": step.Action,
+				"error":  errs.Describe(err),
+			}
+			break
+		}
+		entry := map[string]any{
+			"index":    i,
+			"action":   step.Action,
+			"executed": true,
+		}
+		if stepRes != nil {
+			for k, v := range stepRes {
+				if k != "action" && k != "executed" && k != "snapshot" {
+					entry[k] = v
+				}
+			}
+		}
+		results = append(results, entry)
+	}
+
+	out := map[string]any{
+		"action":    "batch",
+		"completed": stopped == nil,
+		"executed":  len(results) > 0,
+		"results":   results,
+	}
+	if stopped != nil {
+		out["stopped"] = stopped
+	}
+	return c.observeAfterAction(ctx, out, opts.WaitFor, opts.IncludeSnapshot), nil
+}
+
+func wrapInputErr(action, stderr string, err error) error {
+	detail := strings.TrimSpace(stderr)
+	if detail == "" && err != nil {
+		detail = err.Error()
+	}
+	return errs.New(
+		"ADB_ACTION_FAILED",
+		fmt.Sprintf("Android %s failed: %s", action, detail),
+		"Check app_status / adb devices and ensure the device is connected and unlocked.",
+		nil,
+	)
+}

@@ -11,7 +11,7 @@ import (
 	"github.com/rendoarsandi/chrome-control/internal/server"
 )
 
-const helpText = `chrome-control-mcp v3 (Go) — local Chrome browser tools over MCP stdio
+const helpText = `chrome-control-mcp v3.1 (Go) — local Chrome browser & native Android app tools over MCP stdio
 
 Usage: chrome-control-mcp [--stdio]
        /absolute/path/chrome-control/bin/chrome-control-mcp
