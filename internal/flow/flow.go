@@ -448,16 +448,12 @@ type CapturedRequest struct {
 	RequestID      string
 	Method         string
 	URL            string
-	ResourceType   string
 	RequestHeaders map[string]string
 	RequestBody    *string
 	Status         *int
 	MimeType       string
-	ResponseBody   *string
 	ResponseJSON   any
 	HasJSON        bool
-	Finished       bool
-	Timestamp      int64
 }
 
 // FlowCapture records first-party JSON API requests on a page CDP session.
@@ -538,10 +534,8 @@ func (fc *FlowCapture) onRequestWillBeSent(ev cdp.Event) {
 		RequestID:      p.RequestID,
 		Method:         method,
 		URL:            p.Request.URL,
-		ResourceType:   p.Type,
 		RequestHeaders: headers,
 		RequestBody:    p.Request.PostData,
-		Timestamp:      time.Now().UnixMilli(),
 	}
 	fc.requests[p.RequestID] = entry
 	fc.orderedIDs = append(fc.orderedIDs, p.RequestID)
@@ -594,7 +588,6 @@ func (fc *FlowCapture) onLoadingFinished(ev cdp.Event) {
 		fc.mu.Unlock()
 		return
 	}
-	entry.Finished = true
 	okStatus := entry.Status != nil && *entry.Status >= 200 && *entry.Status < 300
 	maybeJSON := entry.MimeType == "" || strings.Contains(strings.ToLower(entry.MimeType), "json")
 	if !okStatus || !maybeJSON {
@@ -635,8 +628,6 @@ func (fc *FlowCapture) onLoadingFinished(ev cdp.Event) {
 		if fc.closed {
 			return
 		}
-		rawCopy := raw
-		entry.ResponseBody = &rawCopy
 		entry.ResponseJSON = parsed
 		entry.HasJSON = true
 	}()

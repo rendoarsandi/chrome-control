@@ -3,9 +3,12 @@ package flow
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"github.com/rendoarsandi/chrome-control/internal/cdp"
 )
 
 func TestFlowSaveReplayAndDrift(t *testing.T) {
@@ -77,5 +80,116 @@ func TestFlowSaveReplayAndDrift(t *testing.T) {
 	first := items[0].(map[string]any)
 	if first["name"] != "go-pkg" || first["extra"] != nil {
 		t.Fatalf("unexpected projected item: %#v", first)
+	}
+}
+
+func TestFlowCaptureFilteringEvictionAndCandidates(t *testing.T) {
+	fc := &FlowCapture{
+		requests: make(map[string]*CapturedRequest),
+		secrets:  make(map[string]bool),
+	}
+
+	mustEvent := func(payload any) cdp.Event {
+		t.Helper()
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatalf("marshal event: %v", err)
+		}
+		return cdp.Event{Params: raw}
+	}
+
+	// Non-XHR/Fetch and telemetry requests must be filtered out.
+	fc.onRequestWillBeSent(mustEvent(map[string]any{
+		"requestId": "doc-1",
+		"type":      "Document",
+		"request": map[string]any{
+			"url":    "https://app.example.com/index.html",
+			"method": "GET",
+		},
+	}))
+	fc.onRequestWillBeSent(mustEvent(map[string]any{
+		"requestId": "tel-1",
+		"type":      "Fetch",
+		"request": map[string]any{
+			"url":    "https://app.example.com/analytics/event",
+			"method": "POST",
+		},
+	}))
+	if len(fc.requests) != 0 {
+		t.Fatalf("expected filtered requests to be ignored, got %d", len(fc.requests))
+	}
+
+	// Capture MaxCapturedRequests + 3 XHR/Fetch requests to exercise eviction.
+	total := MaxCapturedRequests + 3
+	for i := 1; i <= total; i++ {
+		reqType := "Fetch"
+		method := "get"
+		reqURL := fmt.Sprintf("https://api.example.com/v1/items?page=%d", i)
+		reqObj := map[string]any{
+			"url":     reqURL,
+			"method":  method,
+			"headers": map[string]any{"Accept": "application/json"},
+		}
+		if i == total-1 {
+			reqType = "XHR"
+			reqObj["method"] = "post"
+			reqObj["postData"] = `{"q":"go"}`
+		}
+		if i == total {
+			// Third-party host should be excluded by Candidates.
+			reqObj["url"] = "https://other.vendor.net/v1/items"
+		}
+		fc.onRequestWillBeSent(mustEvent(map[string]any{
+			"requestId": fmt.Sprintf("req-%d", i),
+			"type":      reqType,
+			"request":   reqObj,
+		}))
+		fc.onResponseReceived(mustEvent(map[string]any{
+			"requestId": fmt.Sprintf("req-%d", i),
+			"response": map[string]any{
+				"status":   200,
+				"mimeType": "application/json",
+			},
+		}))
+	}
+
+	if len(fc.orderedIDs) != MaxCapturedRequests || len(fc.requests) != MaxCapturedRequests {
+		t.Fatalf("expected %d retained requests after eviction, got ordered=%d map=%d",
+			MaxCapturedRequests, len(fc.orderedIDs), len(fc.requests))
+	}
+	for i := 1; i <= 3; i++ {
+		if _, ok := fc.requests[fmt.Sprintf("req-%d", i)]; ok {
+			t.Fatalf("expected oldest request req-%d to be evicted", i)
+		}
+	}
+
+	// Mark two retained requests (one first-party, one third-party) as having JSON;
+	// leave the rest with HasJSON=false to confirm incomplete entries are excluded.
+	firstPartyID := fmt.Sprintf("req-%d", total-1)
+	thirdPartyID := fmt.Sprintf("req-%d", total)
+
+	firstParty := fc.requests[firstPartyID]
+	if firstParty == nil {
+		t.Fatalf("expected %s to be retained", firstPartyID)
+	}
+	if firstParty.Method != "POST" || firstParty.RequestBody == nil || *firstParty.RequestBody != `{"q":"go"}` {
+		t.Fatalf("unexpected captured request metadata: %#v", firstParty)
+	}
+	if firstParty.Status == nil || *firstParty.Status != 200 || firstParty.MimeType != "application/json" {
+		t.Fatalf("unexpected response metadata: status=%v mime=%q", firstParty.Status, firstParty.MimeType)
+	}
+	firstParty.ResponseJSON = map[string]any{"items": []any{map[string]any{"id": float64(1)}}}
+	firstParty.HasJSON = true
+
+	thirdParty := fc.requests[thirdPartyID]
+	thirdParty.ResponseJSON = map[string]any{"items": []any{}}
+	thirdParty.HasJSON = true
+
+	cands := fc.Candidates("https://app.example.com/search")
+	if len(cands) != 1 {
+		t.Fatalf("expected exactly 1 first-party JSON candidate, got %d", len(cands))
+	}
+	if cands[0].RequestID != firstPartyID || cands[0].URL != fmt.Sprintf("https://api.example.com/v1/items?page=%d", total-1) {
+		t.Fatalf("unexpected candidate: %#v", cands[0])
 	}
 }
