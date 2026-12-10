@@ -274,10 +274,14 @@ func (m *mockCDP) handleCDP(conn *websocket.Conn, sessionID, method string, para
 		if strings.Contains(expr, "document.readyState") {
 			return map[string]any{"result": map[string]any{"type": "string", "value": "complete"}}, true
 		}
-		if strings.Contains(expr, "document.title") {
+		if expr == "document.title" {
 			return map[string]any{"result": map[string]any{"type": "string", "value": "Home"}}, true
 		}
 		if strings.Contains(expr, "data-chrome-control-som") {
+			if strings.Contains(expr, "badge.textContent") {
+				m.annotatedMount++
+				return map[string]any{"result": map[string]any{"type": "number", "value": 2}}, true
+			}
 			m.annotatedRemove++
 			return map[string]any{"result": map[string]any{"type": "undefined"}}, true
 		}
@@ -306,7 +310,37 @@ func (m *mockCDP) handleCDP(conn *websocket.Conn, sessionID, method string, para
 			return map[string]any{"result": map[string]any{"type": "boolean", "value": !m.waitUnmatched}}, true
 		}
 		if strings.Contains(expr, "chrome-control.observation") {
-			return map[string]any{"result": map[string]any{"type": "object", "objectId": "OBJ_COLLECT"}}, true
+			if strings.Contains(expr, "tracker.nodes = null") {
+				return map[string]any{"result": map[string]any{"type": "undefined"}}, true
+			}
+			if strings.Contains(expr, "n && n.isConnected ? n : null") {
+				return map[string]any{"result": map[string]any{"type": "object", "objectId": "OBJ_NODE"}}, true
+			}
+			if strings.Contains(expr, "tracker.stamp(tracker.nodes)") {
+				return map[string]any{"result": map[string]any{"type": "string", "value": "stamp_1"}}, true
+			}
+			els := []map[string]any{
+				{"index": 0, "tag": "input", "role": "textbox", "name": "Email", "disabled": false, "in_viewport": true, "focused": true, "value": ""},
+				{"index": 1, "tag": "button", "role": "button", "name": "Continue", "disabled": false, "in_viewport": true},
+			}
+			if m.multiFrame {
+				els = []map[string]any{
+					{"index": 0, "tag": "input", "role": "file_input", "name": "Choose file", "type": "file", "accept": ".pdf", "multiple": true, "disabled": false, "in_viewport": true},
+					{"index": 1, "tag": "button", "role": "button", "name": "Upload", "disabled": false, "in_viewport": true},
+				}
+			}
+			data := map[string]any{
+				"stamp":              "stamp_1",
+				"title":              "Home",
+				"text":               "Welcome Home",
+				"text_truncated":     false,
+				"elements_truncated": false,
+				"elements":           els,
+			}
+			if m.challengeMode {
+				data["challenge"] = map[string]any{"kind": "turnstile", "reason": "Detected a Cloudflare verification challenge."}
+			}
+			return map[string]any{"result": map[string]any{"type": "object", "value": data}}, true
 		}
 		if strings.Contains(expr, "window.uploadDone") {
 			return map[string]any{"result": map[string]any{"type": "string", "value": "parsed-ok"}}, true
@@ -1395,5 +1429,88 @@ func TestAndroidAppControlToolsAndExecWithoutChrome(t *testing.T) {
 		t.Fatalf("browser_exec app_* helper failed: %#v", execRes.StructuredContent)
 	}
 }
+
+func TestPostScriptObservationReusesResolvedPageState(t *testing.T) {
+	mock := newMockCDP(t)
+	cfg := config.Config{
+		Endpoint:       mock.server.URL,
+		ToolMode:       "full",
+		SnapshotFormat: "json",
+		ActionTimeout:  3000,
+		RequestTimeout: 8000,
+	}
+	app := NewApp(cfg, Options{})
+	defer app.Close()
+
+	ctx := context.Background()
+	call := func(name string, args map[string]any) map[string]any {
+		t.Helper()
+		res, ok := app.MCP.CallTool(ctx, name, args)
+		if !ok || res.StructuredContent == nil {
+			t.Fatalf("%s returned ok=%v structured=%v", name, ok, res.StructuredContent)
+		}
+		return res.StructuredContent
+	}
+
+	tabsRes := call("browser_tabs", map[string]any{})
+	tabs, _ := tabsRes["tabs"].([]browser.TabSummary)
+	if len(tabs) == 0 {
+		t.Fatalf("expected tabs, got %#v", tabsRes)
+	}
+	tabID := tabs[0].TabID
+	sel := call("browser_select_tab", map[string]any{"tab_id": tabID})
+	if sel["ok"] != true {
+		t.Fatalf("select_tab failed: %#v", sel)
+	}
+
+	// Ensure a cached default snapshot exists (format=json).
+	if snap := call("browser_snapshot", map[string]any{"tab_id": tabID, "format": "json"}); snap["ok"] != true {
+		t.Fatalf("snapshot failed: %#v", snap)
+	}
+
+	countGetTargets := func() int {
+		mock.mu.Lock()
+		defer mock.mu.Unlock()
+		n := 0
+		for _, m := range mock.methodsCalled {
+			if m == "Target.getTargets" {
+				n++
+			}
+		}
+		return n
+	}
+
+	// Case 1: script does not mutate DOM -> post-script observation reuses cached snapshot with only 1 Target.getTargets.
+	before := countGetTargets()
+	execHit := call("browser_exec", map[string]any{
+		"tab_id": tabID,
+		"code":   `1 + 1`,
+	})
+	if execHit["ok"] != true {
+		t.Fatalf("browser_exec cache hit failed: %#v", execHit)
+	}
+	stats, _ := execHit["stats"].(map[string]any)
+	if stats["reused_snapshot"] != true {
+		t.Fatalf("expected reused_snapshot=true, got %#v", stats)
+	}
+	if got := countGetTargets() - before; got != 1 {
+		t.Fatalf("expected 1 Target.getTargets call on post-script cache hit, got %d", got)
+	}
+
+	// Case 2: ClearRefs forces cache miss -> post-script observation falls back to Observe+Snapshot with only 1 Target.getTargets.
+	app.controller.ClearRefs()
+	before = countGetTargets()
+	execMiss := call("browser_exec", map[string]any{
+		"tab_id": tabID,
+		"code":   `2 + 2`,
+	})
+	if execMiss["ok"] != true || execMiss["snapshot"] == nil {
+		t.Fatalf("browser_exec cache miss failed: %#v", execMiss)
+	}
+	if got := countGetTargets() - before; got != 1 {
+		t.Fatalf("expected 1 Target.getTargets call on post-script cache miss, got %d", got)
+	}
+}
+
 
 

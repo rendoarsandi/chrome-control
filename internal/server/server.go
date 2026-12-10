@@ -1619,11 +1619,11 @@ func (a *App) runExec(ctx context.Context, br *browser.BrowserController, args m
 	if includeSnap && (br.IsConnected() || usedBrowser || executionTab != "") {
 		tabs, serr := br.SyncPages(ctx)
 		if serr == nil && len(tabs) > 0 && (br.HasSelectedTab() || executionTab != "") {
-			ps, id, perr := br.Page(ctx, executionTab, false)
+			ps, id, perr := br.PageFromSynced(ctx, executionTab, false)
 			if perr == nil {
 				var cached map[string]any
 				if wf == nil {
-					cached, _ = br.CurrentSnapshot(ctx, id)
+					cached, _ = br.CurrentSnapshotForPage(ctx, ps, id)
 				}
 				if cached != nil {
 					if a.cfg.SnapshotFormat != "json" {

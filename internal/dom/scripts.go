@@ -1,7 +1,7 @@
 package dom
 
-// CollectDOMJS is executed in each frame via Runtime.callFunctionOn/evaluate.
-// It retains actual DOM nodes in result.nodes and returns structured metadata in result.data.
+// CollectDOMJS is executed in each frame via Runtime.evaluate with returnByValue: true.
+// It retains actual DOM nodes on the isolated-world observation tracker and returns structured metadata directly.
 const CollectDOMJS = `function(opts) {
   const {
     maxElements = 160,
@@ -11,6 +11,7 @@ const CollectDOMJS = `function(opts) {
     filter = null,
     roles = null,
     includeBbox = false,
+    snapshotId = '',
   } = opts || {};
   const nodes = [];
   const shadowText = [];
@@ -144,8 +145,10 @@ const CollectDOMJS = `function(opts) {
     tracker.observer.observe(root, { subtree: true, childList: true, attributes: true, characterData: true });
   }
   tracker.stamp = retained => {
+    const list = retained || tracker.nodes;
+    if (!list) return null;
     if (tracker.observer.takeRecords().length) tracker.revision++;
-    const properties = retained.map(node => {
+    const properties = list.map(node => {
       const box = node.getBoundingClientRect();
       return [node.isConnected, node.type === 'password' ? null : node.value,
         node.checked, node.disabled, node.scrollLeft, node.scrollTop, node.scrollHeight, node.scrollWidth,
@@ -268,24 +271,39 @@ const CollectDOMJS = `function(opts) {
   const baseText = scopedRoot === document ? (document.body?.innerText || '') : (scopedRoot?.innerText || '');
   const text = [baseText, ...shadowText].join('\n').trim();
   const challenge = detectChallenge();
+  tracker.nodes = nodes;
+  tracker.snapshotId = snapshotId || '';
   return {
-    nodes,
-    data: {
-      stamp: tracker.stamp(nodes),
-      title: document.title,
-      text: text.slice(0, maxText),
-      text_truncated: text.length > maxText,
-      elements,
-      elements_truncated: total > elements.length,
-      ...(scope ? { scope_matched: scopeMatched } : {}),
-      ...(challenge ? { challenge } : {}),
-    },
+    stamp: tracker.stamp(nodes),
+    title: document.title,
+    text: text.slice(0, maxText),
+    text_truncated: text.length > maxText,
+    elements,
+    elements_truncated: total > elements.length,
+    ...(scope ? { scope_matched: scopeMatched } : {}),
+    ...(challenge ? { challenge } : {}),
   };
 }`
 
 // ObservationStampJS verifies a cached snapshot's fingerprint on retained nodes.
 const ObservationStampJS = `function() {
-  return globalThis[Symbol.for('chrome-control.observation')]?.stamp(this) ?? null;
+  const tracker = globalThis[Symbol.for('chrome-control.observation')];
+  return tracker && tracker.nodes && tracker.stamp ? tracker.stamp(tracker.nodes) : null;
+}`
+
+// ResolveNodeJS resolves a retained DOM node by index from the isolated-world tracker.
+const ResolveNodeJS = `function(i) {
+  const nodes = globalThis[Symbol.for('chrome-control.observation')]?.nodes;
+  const n = nodes && nodes[i];
+  return n && n.isConnected ? n : null;
+}`
+
+// ClearNodesJS releases retained DOM nodes stored on the isolated-world tracker.
+const ClearNodesJS = `function(snapshotId) {
+  const tracker = globalThis[Symbol.for('chrome-control.observation')];
+  if (tracker && (!snapshotId || tracker.snapshotId === snapshotId)) {
+    tracker.nodes = null;
+  }
 }`
 
 // ScrollDOMJS scrolls the scrollable container under the viewport center or falls back to document.scrollingElement.
@@ -309,7 +327,7 @@ const ScrollDOMJS = `function(opts) {
 
 // MountAnnotationsJS overlays temporary Set-of-Marks badges over visible retained nodes.
 const MountAnnotationsJS = `function(labels) {
-  const nodes = this;
+  const nodes = globalThis[Symbol.for('chrome-control.observation')]?.nodes || [];
   const existing = document.querySelector('[data-chrome-control-som="1"]');
   if (existing) existing.remove();
   const overlay = document.createElement('div');
