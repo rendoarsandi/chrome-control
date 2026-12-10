@@ -1433,12 +1433,10 @@ func (c *BrowserController) releaseObject(sessionID, objectID string) {
 	}()
 }
 
-// ensureRuntimeEnabled lazily enables the Runtime CDP domain for this page session.
-// Kept lazy because eager Runtime.enable causes Chrome to serialize console.* arguments
-// (triggering anti-DevTools scripts that redirect pages to about:blank).
-func (c *BrowserController) ensureRuntimeEnabled(ctx context.Context, ps *PageState) error {
+// ensureDomainEnabled lazily enables a CDP domain once per attached page session.
+func (c *BrowserController) ensureDomainEnabled(ctx context.Context, ps *PageState, flag *bool, method string) error {
 	ps.mu.Lock()
-	if ps.runtimeEnabled {
+	if *flag {
 		ps.mu.Unlock()
 		return nil
 	}
@@ -1450,13 +1448,20 @@ func (c *BrowserController) ensureRuntimeEnabled(ctx context.Context, ps *PageSt
 	if cl == nil {
 		return errs.New("NOT_CONNECTED", "Not connected to Chrome.", "Call browser_status or browser_tabs first.", nil)
 	}
-	if err := cl.Call(ctx, ps.SessionID, "Runtime.enable", nil, nil); err != nil {
+	if err := cl.Call(ctx, ps.SessionID, method, nil, nil); err != nil {
 		return err
 	}
 	ps.mu.Lock()
-	ps.runtimeEnabled = true
+	*flag = true
 	ps.mu.Unlock()
 	return nil
+}
+
+// ensureRuntimeEnabled lazily enables the Runtime CDP domain for this page session.
+// Kept lazy because eager Runtime.enable causes Chrome to serialize console.* arguments
+// (triggering anti-DevTools scripts that redirect pages to about:blank).
+func (c *BrowserController) ensureRuntimeEnabled(ctx context.Context, ps *PageState) error {
+	return c.ensureDomainEnabled(ctx, ps, &ps.runtimeEnabled, "Runtime.enable")
 }
 
 // EnsureRuntimeEnabled lazily enables Runtime events on the selected tab (for console_messages).
@@ -1470,50 +1475,12 @@ func (c *BrowserController) EnsureRuntimeEnabled(ctx context.Context, tabID stri
 
 // ensureDOMEnabled lazily enables the DOM CDP domain only when DOM.* methods are needed.
 func (c *BrowserController) ensureDOMEnabled(ctx context.Context, ps *PageState) error {
-	ps.mu.Lock()
-	if ps.domEnabled {
-		ps.mu.Unlock()
-		return nil
-	}
-	ps.mu.Unlock()
-
-	c.mu.Lock()
-	cl := c.client
-	c.mu.Unlock()
-	if cl == nil {
-		return errs.New("NOT_CONNECTED", "Not connected to Chrome.", "Call browser_status or browser_tabs first.", nil)
-	}
-	if err := cl.Call(ctx, ps.SessionID, "DOM.enable", nil, nil); err != nil {
-		return err
-	}
-	ps.mu.Lock()
-	ps.domEnabled = true
-	ps.mu.Unlock()
-	return nil
+	return c.ensureDomainEnabled(ctx, ps, &ps.domEnabled, "DOM.enable")
 }
 
 // ensureAccessibilityEnabled lazily enables the Accessibility CDP domain once per attached page session.
 func (c *BrowserController) ensureAccessibilityEnabled(ctx context.Context, ps *PageState) error {
-	ps.mu.Lock()
-	if ps.accessibilityEnabled {
-		ps.mu.Unlock()
-		return nil
-	}
-	ps.mu.Unlock()
-
-	c.mu.Lock()
-	cl := c.client
-	c.mu.Unlock()
-	if cl == nil {
-		return errs.New("NOT_CONNECTED", "Not connected to Chrome.", "Call browser_status or browser_tabs first.", nil)
-	}
-	if err := cl.Call(ctx, ps.SessionID, "Accessibility.enable", nil, nil); err != nil {
-		return err
-	}
-	ps.mu.Lock()
-	ps.accessibilityEnabled = true
-	ps.mu.Unlock()
-	return nil
+	return c.ensureDomainEnabled(ctx, ps, &ps.accessibilityEnabled, "Accessibility.enable")
 }
 
 // ensureIsolatedWorld returns (or creates) an isolated JS execution context for frameID
