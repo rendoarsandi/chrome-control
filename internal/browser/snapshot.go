@@ -269,10 +269,11 @@ func (c *BrowserController) snapshotPage(ctx context.Context, ps *PageState, id 
 		}
 
 		type frameReadResult struct {
-			ctxID   int
-			data    collectDOMResult
-			err     error
-			skipped bool
+			ctxID     int
+			data      collectDOMResult
+			err       error
+			skipped   bool
+			completed bool
 		}
 		results := make([]frameReadResult, len(frameIndices))
 		workers := minInt(len(frameIndices), maxSnapshotFrameWorkers)
@@ -323,7 +324,7 @@ func (c *BrowserController) snapshotPage(ctx context.Context, ps *PageState, id 
 						"includeBbox":  opts.IncludeBBox,
 						"snapshotId":   snapshotID,
 					}, frameTimeout)
-					results[slot] = frameReadResult{ctxID: ctxID, data: data, err: rerr}
+					results[slot] = frameReadResult{ctxID: ctxID, data: data, err: rerr, completed: true}
 					if rerr != nil && isPrimary {
 						waveCancel()
 					}
@@ -341,7 +342,6 @@ func (c *BrowserController) snapshotPage(ctx context.Context, ps *PageState, id 
 		var challenge map[string]any
 		anyScopeMatched := opts.Scope == ""
 		retry := false
-		skippedWarned := false
 
 		for slot, idx := range frameIndices {
 			frame := pageFrames[idx]
@@ -351,13 +351,26 @@ func (c *BrowserController) snapshotPage(ctx context.Context, ps *PageState, id 
 			res := results[slot]
 
 			if res.skipped {
-				if !skippedWarned {
-					warnings = append(warnings, map[string]any{"message": "Snapshot time budget exhausted; remaining frames were skipped."})
-					skippedWarned = true
-				}
+				warnings = append(warnings, map[string]any{"message": "Snapshot time budget exhausted; remaining frames were skipped."})
 				break
 			}
+			if !res.completed {
+				if err := ctx.Err(); err != nil {
+					res.err = err
+				} else if err := waveCtx.Err(); err != nil {
+					res.err = err
+				} else {
+					res.err = context.Canceled
+				}
+			}
 			if res.err != nil {
+				if ctx.Err() != nil {
+					waveCancel()
+					if ariaCh != nil {
+						<-ariaCh
+					}
+					return nil, ctx.Err()
+				}
 				if isPrimary && attempt == 0 && isContextDestroyedErr(res.err) {
 					retry = true
 					break
