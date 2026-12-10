@@ -51,19 +51,26 @@ const CollectDOMJS = `function(opts) {
     'audio',
   ].join(',');
 
-  const visible = element => {
-    const box = element.getBoundingClientRect();
+  const visible = (element, box = element.getBoundingClientRect()) => {
     if (!box.width || !box.height) return false;
     if (element.checkVisibility) return element.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
     const style = getComputedStyle(element);
     return style.visibility !== 'hidden' && style.display !== 'none' && style.opacity !== '0';
   };
 
+  const scrollableCache = new Map();
   const scrollable = element => {
-    if (element.scrollHeight <= element.clientHeight + 1 && element.scrollWidth <= element.clientWidth + 1) return false;
-    const style = getComputedStyle(element);
-    return (/auto|scroll/.test(style.overflowY) && element.scrollHeight > element.clientHeight + 1) ||
-      (/auto|scroll/.test(style.overflowX) && element.scrollWidth > element.clientWidth + 1);
+    if (scrollableCache.has(element)) return scrollableCache.get(element);
+    const canScrollY = element.scrollHeight > element.clientHeight + 1;
+    const canScrollX = element.scrollWidth > element.clientWidth + 1;
+    let result = false;
+    if (canScrollY || canScrollX) {
+      const style = getComputedStyle(element);
+      result = (canScrollY && /auto|scroll/.test(style.overflowY)) ||
+        (canScrollX && /auto|scroll/.test(style.overflowX));
+    }
+    scrollableCache.set(element, result);
+    return result;
   };
 
   const detectChallenge = () => {
@@ -144,19 +151,22 @@ const CollectDOMJS = `function(opts) {
   for (const root of (roots.length ? roots : [document])) {
     tracker.observer.observe(root, { subtree: true, childList: true, attributes: true, characterData: true });
   }
-  tracker.stamp = retained => {
+  tracker.stamp = (retained, cached) => {
     const list = retained || tracker.nodes;
     if (!list) return null;
     if (tracker.observer.takeRecords().length) tracker.revision++;
-    const properties = list.map(node => {
-      const box = node.getBoundingClientRect();
+    const boxes = cached?.boxes;
+    const properties = list.map((node, index) => {
+      const box = boxes?.[index] || node.getBoundingClientRect();
       return [node.isConnected, node.type === 'password' ? null : node.value,
         node.checked, node.disabled, node.scrollLeft, node.scrollTop, node.scrollHeight, node.scrollWidth,
         box.x, box.y, box.width, box.height, node.complete, node.naturalWidth,
         node.type === 'file' ? Array.from(node.files || []).map(file => [file.name, file.size]) : null];
     });
+    const stampBodyText = cached && 'bodyText' in cached ? cached.bodyText : document.body?.innerText;
+    const stampShadowText = cached?.shadowText ?? roots.slice(1).map(root => Array.from(root.children).map(child => child.innerText || '').join('\n'));
     const text = JSON.stringify([tracker.revision, location.href, document.title, innerWidth, innerHeight, scrollX, scrollY,
-      document.body?.innerText, ...roots.slice(1).map(root => Array.from(root.children).map(child => child.innerText || '').join('\n')), properties]);
+      stampBodyText, ...stampShadowText, properties]);
     let hash = 2166136261;
     for (let index = 0; index < text.length; index++) hash = Math.imul(hash ^ text.charCodeAt(index), 16777619);
     return String(hash >>> 0);
@@ -175,20 +185,21 @@ const CollectDOMJS = `function(opts) {
   const filterNeedle = typeof filter === 'string' && filter.trim() ? filter.trim().toLowerCase() : null;
   const roleSet = Array.isArray(roles) && roles.length ? new Set(roles.map(r => String(r).toLowerCase())) : null;
   const elements = [];
-  let total = 0;
+  const keptBoxes = [];
+  let elementsTruncated = false;
 
   for (const element of new Set(candidates)) {
-    const isMedia = element.tagName === 'VIDEO' || element.tagName === 'AUDIO';
-    const mediaSrc = isMedia ? (element.currentSrc || element.getAttribute('src') || element.querySelector('source[src]')?.src || '') : '';
-    if (!visible(element) && element.type !== 'file' && !(isMedia && (mediaSrc || element.controls))) continue;
-    if (element.tagName === 'A' && !element.hasAttribute('href') && !element.hasAttribute('onclick') && getComputedStyle(element).cursor !== 'pointer') continue;
-
-    const box = element.getBoundingClientRect();
-    const inViewport = box.bottom > 0 && box.right > 0 && box.top < innerHeight && box.left < innerWidth;
-    if (viewportOnly && !inViewport && element.type !== 'file') continue;
-
     const role = inferRole(element);
     if (roleSet && !roleSet.has(role.toLowerCase())) continue;
+
+    const isMedia = element.tagName === 'VIDEO' || element.tagName === 'AUDIO';
+    const mediaSrc = isMedia ? (element.currentSrc || element.getAttribute('src') || element.querySelector('source[src]')?.src || '') : '';
+    const box = element.getBoundingClientRect();
+    if (element.type !== 'file' && !(isMedia && (mediaSrc || element.controls)) && !visible(element, box)) continue;
+    if (element.tagName === 'A' && !element.hasAttribute('href') && !element.hasAttribute('onclick') && getComputedStyle(element).cursor !== 'pointer') continue;
+
+    const inViewport = box.bottom > 0 && box.right > 0 && box.top < innerHeight && box.left < innerWidth;
+    if (viewportOnly && !inViewport && element.type !== 'file') continue;
 
     const root = element.getRootNode();
     const labelledBy = (element.getAttribute('aria-labelledby') || '').split(/\s+/)
@@ -212,8 +223,10 @@ const CollectDOMJS = `function(opts) {
       if (!hay.includes(filterNeedle)) continue;
     }
 
-    total++;
-    if (elements.length >= maxElements) continue;
+    if (elements.length >= maxElements) {
+      elementsTruncated = true;
+      break;
+    }
 
     const options = element.tagName === 'SELECT' ? Array.from(element.options) : undefined;
     const shownOptions = options?.filter((option, index) => index < 80 || option.selected);
@@ -266,20 +279,25 @@ const CollectDOMJS = `function(opts) {
       ...(includeBbox ? { bbox: { x: Math.round(box.x), y: Math.round(box.y), width: Math.round(box.width), height: Math.round(box.height) } } : {}),
     });
     nodes.push(element);
+    keptBoxes.push(box);
   }
 
-  const baseText = scopedRoot === document ? (document.body?.innerText || '') : (scopedRoot?.innerText || '');
+  const hasDocBody = scopedRoot === document;
+  const bodyText = hasDocBody ? document.body?.innerText : undefined;
+  const baseText = hasDocBody ? (bodyText || '') : (scopedRoot?.innerText || '');
   const text = [baseText, ...shadowText].join('\n').trim();
   const challenge = detectChallenge();
   tracker.nodes = nodes;
   tracker.snapshotId = snapshotId || '';
+  const stampCache = { boxes: keptBoxes, shadowText };
+  if (hasDocBody) stampCache.bodyText = bodyText;
   return {
-    stamp: tracker.stamp(nodes),
+    stamp: tracker.stamp(nodes, stampCache),
     title: document.title,
     text: text.slice(0, maxText),
     text_truncated: text.length > maxText,
     elements,
-    elements_truncated: total > elements.length,
+    elements_truncated: elementsTruncated,
     ...(scope ? { scope_matched: scopeMatched } : {}),
     ...(challenge ? { challenge } : {}),
   };
