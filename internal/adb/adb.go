@@ -269,7 +269,7 @@ func ForwardChrome(ctx context.Context, cfg config.Config, run Runner, reconnect
 
 func parseAuthorizedDevices(stdout string) []string {
 	var devices []string
-	for _, line := range strings.Split(stdout, "\n") {
+	for line := range strings.SplitSeq(stdout, "\n") {
 		parts := strings.Fields(strings.TrimSpace(line))
 		if len(parts) >= 2 && parts[1] == "device" {
 			devices = append(devices, parts[0])
@@ -280,7 +280,7 @@ func parseAuthorizedDevices(stdout string) []string {
 
 func parseMDNSServices(stdout string) []MDNSService {
 	var svcs []MDNSService
-	for _, rawLine := range strings.Split(stdout, "\n") {
+	for rawLine := range strings.SplitSeq(stdout, "\n") {
 		line := strings.TrimSpace(rawLine)
 		if line == "" || mdnsHeader.MatchString(line) {
 			continue
@@ -361,8 +361,7 @@ func uniqueMDNSDevice(services []MDNSService) bool {
 }
 
 func wrapADBError(err error) error {
-	var ce *errs.ControlError
-	if errors.As(err, &ce) {
+	if ce, ok := errors.AsType[*errs.ControlError](err); ok {
 		return ce
 	}
 	return errs.New(

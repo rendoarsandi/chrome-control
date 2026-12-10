@@ -38,10 +38,7 @@ func ProcessScreenshot(pngBytes []byte, maxDim int, elements []Element, annotate
 		maxDim = 1280
 	}
 	scale := 1.0
-	maxEdge := origW
-	if origH > maxEdge {
-		maxEdge = origH
-	}
+	maxEdge := max(origH, origW)
 	if maxEdge > maxDim {
 		scale = float64(maxDim) / float64(maxEdge)
 	}
@@ -93,9 +90,9 @@ func resizeImageRGBA(src image.Image, dstW, dstH int) *image.RGBA {
 		draw.Draw(dst, dst.Bounds(), src, sb.Min, draw.Src)
 		return dst
 	}
-	for y := 0; y < dstH; y++ {
+	for y := range dstH {
 		sy := sb.Min.Y + (y*srcH)/dstH
-		for x := 0; x < dstW; x++ {
+		for x := range dstW {
 			sx := sb.Min.X + (x*srcW)/dstW
 			dst.Set(x, y, src.At(sx, sy))
 		}
@@ -107,14 +104,8 @@ func resizeImageRGBA(src image.Image, dstW, dstH int) *image.RGBA {
 func isAllBlack(img *image.RGBA) bool {
 	b := img.Bounds()
 	w, h := b.Dx(), b.Dy()
-	stepX := w / 16
-	if stepX < 1 {
-		stepX = 1
-	}
-	stepY := h / 16
-	if stepY < 1 {
-		stepY = 1
-	}
+	stepX := max(w/16, 1)
+	stepY := max(h/16, 1)
 	for y := 0; y < h; y += stepY {
 		for x := 0; x < w; x += stepX {
 			c := img.RGBAAt(x, y)
@@ -166,7 +157,7 @@ func drawAnnotations(img *image.RGBA, elements []Element, scale float64) int {
 
 func drawRectOutline(img *image.RGBA, x1, y1, x2, y2, thickness int, c color.RGBA) {
 	b := img.Bounds()
-	for t := 0; t < thickness; t++ {
+	for t := range thickness {
 		for x := x1; x <= x2; x++ {
 			if y1+t >= b.Min.Y && y1+t < b.Max.Y && x >= b.Min.X && x < b.Max.X {
 				img.SetRGBA(x, y1+t, c)
@@ -238,12 +229,12 @@ func drawBadge(img *image.RGBA, x, y int, label string, bg, fg color.RGBA) {
 			cx += (glyphW + gap) * scale
 			continue
 		}
-		for row := 0; row < glyphH; row++ {
+		for row := range glyphH {
 			bits := glyph[row]
-			for col := 0; col < glyphW; col++ {
+			for col := range glyphW {
 				if (bits>>(glyphW-1-col))&1 == 1 {
-					for dy := 0; dy < scale; dy++ {
-						for dx := 0; dx < scale; dx++ {
+					for dy := range scale {
+						for dx := range scale {
 							px := cx + col*scale + dx
 							py := cy + row*scale + dy
 							if px >= b.Min.X && px < b.Max.X && py >= b.Min.Y && py < b.Max.Y {

@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -319,9 +321,7 @@ func (c *BrowserController) Screenshot(ctx context.Context, opts ScreenshotOptio
 		"tab_id": id,
 		"url":    ps.currentURL(),
 	}
-	for k, v := range annotatedMeta {
-		meta[k] = v
-	}
+	maps.Copy(meta, annotatedMeta)
 
 	if opts.Full || opts.MaxDim > 0 || clip != nil {
 		var metrics struct {
@@ -616,8 +616,8 @@ func (c *BrowserController) handleFetchPaused(cl *cdp.Client, ps *PageState, ev 
 	defer cancel()
 
 	// Match latest added route first (matching Playwright LIFO precedence).
-	for i := len(routes) - 1; i >= 0; i-- {
-		r := routes[i]
+	for _, r := range slices.Backward(routes) {
+
 		if !matchURLGlob(r.Pattern, p.Request.URL) {
 			continue
 		}
@@ -633,12 +633,8 @@ func (c *BrowserController) handleFetchPaused(cl *cdp.Client, ps *PageState, ev 
 			}, nil)
 		case "continue":
 			merged := make(map[string]string, len(p.Request.Headers)+len(r.Headers))
-			for k, v := range p.Request.Headers {
-				merged[k] = v
-			}
-			for k, v := range r.Headers {
-				merged[k] = v
-			}
+			maps.Copy(merged, p.Request.Headers)
+			maps.Copy(merged, r.Headers)
 			hdrs := make([]map[string]string, 0, len(merged))
 			for k, v := range merged {
 				hdrs = append(hdrs, map[string]string{"name": k, "value": v})
@@ -783,12 +779,12 @@ func (c *BrowserController) Route(ctx context.Context, args RouteArgs) (map[stri
 
 // PDFArgs configures browser_pdf.
 type PDFArgs struct {
-	TabID              string
-	Path               string
-	Landscape          bool
-	PrintBackground    bool
-	Scale              float64
-	PreferCSSPageSize  bool
+	TabID             string
+	Path              string
+	Landscape         bool
+	PrintBackground   bool
+	Scale             float64
+	PreferCSSPageSize bool
 }
 
 // PDF exports the selected tab via CDP Page.printToPDF.
@@ -817,10 +813,10 @@ func (c *BrowserController) PDF(ctx context.Context, args PDFArgs) (map[string]a
 		Data string `json:"data"`
 	}
 	if err := cl.Call(pctx, ps.SessionID, "Page.printToPDF", map[string]any{
-		"landscape":           args.Landscape,
-		"printBackground":     args.PrintBackground,
-		"scale":               scale,
-		"preferCSSPageSize":   args.PreferCSSPageSize,
+		"landscape":         args.Landscape,
+		"printBackground":   args.PrintBackground,
+		"scale":             scale,
+		"preferCSSPageSize": args.PreferCSSPageSize,
 	}, &res); err != nil {
 		low := strings.ToLower(err.Error())
 		if strings.Contains(low, "printtopdf is not implemented") || strings.Contains(low, "printing is not available") {
@@ -918,17 +914,17 @@ func (c *BrowserController) ListOrSaveDownloads(ctx context.Context, tabID, oper
 
 // CookieArgs configures browser_cookies.
 type CookieArgs struct {
-	TabID    string
+	TabID     string
 	Operation string
-	Name     string
-	Value    *string
-	URL      string
-	Domain   string
-	Path     string
-	HTTPOnly *bool
-	Secure   *bool
-	SameSite string
-	Expires  *float64
+	Name      string
+	Value     *string
+	URL       string
+	Domain    string
+	Path      string
+	HTTPOnly  *bool
+	Secure    *bool
+	SameSite  string
+	Expires   *float64
 }
 
 // Cookies gets, sets, deletes, or clears cookies via CDP Network.* methods.
@@ -1768,7 +1764,7 @@ func (c *BrowserController) Media(ctx context.Context, args MediaArgs) (map[stri
 			}
 		}
 		if buf == nil {
-			timeoutMS := minInt(20000, maxInt(2000, c.Config.RequestTimeout-2000))
+			timeoutMS := min(20000, max(2000, c.Config.RequestTimeout-2000))
 			b, mt, err := media.FetchMediaHTTP(ctx, mediaURL, ps.currentURL(), time.Duration(timeoutMS)*time.Millisecond, media.MaxMediaBytes)
 			if err != nil {
 				return nil, err
@@ -1794,11 +1790,4 @@ func (c *BrowserController) Media(ctx context.Context, args MediaArgs) (map[stri
 	}
 
 	return nil, errs.New("MEDIA_OPERATION_INVALID", "Unknown media operation: "+op, "Use download, record, inspect, or control.", nil)
-}
-
-func maxInt(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
 }

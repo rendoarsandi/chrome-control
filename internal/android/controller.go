@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"net/url"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -236,10 +236,7 @@ type SnapshotOptions struct {
 }
 
 func (c *Controller) dumpUIXML(ctx context.Context, serial string) (string, error) {
-	timeout := c.actionTimeout()
-	if timeout < 8*time.Second {
-		timeout = 8 * time.Second
-	}
+	timeout := max(c.actionTimeout(), 8*time.Second)
 	// Fast path: dump directly to /dev/tty in one ADB round-trip.
 	rawBytes, stderr, err := c.runADBBytes(ctx, timeout, "-s", serial, "shell", "uiautomator", "dump", "/dev/tty")
 	raw := string(rawBytes)
@@ -396,10 +393,7 @@ func (c *Controller) Screenshot(ctx context.Context, opts ScreenshotOptions) (st
 		}
 	}
 
-	timeout := c.actionTimeout()
-	if timeout < 10*time.Second {
-		timeout = 10 * time.Second
-	}
+	timeout := max(c.actionTimeout(), 10*time.Second)
 	pngBytes, stderr, err := c.runADBBytes(ctx, timeout, "-s", serial, "exec-out", "screencap", "-p")
 	if err != nil {
 		detail := strings.TrimSpace(stderr)
@@ -664,14 +658,8 @@ func (c *Controller) Tap(ctx context.Context, opts TapOptions) (map[string]any, 
 			return nil, wrapInputErr("long_press", stderr, err)
 		}
 	} else {
-		count := opts.TapCount
-		if count < 1 {
-			count = 1
-		}
-		if count > 3 {
-			count = 3
-		}
-		for i := 0; i < count; i++ {
+		count := min(max(opts.TapCount, 1), 3)
+		for i := range count {
 			if _, stderr, err := c.runADB(ctx, c.actionTimeout(), "-s", serial, "shell", "input", "tap",
 				strconv.Itoa(x), strconv.Itoa(y)); err != nil {
 				return nil, wrapInputErr("tap", stderr, err)
@@ -1032,7 +1020,7 @@ func (c *Controller) Manage(ctx context.Context, opts ManageOptions) (map[string
 			return nil, wrapInputErr("list_packages", stderr, err)
 		}
 		pkgs := ParsePackages(stdout, opts.Filter)
-		sort.Strings(pkgs)
+		slices.Sort(pkgs)
 		truncated := false
 		if len(pkgs) > 200 {
 			pkgs = pkgs[:200]

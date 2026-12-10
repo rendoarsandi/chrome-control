@@ -1,10 +1,11 @@
 package exec
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -352,13 +353,7 @@ func matchElements(elements []map[string]any, query any, opts map[string]any) []
 		name := asString(el["name"])
 		fields := []string{name, asString(el["placeholder"]), asString(el["value"]), asString(el["href"])}
 		if re != nil {
-			matched := false
-			for _, f := range fields {
-				if re.MatchString(f) {
-					matched = true
-					break
-				}
-			}
+			matched := slices.ContainsFunc(fields, re.MatchString)
 			if !matched {
 				continue
 			}
@@ -389,13 +384,19 @@ func matchElements(elements []map[string]any, query any, opts map[string]any) []
 		}
 	}
 
-	sort.SliceStable(scored, func(i, j int) bool {
-		if scored[i].score != scored[j].score {
-			return scored[i].score > scored[j].score
+	slices.SortStableFunc(scored, func(a, b scoredItem) int {
+		if c := cmp.Compare(b.score, a.score); c != 0 {
+			return c
 		}
-		ivi, _ := scored[i].el["in_viewport"].(bool)
-		ivj, _ := scored[j].el["in_viewport"].(bool)
-		return ivi && !ivj
+		iva, _ := a.el["in_viewport"].(bool)
+		ivb, _ := b.el["in_viewport"].(bool)
+		if iva != ivb {
+			if iva {
+				return -1
+			}
+			return 1
+		}
+		return 0
 	})
 	out := make([]map[string]any, len(scored))
 	for i, s := range scored {

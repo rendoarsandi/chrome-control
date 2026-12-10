@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -153,7 +154,7 @@ func (c *BrowserController) snapshotPage(ctx context.Context, ps *PageState, id 
 		}
 		c.ClearRefs()
 		snapshotID := fmt.Sprintf("snapshot_%s_%d", c.prefix, c.sequence.Add(1))
-		timeout := time.Duration(minInt(c.Config.ActionTimeout, 5000)) * time.Millisecond
+		timeout := time.Duration(min(c.Config.ActionTimeout, 5000)) * time.Millisecond
 		rawAria, err := c.readARIATree(ctx, ps, ariaCDPFrameID, timeout)
 		if err != nil {
 			if errors.Is(err, context.DeadlineExceeded) {
@@ -220,7 +221,7 @@ func (c *BrowserController) snapshotPage(ctx context.Context, ps *PageState, id 
 	})
 	filterKey := string(filterKeyBytes)
 
-	for attempt := 0; attempt < 2; attempt++ {
+	for attempt := range 2 {
 		snapshotID := fmt.Sprintf("snapshot_%s_%d", c.prefix, c.sequence.Add(1))
 		pageFrames := ps.orderedFrames()
 		if len(pageFrames) == 0 {
@@ -237,19 +238,16 @@ func (c *BrowserController) snapshotPage(ctx context.Context, ps *PageState, id 
 			frameIndices = []int{tidx}
 			ariaCDPFrameID = tf.ID
 		} else {
-			maxFrames := len(pageFrames)
-			if maxFrames > 25 {
-				maxFrames = 25
-			}
+			maxFrames := min(len(pageFrames), 25)
 			frameIndices = make([]int, maxFrames)
-			for i := 0; i < maxFrames; i++ {
+			for i := range maxFrames {
 				frameIndices[i] = i
 			}
 		}
 
 		c.clearRefsForSession(ps.SessionID)
 
-		budgetMS := minInt(c.Config.ActionTimeout, c.Config.RequestTimeout-1000)
+		budgetMS := min(c.Config.ActionTimeout, c.Config.RequestTimeout-1000)
 		until := time.Now().Add(time.Duration(budgetMS) * time.Millisecond)
 
 		waveCtx, waveCancel := context.WithCancel(ctx)
@@ -261,7 +259,7 @@ func (c *BrowserController) snapshotPage(ctx context.Context, ps *PageState, id 
 		var ariaCh chan ariaResult
 		if opts.Mode == "both" {
 			ariaCh = make(chan ariaResult, 1)
-			ariaTimeout := time.Duration(minInt(c.Config.ActionTimeout, 3000)) * time.Millisecond
+			ariaTimeout := time.Duration(min(c.Config.ActionTimeout, 3000)) * time.Millisecond
 			go func() {
 				tree, aerr := c.readARIATree(waveCtx, ps, ariaCDPFrameID, ariaTimeout)
 				ariaCh <- ariaResult{tree: tree, err: aerr}
@@ -276,10 +274,7 @@ func (c *BrowserController) snapshotPage(ctx context.Context, ps *PageState, id 
 			completed bool
 		}
 		results := make([]frameReadResult, len(frameIndices))
-		workers := minInt(len(frameIndices), maxSnapshotFrameWorkers)
-		if workers < 1 {
-			workers = 1
-		}
+		workers := max(min(len(frameIndices), maxSnapshotFrameWorkers), 1)
 		jobs := make(chan int, len(frameIndices))
 		for slot := range frameIndices {
 			jobs <- slot
@@ -287,10 +282,8 @@ func (c *BrowserController) snapshotPage(ctx context.Context, ps *PageState, id 
 		close(jobs)
 
 		var wg sync.WaitGroup
-		for w := 0; w < workers; w++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+		for range workers {
+			wg.Go(func() {
 				for slot := range jobs {
 					if waveCtx.Err() != nil {
 						return
@@ -329,7 +322,7 @@ func (c *BrowserController) snapshotPage(ctx context.Context, ps *PageState, id 
 						waveCancel()
 					}
 				}
-			}()
+			})
 		}
 		wg.Wait()
 
@@ -410,9 +403,7 @@ func (c *BrowserController) snapshotPage(ctx context.Context, ps *PageState, id 
 			}
 			if challenge == nil && len(data.Challenge) > 0 {
 				ch := make(map[string]any, len(data.Challenge)+1)
-				for k, v := range data.Challenge {
-					ch[k] = v
-				}
+				maps.Copy(ch, data.Challenge)
 				ch["frame_id"] = frameID
 				challenge = ch
 			}
@@ -549,7 +540,7 @@ func (c *BrowserController) snapshotPage(ctx context.Context, ps *PageState, id 
 			base["warnings"] = warnings
 		}
 
-		fullRecord := cloneMap(base)
+		fullRecord := maps.Clone(base)
 		fullRecord["elements"] = elements
 		fullRecord["reference_help"] = "Use ref values from this snapshot. A new snapshot or action invalidates earlier references. Offscreen elements are scrolled into view during interaction."
 
@@ -557,7 +548,7 @@ func (c *BrowserController) snapshotPage(ctx context.Context, ps *PageState, id 
 		c.snapshotFilterKey = filterKey
 		c.lastSnapshotByTab[id] = fullRecord
 		if opts.Format == "compact" {
-			compactRecord := cloneMap(base)
+			compactRecord := maps.Clone(base)
 			compactRecord["format"] = "compact"
 			compactRecord["element_count"] = len(elements)
 			compactRecord["elements_text"] = dom.FormatCompactElements(elements)
@@ -620,7 +611,7 @@ func (c *BrowserController) CurrentSnapshotForPage(ctx context.Context, ps *Page
 
 		var invalid atomic.Bool
 		stampExpr := "(" + dom.ObservationStampJS + ")()"
-		workers := minInt(len(frames), maxSnapshotFrameWorkers)
+		workers := min(len(frames), maxSnapshotFrameWorkers)
 		jobs := make(chan snapshotFrameEntry, len(frames))
 		for _, f := range frames {
 			jobs <- f
@@ -628,10 +619,8 @@ func (c *BrowserController) CurrentSnapshotForPage(ctx context.Context, ps *Page
 		close(jobs)
 
 		var wg sync.WaitGroup
-		for w := 0; w < workers; w++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+		for range workers {
+			wg.Go(func() {
 				for f := range jobs {
 					if checkCtx.Err() != nil || invalid.Load() {
 						return
@@ -656,7 +645,7 @@ func (c *BrowserController) CurrentSnapshotForPage(ctx context.Context, ps *Page
 						return
 					}
 				}
-			}()
+			})
 		}
 		wg.Wait()
 		if invalid.Load() {
@@ -698,21 +687,6 @@ func (c *BrowserController) Summary(ctx context.Context, tabID string) (map[stri
 	info["tab_id"] = id
 	info["url"] = ps.currentURL()
 	return info, nil
-}
-
-func cloneMap(src map[string]any) map[string]any {
-	out := make(map[string]any, len(src))
-	for k, v := range src {
-		out[k] = v
-	}
-	return out
-}
-
-func minInt(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
 }
 
 func truncateString(s string, max int) string {

@@ -97,12 +97,12 @@ func ParseDataURL(dataURL string, maxBytes int) ([]byte, string, error) {
 		return nil, "", errs.New("MEDIA_URL_INVALID", "Invalid data URL for media.", "Provide a valid data, blob, http, or https media URL.", nil)
 	}
 	rest := dataURL[len("data:"):]
-	comma := strings.IndexByte(rest, ',')
-	if comma < 0 {
+	before, after, ok := strings.Cut(rest, ",")
+	if !ok {
 		return nil, "", errs.New("MEDIA_URL_INVALID", "Invalid data URL for media.", "Provide a valid data, blob, http, or https media URL.", nil)
 	}
-	meta := rest[:comma]
-	payload := rest[comma+1:]
+	meta := before
+	payload := after
 	parts := strings.Split(meta, ";")
 	isBase64 := false
 	var mediaParts []string

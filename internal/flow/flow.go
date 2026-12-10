@@ -1,6 +1,7 @@
 package flow
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -11,7 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -142,7 +143,7 @@ func SignatureMatches(recorded map[string]any, current any, path string) (bool, 
 		for k := range expObj {
 			keys = append(keys, k)
 		}
-		sort.Strings(keys)
+		slices.Sort(keys)
 		for _, k := range keys {
 			childVal, exists := objMap[k]
 			if !exists {
@@ -183,7 +184,7 @@ func firstObjectKeys(items []any) []string {
 			for k := range m {
 				keys = append(keys, k)
 			}
-			sort.Strings(keys)
+			slices.Sort(keys)
 			return keys
 		}
 	}
@@ -215,7 +216,7 @@ func DetectOutputShape(body any) (*string, []string) {
 				rest = append(rest, k)
 			}
 		}
-		sort.Strings(rest)
+		slices.Sort(rest)
 		ordered = append(ordered, rest...)
 
 		for _, k := range ordered {
@@ -238,7 +239,7 @@ func DetectOutputShape(body any) (*string, []string) {
 		for k := range obj {
 			allKeys = append(allKeys, k)
 		}
-		sort.Strings(allKeys)
+		slices.Sort(allKeys)
 		return nil, allKeys
 	}
 	return nil, []string{}
@@ -252,7 +253,7 @@ func readField(item map[string]any, field string) (any, bool) {
 		return nil, false
 	}
 	var cur any = item
-	for _, part := range strings.Split(field, ".") {
+	for part := range strings.SplitSeq(field, ".") {
 		m, ok := cur.(map[string]any)
 		if !ok {
 			return nil, false
@@ -355,7 +356,7 @@ func templatizeString(text string, swaps []swapPair, isURL bool) string {
 					candidates = append(candidates, c)
 				}
 			}
-			sort.Slice(candidates, func(i, j int) bool { return len(candidates[i]) > len(candidates[j]) })
+			slices.SortFunc(candidates, func(a, b string) int { return cmp.Compare(len(b), len(a)) })
 		} else {
 			candidates = []string{sw.example}
 		}
@@ -663,10 +664,8 @@ func (fc *FlowCapture) NoteInput(text string, isPassword bool) {
 		fc.secrets[text] = true
 		return
 	}
-	for _, existing := range fc.typed {
-		if existing == text {
-			return
-		}
+	if slices.Contains(fc.typed, text) {
+		return
 	}
 	fc.typed = append(fc.typed, text)
 }
@@ -882,11 +881,11 @@ func (s *Store) BuildAndSave(name, description, pageURL string, candidates []*Ca
 			nonEmptyParams = append(nonEmptyParams, swapPair{name: k, example: v})
 		}
 	}
-	sort.Slice(nonEmptyParams, func(i, j int) bool {
-		if len(nonEmptyParams[i].example) != len(nonEmptyParams[j].example) {
-			return len(nonEmptyParams[i].example) > len(nonEmptyParams[j].example)
+	slices.SortFunc(nonEmptyParams, func(a, b swapPair) int {
+		if c := cmp.Compare(len(b.example), len(a.example)); c != 0 {
+			return c
 		}
-		return nonEmptyParams[i].name < nonEmptyParams[j].name
+		return cmp.Compare(a.name, b.name)
 	})
 
 	var selected *CapturedRequest
@@ -919,24 +918,24 @@ func (s *Store) BuildAndSave(name, description, pageURL string, candidates []*Ca
 			}
 			return false
 		}
-		for i := len(candidates) - 1; i >= 0; i-- {
+		for _, candidate := range slices.Backward(candidates) {
 			allMatch := true
 			for _, p := range nonEmptyParams {
-				if !matchesExample(candidates[i], p.example) {
+				if !matchesExample(candidate, p.example) {
 					allMatch = false
 					break
 				}
 			}
 			if allMatch {
-				selected = candidates[i]
+				selected = candidate
 				break
 			}
 		}
 		if selected == nil {
-			for i := len(candidates) - 1; i >= 0; i-- {
+			for _, candidate := range slices.Backward(candidates) {
 				for _, p := range nonEmptyParams {
-					if matchesExample(candidates[i], p.example) {
-						selected = candidates[i]
+					if matchesExample(candidate, p.example) {
+						selected = candidate
 						break
 					}
 				}
@@ -997,7 +996,7 @@ func (s *Store) BuildAndSave(name, description, pageURL string, candidates []*Ca
 	for k := range paramMap {
 		paramKeys = append(paramKeys, k)
 	}
-	sort.Strings(paramKeys)
+	slices.Sort(paramKeys)
 	paramList := make([]FlowParam, 0, len(paramKeys))
 	props := make(map[string]any, len(paramKeys))
 	for _, k := range paramKeys {
@@ -1106,7 +1105,7 @@ func (s *Store) List(originFilter, explicitPath string) (map[string]any, error) 
 	for k := range s.flows {
 		names = append(names, k)
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	flows := make([]map[string]any, 0, len(names))
 	for _, k := range names {
 		f := s.flows[k]

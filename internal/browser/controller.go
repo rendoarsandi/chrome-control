@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -89,27 +90,27 @@ type PageState struct {
 	TargetID  string
 	SessionID string
 
-	mu               sync.Mutex
-	mainFrameID      string
-	frames           map[string]*FrameInfo
-	frameOrder       []string
-	frameContexts    map[string]int // frameID -> default (main) world executionContextId
-	isolatedContexts map[string]int // frameID -> isolated world executionContextId
+	mu                   sync.Mutex
+	mainFrameID          string
+	frames               map[string]*FrameInfo
+	frameOrder           []string
+	frameContexts        map[string]int // frameID -> default (main) world executionContextId
+	isolatedContexts     map[string]int // frameID -> isolated world executionContextId
 	runtimeEnabled       bool
 	domEnabled           bool
 	accessibilityEnabled bool
 	crashed              bool
-	url              string
-	title         string
-	dialog        *DialogInfo
-	dialogWaiters []chan struct{}
-	fileChooser   *FileChooserInfo
-	navListeners  []func(frameID string)
-	downloads     []*DownloadRecord
-	routes        []RouteEntry
-	fetchEnabled  bool
-	unsubs        []func()
-	closed        bool
+	url                  string
+	title                string
+	dialog               *DialogInfo
+	dialogWaiters        []chan struct{}
+	fileChooser          *FileChooserInfo
+	navListeners         []func(frameID string)
+	downloads            []*DownloadRecord
+	routes               []RouteEntry
+	fetchEnabled         bool
+	unsubs               []func()
+	closed               bool
 }
 
 func (p *PageState) currentURL() string {
@@ -421,9 +422,7 @@ func (c *BrowserController) CopyOutcome() map[string]any {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	cp := make(map[string]any, len(c.Outcome))
-	for k, v := range c.Outcome {
-		cp[k] = v
-	}
+	maps.Copy(cp, c.Outcome)
 	return cp
 }
 
@@ -500,13 +499,7 @@ func (c *BrowserController) Connect(ctx context.Context) (*cdp.Client, error) {
 			if aerr := c.assertActive(); aerr != nil {
 				return nil, aerr
 			}
-			rem := time.Until(until)
-			if rem > 5*time.Second {
-				rem = 5 * time.Second
-			}
-			if rem < 200*time.Millisecond {
-				rem = 200 * time.Millisecond
-			}
+			rem := max(min(time.Until(until), 5*time.Second), 200*time.Millisecond)
 			cl, lastErr = dialOnce(rem)
 			if lastErr == nil {
 				break
@@ -1574,7 +1567,7 @@ func (c *BrowserController) evalInFrameContext(ctx context.Context, ps *PageStat
 	}
 	ps.mu.Unlock()
 
-	for attempt := 0; attempt < 2; attempt++ {
+	for attempt := range 2 {
 		ctxID, err := c.ensureIsolatedWorld(ctx, ps, targetFrameID)
 		if err != nil {
 			// Fallback to main world only if isolated world creation is unsupported

@@ -49,8 +49,7 @@ func Describe(err error) ErrorDescription {
 			Recovery: "Call browser_snapshot for fresh state. If disconnected, call browser_status to reconnect.",
 		}
 	}
-	var ce *ControlError
-	if errors.As(err, &ce) {
+	if ce, ok := errors.AsType[*ControlError](err); ok {
 		rec := ce.Recovery
 		if rec == "" {
 			rec = "Call browser_snapshot for fresh state. If disconnected, call browser_status to reconnect. Do not blindly repeat a submitted action."

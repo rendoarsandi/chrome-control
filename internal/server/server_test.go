@@ -26,29 +26,29 @@ import (
 type mockCDP struct {
 	server *httptest.Server
 
-	mu               sync.Mutex
-	targets          []map[string]any
-	attachedTargets  []string
-	cookies          []map[string]any
-	methodsCalled    []string
-	evalCalls        []map[string]any
-	uploadedPayloads []any
-	mouseEvents      []map[string]any
-	keyEvents        []map[string]any
-	insertedText     []string
-	annotatedMount   int
-	annotatedRemove  int
-	coveredTarget    bool
-	challengeMode    bool
-	spawnPopupOnClk  bool
-	multiFrame         bool
-	waitUnmatched      bool
-	waitMatchContextID int
-	dropGetTargets     int
+	mu                   sync.Mutex
+	targets              []map[string]any
+	attachedTargets      []string
+	cookies              []map[string]any
+	methodsCalled        []string
+	evalCalls            []map[string]any
+	uploadedPayloads     []any
+	mouseEvents          []map[string]any
+	keyEvents            []map[string]any
+	insertedText         []string
+	annotatedMount       int
+	annotatedRemove      int
+	coveredTarget        bool
+	challengeMode        bool
+	spawnPopupOnClk      bool
+	multiFrame           bool
+	waitUnmatched        bool
+	waitMatchContextID   int
+	dropGetTargets       int
 	navHistoryIdx        int
 	redirectToAboutBlank bool
 	downloadDir          string
-	wsConn           *websocket.Conn
+	wsConn               *websocket.Conn
 }
 
 func newMockCDP(t *testing.T) *mockCDP {
@@ -676,7 +676,7 @@ func TestMCPStdioAndEndToEndTools(t *testing.T) {
 		mock.sendEvent("S_T1", "Browser.downloadWillBegin", map[string]any{"guid": "G1", "url": "https://example.com/r.txt", "suggestedFilename": "r.txt"})
 		mock.sendEvent("S_T1", "Browser.downloadProgress", map[string]any{"guid": "G1", "state": "completed"})
 		// Wait briefly for event processing
-		for i := 0; i < 20; i++ {
+		for range 20 {
 			dlList := call("browser_downloads", map[string]any{"operation": "list"})
 			if raw, _ := json.Marshal(dlList["downloads"]); strings.Contains(string(raw), "r.txt") {
 				break
@@ -1283,8 +1283,8 @@ func TestCompactDefaultsAndActionTextElision(t *testing.T) {
 func TestAndroidAppControlToolsAndExecWithoutChrome(t *testing.T) {
 	// Create a valid 200x400 PNG for screencap mock
 	img := image.NewRGBA(image.Rect(0, 0, 200, 400))
-	for y := 0; y < 400; y++ {
-		for x := 0; x < 200; x++ {
+	for y := range 400 {
+		for x := range 200 {
 			img.SetRGBA(x, y, color.RGBA{R: 50, G: 100, B: 200, A: 255})
 		}
 	}
@@ -1511,6 +1511,3 @@ func TestPostScriptObservationReusesResolvedPageState(t *testing.T) {
 		t.Fatalf("expected 1 Target.getTargets call on post-script cache miss, got %d", got)
 	}
 }
-
-
-

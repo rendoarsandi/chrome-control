@@ -3,6 +3,7 @@ package dom
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"strings"
 )
 
@@ -80,12 +81,9 @@ func FormatCompactElements(elements []map[string]any) string {
 			parts = append(parts, "href="+quoteJSON(truncateStr(href, 160)))
 		}
 		if rawOpts, ok := el["options"].([]any); ok && len(rawOpts) > 0 {
-			limit := len(rawOpts)
-			if limit > 12 {
-				limit = 12
-			}
+			limit := min(len(rawOpts), 12)
 			optParts := make([]string, 0, limit)
-			for i := 0; i < limit; i++ {
+			for i := range limit {
 				if om, ok := rawOpts[i].(map[string]any); ok {
 					val, _ := om["value"].(string)
 					lbl, _ := om["label"].(string)
@@ -199,9 +197,7 @@ func ElideUnchangedFrameText(previous, current map[string]any) map[string]any {
 		return current
 	}
 	out := make(map[string]any, len(current))
-	for k, v := range current {
-		out[k] = v
-	}
+	maps.Copy(out, current)
 	out["frames"] = newFrames
 	return out
 }
@@ -282,7 +278,7 @@ func DiffSnapshots(previous, current map[string]any) map[string]any {
 	prevLines := make(map[string]bool)
 	for _, frame := range asMapSlice(previous["frames"]) {
 		txt, _ := frame["text"].(string)
-		for _, raw := range strings.Split(txt, "\n") {
+		for raw := range strings.SplitSeq(txt, "\n") {
 			line := strings.TrimSpace(raw)
 			if line != "" {
 				prevLines[line] = true
@@ -293,7 +289,7 @@ func DiffSnapshots(previous, current map[string]any) map[string]any {
 	newTextLen := 0
 	for _, frame := range asMapSlice(current["frames"]) {
 		txt, _ := frame["text"].(string)
-		for _, raw := range strings.Split(txt, "\n") {
+		for raw := range strings.SplitSeq(txt, "\n") {
 			line := strings.TrimSpace(raw)
 			if line == "" || prevLines[line] {
 				continue

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -410,8 +411,8 @@ func (c *BrowserController) dispatchKeyChord(ctx context.Context, ps *PageState,
 	if err := cl.Call(ctx, ps.SessionID, "Input.dispatchKeyEvent", upParams, nil); err != nil {
 		return err
 	}
-	for i := len(mods) - 1; i >= 0; i-- {
-		m := resolveKeyDef(mods[i])
+	for _, mod := range slices.Backward(mods) {
+		m := resolveKeyDef(mod)
 		_ = cl.Call(ctx, ps.SessionID, "Input.dispatchKeyEvent", map[string]any{
 			"type":                  "keyUp",
 			"key":                   m.Key,
@@ -451,7 +452,7 @@ func (c *BrowserController) WaitForLoadState(ctx context.Context, tabID, state s
 	if err != nil {
 		return nil, err
 	}
-	timeout := time.Duration(minInt(5000, c.Config.ActionTimeout)) * time.Millisecond
+	timeout := time.Duration(min(5000, c.Config.ActionTimeout)) * time.Millisecond
 	switch state {
 	case "networkidle":
 		_, stream, _, err := c.Events(ctx, id)
@@ -869,10 +870,7 @@ func (c *BrowserController) WaitFor(ctx context.Context, ps *PageState, cond *Wa
 	if timeoutMS <= 0 {
 		timeoutMS = 5000
 	}
-	maxBudget := c.Config.RequestTimeout - 2000
-	if maxBudget < 5000 {
-		maxBudget = 5000
-	}
+	maxBudget := max(c.Config.RequestTimeout-2000, 5000)
 	if timeoutMS > maxBudget {
 		timeoutMS = maxBudget
 	}
@@ -935,10 +933,7 @@ func (c *BrowserController) WaitFor(ctx context.Context, ps *PageState, cond *Wa
 	}
 
 	if cond.NetworkIdle {
-		remMS := int(time.Until(deadline).Milliseconds())
-		if remMS < 100 {
-			remMS = 100
-		}
+		remMS := max(int(time.Until(deadline).Milliseconds()), 100)
 		_, stream, _, err := c.Events(ctx, tabID)
 		if err != nil {
 			return nil, err
@@ -1150,10 +1145,7 @@ func (c *BrowserController) Batch(ctx context.Context, tabID string, actions []P
 	})
 	defer unsubNav()
 
-	budgetMS := c.Config.RequestTimeout - minInt(c.Config.ActionTimeout, c.Config.RequestTimeout/3) - 2000
-	if budgetMS < 1000 {
-		budgetMS = 1000
-	}
+	budgetMS := max(c.Config.RequestTimeout-min(c.Config.ActionTimeout, c.Config.RequestTimeout/3)-2000, 1000)
 	until := time.Now().Add(time.Duration(budgetMS) * time.Millisecond)
 
 	results := make([]map[string]any, 0, len(actions))

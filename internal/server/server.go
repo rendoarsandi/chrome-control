@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"sync"
 	"time"
@@ -158,9 +159,7 @@ func (a *App) currentController() *browser.BrowserController {
 func okResult(value map[string]any) mcp.ToolResult {
 	out := make(map[string]any, len(value)+1)
 	out["ok"] = true
-	for k, v := range value {
-		out[k] = v
-	}
+	maps.Copy(out, value)
 	raw, _ := json.Marshal(out)
 	return mcp.ToolResult{
 		Content:           []mcp.ContentItem{{Type: "text", Text: string(raw)}},
@@ -344,18 +343,14 @@ func (a *App) runTool(ctx context.Context, name string, args map[string]any, fn 
 		progBytes, _ := json.Marshal(prog)
 		var progMap map[string]any
 		if json.Unmarshal(progBytes, &progMap) == nil {
-			for k, v := range progMap {
-				outcome[k] = v
-			}
+			maps.Copy(outcome, progMap)
 		}
 	}
 	if errs.NeedsReconnect(err) {
 		a.resetController(false)
 	}
 	val := map[string]any{"ok": false}
-	for k, v := range outcome {
-		val[k] = v
-	}
+	maps.Copy(val, outcome)
 	val["error"] = errs.Describe(err)
 	return errResult(val)
 }
@@ -559,9 +554,7 @@ func (a *App) registerTools() {
 
 	regAction := func(actionName, desc string, extraProps map[string]any, required []string, destructive bool) {
 		props := map[string]any{"tab_id": tabProp()}
-		for k, v := range extraProps {
-			props[k] = v
-		}
+		maps.Copy(props, extraProps)
 		addObserveProps(props)
 		a.register(
 			"browser_"+actionName,
@@ -1261,9 +1254,7 @@ type aliasSpec struct {
 func mapArg(v any) map[string]any {
 	if m, ok := v.(map[string]any); ok {
 		cp := make(map[string]any, len(m))
-		for k, val := range m {
-			cp[k] = val
-		}
+		maps.Copy(cp, m)
 		return cp
 	}
 	return map[string]any{}
@@ -1278,14 +1269,20 @@ func posAt(pos []any, idx int) any {
 
 func buildExecAliases() map[string]aliasSpec {
 	return map[string]aliasSpec{
-		"list_tabs":        {tool: "browser_tabs", mapF: func(_ []any) map[string]any { return map[string]any{} }},
-		"select_tab":       {tool: "browser_select_tab", mapF: func(p []any) map[string]any { return map[string]any{"tab_id": posAt(p, 0)} }},
-		"new_tab":          {tool: "browser_new_tab", mapF: func(p []any) map[string]any { u := posAt(p, 0); if u == nil { u = "about:blank" }; return map[string]any{"url": u} }},
-		"close_tab":        {tool: "browser_close_tab", mapF: func(p []any) map[string]any { return map[string]any{"tab_id": posAt(p, 0)} }},
-		"goto_url":         {tool: "browser_navigate", mapF: func(p []any) map[string]any { m := mapArg(posAt(p, 1)); m["url"] = posAt(p, 0); return m }},
-		"forward":          {tool: "browser_forward", mapF: func(p []any) map[string]any { return mapArg(posAt(p, 0)) }},
-		"reload":           {tool: "browser_reload", mapF: func(p []any) map[string]any { return mapArg(posAt(p, 0)) }},
-		"page_info":        {tool: "browser_snapshot", mapF: func(p []any) map[string]any { return mapArg(posAt(p, 0)) }},
+		"list_tabs":  {tool: "browser_tabs", mapF: func(_ []any) map[string]any { return map[string]any{} }},
+		"select_tab": {tool: "browser_select_tab", mapF: func(p []any) map[string]any { return map[string]any{"tab_id": posAt(p, 0)} }},
+		"new_tab": {tool: "browser_new_tab", mapF: func(p []any) map[string]any {
+			u := posAt(p, 0)
+			if u == nil {
+				u = "about:blank"
+			}
+			return map[string]any{"url": u}
+		}},
+		"close_tab": {tool: "browser_close_tab", mapF: func(p []any) map[string]any { return map[string]any{"tab_id": posAt(p, 0)} }},
+		"goto_url":  {tool: "browser_navigate", mapF: func(p []any) map[string]any { m := mapArg(posAt(p, 1)); m["url"] = posAt(p, 0); return m }},
+		"forward":   {tool: "browser_forward", mapF: func(p []any) map[string]any { return mapArg(posAt(p, 0)) }},
+		"reload":    {tool: "browser_reload", mapF: func(p []any) map[string]any { return mapArg(posAt(p, 0)) }},
+		"page_info": {tool: "browser_snapshot", mapF: func(p []any) map[string]any { return mapArg(posAt(p, 0)) }},
 		"click": {tool: "browser_click", mapF: func(p []any) map[string]any {
 			if m, ok := posAt(p, 0).(map[string]any); ok {
 				return mapArg(m)
@@ -1304,9 +1301,21 @@ func buildExecAliases() map[string]aliasSpec {
 			m["text"] = posAt(p, 1)
 			return m
 		}},
-		"select":           {tool: "browser_select", mapF: func(p []any) map[string]any { m := mapArg(posAt(p, 2)); m["ref"] = posAt(p, 0); m["values"] = posAt(p, 1); return m }},
-		"press":            {tool: "browser_press", mapF: func(p []any) map[string]any { m := mapArg(posAt(p, 2)); m["key"] = posAt(p, 0); if r := posAt(p, 1); r != nil { m["ref"] = r }; return m }},
-		"scroll":           {tool: "browser_scroll", mapF: func(p []any) map[string]any { return mapArg(posAt(p, 0)) }},
+		"select": {tool: "browser_select", mapF: func(p []any) map[string]any {
+			m := mapArg(posAt(p, 2))
+			m["ref"] = posAt(p, 0)
+			m["values"] = posAt(p, 1)
+			return m
+		}},
+		"press": {tool: "browser_press", mapF: func(p []any) map[string]any {
+			m := mapArg(posAt(p, 2))
+			m["key"] = posAt(p, 0)
+			if r := posAt(p, 1); r != nil {
+				m["ref"] = r
+			}
+			return m
+		}},
+		"scroll": {tool: "browser_scroll", mapF: func(p []any) map[string]any { return mapArg(posAt(p, 0)) }},
 		"drag": {tool: "browser_drag", mapF: func(p []any) map[string]any {
 			if m, ok := posAt(p, 1).(map[string]any); ok {
 				cp := mapArg(m)
@@ -1320,10 +1329,19 @@ func buildExecAliases() map[string]aliasSpec {
 			}
 			return m
 		}},
-		"click_at_xy":      {tool: "browser_tap", mapF: func(p []any) map[string]any { m := mapArg(posAt(p, 2)); m["x"] = posAt(p, 0); m["y"] = posAt(p, 1); return m }},
-		"js":               {tool: "browser_evaluate", mapF: func(p []any) map[string]any { m := mapArg(posAt(p, 1)); m["expression"] = posAt(p, 0); return m }},
-		"wait_for":         {tool: "browser_wait", mapF: func(p []any) map[string]any { m := mapArg(posAt(p, 1)); m["wait_for"] = posAt(p, 0); return m }},
-		"wait_for_element": {tool: "browser_wait", mapF: func(p []any) map[string]any { wf := mapArg(posAt(p, 1)); wf["selector"] = posAt(p, 0); return map[string]any{"wait_for": wf, "milliseconds": 0} }},
+		"click_at_xy": {tool: "browser_tap", mapF: func(p []any) map[string]any {
+			m := mapArg(posAt(p, 2))
+			m["x"] = posAt(p, 0)
+			m["y"] = posAt(p, 1)
+			return m
+		}},
+		"js":       {tool: "browser_evaluate", mapF: func(p []any) map[string]any { m := mapArg(posAt(p, 1)); m["expression"] = posAt(p, 0); return m }},
+		"wait_for": {tool: "browser_wait", mapF: func(p []any) map[string]any { m := mapArg(posAt(p, 1)); m["wait_for"] = posAt(p, 0); return m }},
+		"wait_for_element": {tool: "browser_wait", mapF: func(p []any) map[string]any {
+			wf := mapArg(posAt(p, 1))
+			wf["selector"] = posAt(p, 0)
+			return map[string]any{"wait_for": wf, "milliseconds": 0}
+		}},
 		"upload": {tool: "browser_upload", mapF: func(p []any) map[string]any {
 			if m, ok := posAt(p, 0).(map[string]any); ok {
 				return mapArg(m)
@@ -1340,8 +1358,15 @@ func buildExecAliases() map[string]aliasSpec {
 			}
 			return m
 		}},
-		"batch":            {tool: "browser_batch", mapF: func(p []any) map[string]any { m := mapArg(posAt(p, 1)); m["actions"] = posAt(p, 0); return m }},
-		"handle_dialog":    {tool: "browser_handle_dialog", mapF: func(p []any) map[string]any { m := mapArg(posAt(p, 2)); m["accept"] = posAt(p, 0); if pt := posAt(p, 1); pt != nil { m["prompt_text"] = pt }; return m }},
+		"batch": {tool: "browser_batch", mapF: func(p []any) map[string]any { m := mapArg(posAt(p, 1)); m["actions"] = posAt(p, 0); return m }},
+		"handle_dialog": {tool: "browser_handle_dialog", mapF: func(p []any) map[string]any {
+			m := mapArg(posAt(p, 2))
+			m["accept"] = posAt(p, 0)
+			if pt := posAt(p, 1); pt != nil {
+				m["prompt_text"] = pt
+			}
+			return m
+		}},
 		"console_messages": {tool: "browser_console_messages", mapF: func(p []any) map[string]any { return mapArg(posAt(p, 0)) }},
 		"network_requests": {tool: "browser_network_requests", mapF: func(p []any) map[string]any { return mapArg(posAt(p, 0)) }},
 		"route": {tool: "browser_route", mapF: func(p []any) map[string]any {
@@ -1522,9 +1547,7 @@ func (a *App) runExec(ctx context.Context, br *browser.BrowserController, args m
 		if observation == "manual" && op.hasSnapshot {
 			input["snapshot"] = false
 		}
-		for k, v := range provided {
-			input[k] = v
-		}
+		maps.Copy(input, provided)
 		// Inside browser_exec JS, page_info() and app_snapshot() default to structured JSON so scripts
 		// can inspect elements[] directly.
 		if name == "page_info" || toolName == "app_snapshot" {
@@ -1635,9 +1658,7 @@ func (a *App) runExec(ctx context.Context, br *browser.BrowserController, args m
 				} else {
 					obs, oerr := br.Observe(ctx, ps, id, map[string]any{}, wf, true, true, browser.ObserveMeta{})
 					if oerr == nil {
-						for k, v := range obs {
-							out[k] = v
-						}
+						maps.Copy(out, obs)
 						if s, ok := obs["snapshot"].(map[string]any); ok {
 							finalSnapID, _ = s["snapshot_id"].(string)
 						}

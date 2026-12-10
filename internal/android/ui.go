@@ -332,8 +332,8 @@ func inferRole(cls string, clickable, checkable, editable, scrollable bool) stri
 }
 
 func stripPackageID(resID string) string {
-	if idx := strings.Index(resID, ":id/"); idx >= 0 {
-		return resID[idx+4:]
+	if _, after, ok := strings.Cut(resID, ":id/"); ok {
+		return after
 	}
 	return resID
 }
@@ -530,7 +530,7 @@ func ParsePowerState(dumpsysOut string) (awakeKnown, awake, lockedKnown, locked 
 func ParsePackages(pmOut, filter string) []string {
 	filterLower := strings.ToLower(strings.TrimSpace(filter))
 	var pkgs []string
-	for _, line := range strings.Split(pmOut, "\n") {
+	for line := range strings.SplitSeq(pmOut, "\n") {
 		line = strings.TrimSpace(line)
 		if !strings.HasPrefix(line, "package:") {
 			continue
