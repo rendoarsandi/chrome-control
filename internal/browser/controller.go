@@ -95,9 +95,10 @@ type PageState struct {
 	frameOrder       []string
 	frameContexts    map[string]int // frameID -> default (main) world executionContextId
 	isolatedContexts map[string]int // frameID -> isolated world executionContextId
-	runtimeEnabled   bool
-	domEnabled       bool
-	crashed          bool
+	runtimeEnabled       bool
+	domEnabled           bool
+	accessibilityEnabled bool
+	crashed              bool
 	url              string
 	title         string
 	dialog        *DialogInfo
@@ -188,6 +189,12 @@ func (p *PageState) isolatedContextIDForFrame(frameID string) int {
 	return p.isolatedContexts[frameID]
 }
 
+func (p *PageState) getMainFrameID() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.mainFrameID
+}
+
 func (p *PageState) isCrashed() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -233,19 +240,20 @@ func (p *PageState) close() {
 }
 
 type refEntry struct {
-	SessionID     string
-	FrameID       string
-	NodesObjectID string
-	Index         int
-	TabID         string
+	SessionID string
+	FrameID   string
+	ContextID int
+	Index     int
+	TabID     string
 }
 
 type snapshotFrameEntry struct {
-	SessionID     string
-	FrameID       string
-	NodesObjectID string
-	Stamp         string
-	Labels        []string
+	SessionID  string
+	FrameID    string
+	ContextID  int
+	SnapshotID string
+	Stamp      string
+	Labels     []string
 }
 
 // Options configures a BrowserController.
@@ -636,6 +644,10 @@ func (c *BrowserController) onDownloadProgress(ev cdp.Event) {
 
 // ClearRefs invalidates snapshot references and releases retained DOM nodes asynchronously.
 func (c *BrowserController) ClearRefs() {
+	c.clearRefsForSession("")
+}
+
+func (c *BrowserController) clearRefsForSession(skipSessionID string) {
 	c.mu.Lock()
 	c.lastSnapshot = nil
 	frames := c.snapshotFrames
@@ -644,20 +656,31 @@ func (c *BrowserController) ClearRefs() {
 	cl := c.client
 	c.mu.Unlock()
 
-	if cl != nil && cl.IsConnected() && len(frames) > 0 {
-		seen := make(map[string]bool)
-		for _, f := range frames {
-			if seen[f.SessionID] {
-				continue
-			}
-			seen[f.SessionID] = true
-			sid := f.SessionID
-			go func() {
-				rctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-				defer cancel()
-				_ = cl.Call(rctx, sid, "Runtime.releaseObjectGroup", map[string]any{"objectGroup": "chrome-control-refs"}, nil)
-			}()
+	if cl == nil || !cl.IsConnected() || len(frames) == 0 {
+		return
+	}
+	for _, f := range frames {
+		if skipSessionID != "" && f.SessionID == skipSessionID {
+			continue
 		}
+		entry := f
+		go func() {
+			rctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+			defer cancel()
+			snapJSON, err := json.Marshal(entry.SnapshotID)
+			if err != nil {
+				return
+			}
+			params := map[string]any{
+				"expression":    "(" + dom.ClearNodesJS + ")(" + string(snapJSON) + ")",
+				"returnByValue": true,
+				"awaitPromise":  false,
+			}
+			if entry.ContextID > 0 {
+				params["contextId"] = entry.ContextID
+			}
+			_ = cl.Call(rctx, entry.SessionID, "Runtime.evaluate", params, nil)
+		}()
 	}
 }
 
@@ -863,6 +886,19 @@ func (c *BrowserController) Page(ctx context.Context, tabID string, activate boo
 	if err != nil {
 		return nil, "", err
 	}
+	return c.pageFromSynced(ctx, tabID, activate, len(live) > 0)
+}
+
+// PageFromSynced resolves and lazily attaches to the requested tab using the
+// already-synced tab list without repeating Target.getTargets.
+func (c *BrowserController) PageFromSynced(ctx context.Context, tabID string, activate bool) (*PageState, string, error) {
+	c.mu.Lock()
+	hasLive := len(c.tabOrder) > 0
+	c.mu.Unlock()
+	return c.pageFromSynced(ctx, tabID, activate, hasLive)
+}
+
+func (c *BrowserController) pageFromSynced(ctx context.Context, tabID string, activate, hasLive bool) (*PageState, string, error) {
 	c.mu.Lock()
 	id := tabID
 	if id == "" {
@@ -875,7 +911,7 @@ func (c *BrowserController) Page(ctx context.Context, tabID string, activate boo
 
 	if id == "" || !exists {
 		var tabs []TabSummary
-		if len(live) > 0 {
+		if hasLive {
 			tabs, _ = c.Tabs(ctx)
 		}
 		if len(tabs) > 0 {
@@ -1301,7 +1337,7 @@ func (c *BrowserController) HandleDialog(ctx context.Context, tabID string, acce
 	c.SetOutcomeExecuted()
 
 	time.Sleep(250 * time.Millisecond)
-	snap, err := c.Snapshot(ctx, SnapshotOptions{TabID: id})
+	snap, err := c.snapshotPage(ctx, ps, id, SnapshotOptions{TabID: id})
 	if err != nil {
 		return nil, err
 	}
@@ -1315,32 +1351,16 @@ func (c *BrowserController) HandleDialog(ctx context.Context, tabID string, acce
 func (c *BrowserController) ResolveRef(ctx context.Context, ref string, ps *PageState) (objectID string, frameID string, err error) {
 	c.mu.Lock()
 	entry, ok := c.refs[ref]
-	cl := c.client
 	c.mu.Unlock()
-	if !ok || entry.TabID != ps.TabID {
+	if !ok || entry.TabID != ps.TabID || entry.SessionID != ps.SessionID {
 		return "", "", errs.New("STALE_REF", "The element reference is outdated or belongs to another tab.", "Call browser_snapshot on the intended tab and use a ref from that result.", nil)
 	}
-	var res struct {
-		Result struct {
-			Type     string `json:"type"`
-			Subtype  string `json:"subtype"`
-			ObjectID string `json:"objectId"`
-		} `json:"result"`
-		ExceptionDetails *struct {
-			Text string `json:"text"`
-		} `json:"exceptionDetails"`
-	}
-	err = cl.Call(ctx, entry.SessionID, "Runtime.callFunctionOn", map[string]any{
-		"objectId":            entry.NodesObjectID,
-		"functionDeclaration": `function(i) { const n = this[i]; return n && n.isConnected ? n : null; }`,
-		"arguments":           []map[string]any{{"value": entry.Index}},
-		"returnByValue":       false,
-		"objectGroup":         "chrome-control-target",
-	}, &res)
-	if err != nil || res.ExceptionDetails != nil || res.Result.Subtype == "null" || res.Result.ObjectID == "" {
+	expr := fmt.Sprintf("(%s)(%d)", dom.ResolveNodeJS, entry.Index)
+	_, objID, err := c.evalWithContext(ctx, ps, entry.ContextID, expr, false, false, "chrome-control-target")
+	if err != nil || objID == "" {
 		return "", "", errs.New("STALE_REF", "The element was removed or the page navigated.", "Call browser_snapshot and choose a fresh reference.", nil)
 	}
-	return res.Result.ObjectID, entry.FrameID, nil
+	return objID, entry.FrameID, nil
 }
 
 // ResolveFrame resolves an optional snapshot frame_id ("frame_0", "frame_1", ...) to a FrameInfo and index.
@@ -1472,6 +1492,30 @@ func (c *BrowserController) ensureDOMEnabled(ctx context.Context, ps *PageState)
 	return nil
 }
 
+// ensureAccessibilityEnabled lazily enables the Accessibility CDP domain once per attached page session.
+func (c *BrowserController) ensureAccessibilityEnabled(ctx context.Context, ps *PageState) error {
+	ps.mu.Lock()
+	if ps.accessibilityEnabled {
+		ps.mu.Unlock()
+		return nil
+	}
+	ps.mu.Unlock()
+
+	c.mu.Lock()
+	cl := c.client
+	c.mu.Unlock()
+	if cl == nil {
+		return errs.New("NOT_CONNECTED", "Not connected to Chrome.", "Call browser_status or browser_tabs first.", nil)
+	}
+	if err := cl.Call(ctx, ps.SessionID, "Accessibility.enable", nil, nil); err != nil {
+		return err
+	}
+	ps.mu.Lock()
+	ps.accessibilityEnabled = true
+	ps.mu.Unlock()
+	return nil
+}
+
 // ensureIsolatedWorld returns (or creates) an isolated JS execution context for frameID
 // via Page.createIsolatedWorld, avoiding Runtime.enable and keeping helper globals out of
 // the page's main JS world.
@@ -1514,13 +1558,19 @@ func (c *BrowserController) ensureIsolatedWorld(ctx context.Context, ps *PageSta
 
 // evalInFrame evaluates a JS expression in a frame's isolated execution context.
 func (c *BrowserController) evalInFrame(ctx context.Context, ps *PageState, frameID, expression string, returnByValue, awaitPromise bool, objectGroup string) (json.RawMessage, string, error) {
+	val, objID, _, err := c.evalInFrameContext(ctx, ps, frameID, expression, returnByValue, awaitPromise, objectGroup)
+	return val, objID, err
+}
+
+func (c *BrowserController) evalInFrameContext(ctx context.Context, ps *PageState, frameID, expression string, returnByValue, awaitPromise bool, objectGroup string) (json.RawMessage, string, int, error) {
 	if ps.isCrashed() {
-		return nil, "", targetCrashedError(ps.TabID)
+		return nil, "", 0, targetCrashedError(ps.TabID)
 	}
 	ps.mu.Lock()
+	mainID := ps.mainFrameID
 	targetFrameID := frameID
 	if targetFrameID == "" {
-		targetFrameID = ps.mainFrameID
+		targetFrameID = mainID
 	}
 	ps.mu.Unlock()
 
@@ -1529,13 +1579,15 @@ func (c *BrowserController) evalInFrame(ctx context.Context, ps *PageState, fram
 		if err != nil {
 			// Fallback to main world only if isolated world creation is unsupported
 			// for this target (e.g., non-standard frame or test mock).
-			if targetFrameID == "" || targetFrameID == ps.mainFrameID {
-				return c.evalWithContext(ctx, ps, 0, expression, returnByValue, awaitPromise, objectGroup)
+			if targetFrameID == "" || targetFrameID == mainID {
+				val, objID, evalErr := c.evalWithContext(ctx, ps, 0, expression, returnByValue, awaitPromise, objectGroup)
+				return val, objID, 0, evalErr
 			}
 			if fallbackID := ps.contextIDForFrame(targetFrameID); fallbackID > 0 {
-				return c.evalWithContext(ctx, ps, fallbackID, expression, returnByValue, awaitPromise, objectGroup)
+				val, objID, evalErr := c.evalWithContext(ctx, ps, fallbackID, expression, returnByValue, awaitPromise, objectGroup)
+				return val, objID, fallbackID, evalErr
 			}
-			return nil, "", fmt.Errorf("frame execution context not available for %s: %w", targetFrameID, err)
+			return nil, "", 0, fmt.Errorf("frame execution context not available for %s: %w", targetFrameID, err)
 		}
 		val, objID, err := c.evalWithContext(ctx, ps, ctxID, expression, returnByValue, awaitPromise, objectGroup)
 		if err != nil && attempt == 0 && targetFrameID != "" && isContextDestroyedErr(err) {
@@ -1544,9 +1596,9 @@ func (c *BrowserController) evalInFrame(ctx context.Context, ps *PageState, fram
 			ps.mu.Unlock()
 			continue
 		}
-		return val, objID, err
+		return val, objID, ctxID, err
 	}
-	return nil, "", fmt.Errorf("frame execution context not available for %s", targetFrameID)
+	return nil, "", 0, fmt.Errorf("frame execution context not available for %s", targetFrameID)
 }
 
 // evalInMainWorld evaluates a JS expression in the page's default (main) JS world.

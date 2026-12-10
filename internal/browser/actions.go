@@ -1047,7 +1047,7 @@ func (c *BrowserController) Observe(ctx context.Context, ps *PageState, id strin
 		return output, nil
 	}
 
-	snap, err := c.Snapshot(ctx, SnapshotOptions{TabID: id, MaxText: 2000})
+	snap, err := c.snapshotPage(ctx, ps, id, SnapshotOptions{TabID: id, MaxText: 2000})
 	if err != nil {
 		output["observation_error"] = errs.Describe(err)
 		output["recovery"] = "Inspect the page before repeating any completed actions."

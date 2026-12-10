@@ -270,7 +270,7 @@ func (c *BrowserController) Screenshot(ctx context.Context, opts ScreenshotOptio
 		needSnap := c.lastSnapshot == nil || c.lastSnapshot["tab_id"] != id || len(c.snapshotFrames) == 0
 		c.mu.Unlock()
 		if needSnap {
-			if _, err := c.Snapshot(ctx, SnapshotOptions{TabID: id}); err != nil {
+			if _, err := c.snapshotPage(ctx, ps, id, SnapshotOptions{TabID: id}); err != nil {
 				return "", nil, err
 			}
 		}
@@ -286,7 +286,12 @@ func (c *BrowserController) Screenshot(ctx context.Context, opts ScreenshotOptio
 			if len(entry.Labels) == 0 {
 				continue
 			}
-			rawCnt, _, merr := c.callOnObject(ctx, entry.SessionID, entry.NodesObjectID, dom.MountAnnotationsJS, []any{entry.Labels}, true, false, "")
+			labelsJSON, err := json.Marshal(entry.Labels)
+			if err != nil {
+				continue
+			}
+			expr := "(" + dom.MountAnnotationsJS + ")(" + string(labelsJSON) + ")"
+			rawCnt, _, merr := c.evalWithContext(ctx, ps, entry.ContextID, expr, true, false, "")
 			if merr == nil {
 				annotatedFrames = append(annotatedFrames, entry)
 				var cnt int
