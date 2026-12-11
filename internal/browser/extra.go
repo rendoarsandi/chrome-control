@@ -206,6 +206,19 @@ func (c *BrowserController) Screenshot(ctx context.Context, opts ScreenshotOptio
 	if err != nil {
 		return "", nil, err
 	}
+	return c.screenshotForPage(ctx, ps, id, opts)
+}
+
+// ScreenshotFromSynced captures a screenshot using the already-synced tab list without repeating Target.getTargets.
+func (c *BrowserController) ScreenshotFromSynced(ctx context.Context, opts ScreenshotOptions) (dataBase64 string, meta map[string]any, err error) {
+	ps, id, err := c.PageFromSynced(ctx, opts.TabID, false)
+	if err != nil {
+		return "", nil, err
+	}
+	return c.screenshotForPage(ctx, ps, id, opts)
+}
+
+func (c *BrowserController) screenshotForPage(ctx context.Context, ps *PageState, id string, opts ScreenshotOptions) (dataBase64 string, meta map[string]any, err error) {
 	if dlg := ps.getDialog(); dlg != nil {
 		return "", nil, errs.New("DIALOG_OPEN", "A JavaScript dialog is open in this tab.", "Read browser_snapshot, then call browser_handle_dialog.", map[string]any{"dialog": dlg})
 	}
@@ -401,12 +414,23 @@ func (c *BrowserController) Events(ctx context.Context, tabID string) (string, *
 	if err != nil {
 		return "", nil, false, err
 	}
+	return c.EventsForPage(ctx, ps, id)
+}
+
+// EventsForPage returns (and lazily starts) the CDP event stream for an already-resolved page without repeating Target.getTargets.
+func (c *BrowserController) EventsForPage(ctx context.Context, ps *PageState, id string) (string, *events.PageEvents, bool, error) {
+	if id == "" && ps != nil {
+		id = ps.TabID
+	}
 	c.mu.Lock()
 	existing := c.eventStreams[id]
 	cl := c.client
 	c.mu.Unlock()
 	if existing != nil {
 		return id, existing, false, nil
+	}
+	if cl == nil {
+		return "", nil, false, errs.New("NOT_CONNECTED", "Not connected to Chrome.", "Call browser_status or browser_tabs first.", nil)
 	}
 
 	stream := events.New()
@@ -1219,7 +1243,7 @@ func (c *BrowserController) Evaluate(ctx context.Context, tabID, frameID, expres
 		out["refs_invalidated"] = true
 		return out, nil
 	}
-	snap, err := c.Snapshot(ctx, SnapshotOptions{TabID: id})
+	snap, err := c.SnapshotForPage(ctx, ps, id, SnapshotOptions{TabID: id})
 	if err != nil {
 		out["observation_error"] = errs.Describe(err)
 		out["recovery"] = "Evaluation executed, but its snapshot failed. Inspect the page before repeating it."

@@ -1517,5 +1517,100 @@ func TestPostScriptObservationReusesResolvedPageState(t *testing.T) {
 	}
 }
 
+func TestSyncedPageStateServerRPCCounts(t *testing.T) {
+	mock := newMockCDP(t)
+	cfg := config.Config{
+		Endpoint:       mock.server.URL,
+		ToolMode:       "full",
+		ActionTimeout:  5000,
+		RequestTimeout: 10000,
+		SnapshotFormat: "json",
+	}
+	app := NewApp(cfg, Options{})
+	t.Cleanup(app.Close)
+
+	ctx := context.Background()
+	call := func(name string, args map[string]any) (map[string]any, int) {
+		t.Helper()
+		res, ok := app.MCP.CallTool(ctx, name, args)
+		if !ok || res.StructuredContent == nil {
+			t.Fatalf("%s returned ok=%v structured=%v", name, ok, res.StructuredContent)
+		}
+		return res.StructuredContent, len(res.Content)
+	}
+
+	tabsRes, _ := call("browser_tabs", map[string]any{})
+	tabs, _ := tabsRes["tabs"].([]browser.TabSummary)
+	if len(tabs) == 0 {
+		t.Fatalf("expected tabs, got %#v", tabsRes)
+	}
+	tabID := tabs[0].TabID
+	if sel, _ := call("browser_select_tab", map[string]any{"tab_id": tabID}); sel["ok"] != true {
+		t.Fatalf("select_tab failed: %#v", sel)
+	}
+
+	countMethod := func(method string) int {
+		mock.mu.Lock()
+		defer mock.mu.Unlock()
+		n := 0
+		for _, m := range mock.methodsCalled {
+			if m == method {
+				n++
+			}
+		}
+		return n
+	}
+
+	// 1. browser_console_messages resolves the page once (1 Target.getTargets).
+	before := countMethod("Target.getTargets")
+	consoleRes, _ := call("browser_console_messages", map[string]any{
+		"tab_id": tabID,
+		"action": "drain",
+	})
+	if consoleRes["ok"] != true {
+		t.Fatalf("browser_console_messages failed: %#v", consoleRes)
+	}
+	if got := countMethod("Target.getTargets") - before; got != 1 {
+		t.Fatalf("browser_console_messages Target.getTargets = %d, want 1", got)
+	}
+
+	// 2. Action (browser_press) with include_screenshot: true issues 2 Target.getTargets (entry + Observe popup check, 0 in observedResult screenshot).
+	before = countMethod("Target.getTargets")
+	pressRes, contentLen := call("browser_press", map[string]any{
+		"tab_id":             tabID,
+		"key":                "Enter",
+		"include_screenshot": true,
+	})
+	if pressRes["ok"] != true {
+		t.Fatalf("browser_press failed: %#v", pressRes)
+	}
+	if contentLen < 2 {
+		t.Fatalf("expected image content item when include_screenshot=true, got %d items", contentLen)
+	}
+	if got := countMethod("Target.getTargets") - before; got != 2 {
+		t.Fatalf("browser_press(include_screenshot=true) Target.getTargets = %d, want 2", got)
+	}
+
+	// 3. Batch (browser_batch) with include_screenshot: true issues 2 Target.getTargets (entry + Observe popup check, 0 in observedResult screenshot).
+	before = countMethod("Target.getTargets")
+	batchRes, contentLen := call("browser_batch", map[string]any{
+		"tab_id":             tabID,
+		"include_screenshot": true,
+		"actions": []any{
+			map[string]any{"action": "press", "key": "Enter"},
+		},
+	})
+	if batchRes["ok"] != true {
+		t.Fatalf("browser_batch failed: %#v", batchRes)
+	}
+	if contentLen < 2 {
+		t.Fatalf("expected image content item when include_screenshot=true, got %d items", contentLen)
+	}
+	if got := countMethod("Target.getTargets") - before; got != 2 {
+		t.Fatalf("browser_batch(include_screenshot=true) Target.getTargets = %d, want 2", got)
+	}
+}
+
+
 
 
