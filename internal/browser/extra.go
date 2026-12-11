@@ -572,7 +572,7 @@ var cdpErrorReasons = map[string]string{
 	"failed":               "Failed",
 }
 
-func matchURLGlob(pattern, target string) bool {
+func compileURLGlob(pattern string) (*regexp.Regexp, error) {
 	var sb strings.Builder
 	sb.WriteByte('^')
 	for i := 0; i < len(pattern); i++ {
@@ -590,11 +590,74 @@ func matchURLGlob(pattern, target string) bool {
 		}
 	}
 	sb.WriteByte('$')
-	re, err := regexp.Compile(sb.String())
+	return regexp.Compile(sb.String())
+}
+
+func matchURLGlob(pattern, target string) bool {
+	re, err := compileURLGlob(pattern)
 	if err != nil {
 		return false
 	}
 	return re.MatchString(target)
+}
+
+func (r RouteEntry) matchesURL(target string) bool {
+	if r.compiled != nil {
+		return r.compiled.MatchString(target)
+	}
+	return matchURLGlob(r.Pattern, target)
+}
+
+func matchRoute(routes []RouteEntry, targetURL string) *RouteEntry {
+	for i := len(routes) - 1; i >= 0; i-- {
+		if routes[i].matchesURL(targetURL) {
+			return &routes[i]
+		}
+	}
+	return nil
+}
+
+// globToCDPURLPattern translates a route glob pattern into a conservative
+// superset CDP Fetch.RequestPattern urlPattern. In CDP urlPattern, '*' matches
+// zero or more characters (including '/'), '?' matches any single character,
+// and '\' is the escape character.
+func globToCDPURLPattern(pattern string) string {
+	var sb strings.Builder
+	sb.Grow(len(pattern))
+	for i := 0; i < len(pattern); i++ {
+		switch pattern[i] {
+		case '\\':
+			sb.WriteString(`\\`)
+		case '*':
+			sb.WriteByte('*')
+			for i+1 < len(pattern) && pattern[i+1] == '*' {
+				i++
+			}
+		default:
+			sb.WriteByte(pattern[i])
+		}
+	}
+	return sb.String()
+}
+
+// buildFetchPatterns computes the deduplicated CDP Fetch.enable patterns list
+// for the given active routes, collapsing to a single "*" if any route
+// translates to "*".
+func buildFetchPatterns(routes []RouteEntry) []map[string]any {
+	seen := make(map[string]struct{}, len(routes))
+	patterns := make([]map[string]any, 0, len(routes))
+	for _, r := range routes {
+		p := globToCDPURLPattern(r.Pattern)
+		if p == "*" || p == "" {
+			return []map[string]any{{"urlPattern": "*"}}
+		}
+		if _, ok := seen[p]; ok {
+			continue
+		}
+		seen[p] = struct{}{}
+		patterns = append(patterns, map[string]any{"urlPattern": p})
+	}
+	return patterns
 }
 
 func (c *BrowserController) handleFetchPaused(cl *cdp.Client, ps *PageState, ev cdp.Event) {
@@ -616,11 +679,7 @@ func (c *BrowserController) handleFetchPaused(cl *cdp.Client, ps *PageState, ev 
 	defer cancel()
 
 	// Match latest added route first (matching Playwright LIFO precedence).
-	for i := len(routes) - 1; i >= 0; i-- {
-		r := routes[i]
-		if !matchURLGlob(r.Pattern, p.Request.URL) {
-			continue
-		}
+	if r := matchRoute(routes, p.Request.URL); r != nil {
 		switch r.RouteAction {
 		case "abort":
 			reason := cdpErrorReasons[strings.ToLower(r.ErrorCode)]
@@ -692,6 +751,9 @@ func (c *BrowserController) Route(ctx context.Context, args RouteArgs) (map[stri
 		return map[string]any{"tab_id": id, "routes": routes}, nil
 	}
 	if op == "remove" {
+		ps.routeMu.Lock()
+		defer ps.routeMu.Unlock()
+
 		ps.mu.Lock()
 		var remaining []RouteEntry
 		removed := 0
@@ -704,6 +766,7 @@ func (c *BrowserController) Route(ctx context.Context, args RouteArgs) (map[stri
 		}
 		ps.routes = remaining
 		disableFetch := len(remaining) == 0 && ps.fetchEnabled
+		updateFetch := removed > 0 && len(remaining) > 0 && ps.fetchEnabled
 		if disableFetch {
 			ps.fetchEnabled = false
 		}
@@ -714,6 +777,10 @@ func (c *BrowserController) Route(ctx context.Context, args RouteArgs) (map[stri
 		}
 		if disableFetch {
 			_ = cl.Call(ctx, ps.SessionID, "Fetch.disable", nil, nil)
+		} else if updateFetch {
+			_ = cl.Call(ctx, ps.SessionID, "Fetch.enable", map[string]any{
+				"patterns": buildFetchPatterns(remaining),
+			}, nil)
 		}
 		if remaining == nil {
 			remaining = []RouteEntry{}
@@ -723,25 +790,10 @@ func (c *BrowserController) Route(ctx context.Context, args RouteArgs) (map[stri
 	if args.Pattern == "" {
 		return nil, errs.New("ROUTE_PATTERN_REQUIRED", "A URL pattern is required to add a route.", `Provide a glob pattern such as "**/api/*" or "*://example.com/*".`, nil)
 	}
-	ps.mu.Lock()
-	if len(ps.routes) >= 50 {
-		ps.mu.Unlock()
-		return nil, errs.New("ROUTE_LIMIT", "At most 50 active routes are supported per tab.", `Remove unused routes with operation: "remove".`, nil)
-	}
-	needEnable := !ps.fetchEnabled
-	ps.mu.Unlock()
-
-	if err := c.NoteInput("route", id); err != nil {
+	compiled, err := compileURLGlob(args.Pattern)
+	if err != nil {
 		return nil, err
 	}
-	if needEnable {
-		if err := cl.Call(ctx, ps.SessionID, "Fetch.enable", map[string]any{
-			"patterns": []map[string]any{{"urlPattern": "*"}},
-		}, nil); err != nil {
-			return nil, err
-		}
-	}
-	c.SetOutcomeExecuted()
 
 	act := args.RouteAction
 	if act == "" {
@@ -751,6 +803,7 @@ func (c *BrowserController) Route(ctx context.Context, args RouteArgs) (map[stri
 		Pattern:     args.Pattern,
 		RouteAction: act,
 		Headers:     args.Headers,
+		compiled:    compiled,
 	}
 	if act == "fulfill" {
 		st := args.Status
@@ -773,9 +826,32 @@ func (c *BrowserController) Route(ctx context.Context, args RouteArgs) (map[stri
 		entry.ErrorCode = ec
 	}
 
+	ps.routeMu.Lock()
+	defer ps.routeMu.Unlock()
+
+	ps.mu.Lock()
+	if len(ps.routes) >= 50 {
+		ps.mu.Unlock()
+		return nil, errs.New("ROUTE_LIMIT", "At most 50 active routes are supported per tab.", `Remove unused routes with operation: "remove".`, nil)
+	}
+	candidate := make([]RouteEntry, len(ps.routes)+1)
+	copy(candidate, ps.routes)
+	candidate[len(ps.routes)] = entry
+	ps.mu.Unlock()
+
+	if err := c.NoteInput("route", id); err != nil {
+		return nil, err
+	}
+	if err := cl.Call(ctx, ps.SessionID, "Fetch.enable", map[string]any{
+		"patterns": buildFetchPatterns(candidate),
+	}, nil); err != nil {
+		return nil, err
+	}
+	c.SetOutcomeExecuted()
+
 	ps.mu.Lock()
 	ps.fetchEnabled = true
-	ps.routes = append(ps.routes, entry)
+	ps.routes = candidate
 	routes := append([]RouteEntry(nil), ps.routes...)
 	ps.mu.Unlock()
 	return map[string]any{"tab_id": id, "added": args.Pattern, "routes": routes}, nil
