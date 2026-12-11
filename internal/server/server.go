@@ -41,26 +41,24 @@ type App struct {
 	MCP       *mcp.Server
 	FlowStore *flow.Store
 
-	mu             sync.Mutex
-	cfg            config.Config
-	adbRunner      adb.Runner
-	adbBytesRunner adb.BytesRunner
-	controller     *browser.BrowserController
-	android        *android.Controller
-	executor       *execjs.BrowserExecutor
-	ops            map[string]opSpec
+	mu         sync.Mutex
+	cfg        config.Config
+	adbRunner  adb.Runner
+	controller *browser.BrowserController
+	android    *android.Controller
+	executor   *execjs.BrowserExecutor
+	ops        map[string]opSpec
 }
 
 // NewApp initializes the chrome-control MCP server with all browser and Android app tools registered.
 func NewApp(cfg config.Config, opts Options) *App {
 	fs := flow.NewStore(cfg.FlowDir)
 	app := &App{
-		MCP:            mcp.NewServer("chrome-control", "3.1.0", serverInstructions),
-		FlowStore:      fs,
-		cfg:            cfg,
-		adbRunner:      opts.ADBRunner,
-		adbBytesRunner: opts.ADBBytesRunner,
-		ops:            make(map[string]opSpec),
+		MCP:       mcp.NewServer("chrome-control", "3.1.0", serverInstructions),
+		FlowStore: fs,
+		cfg:       cfg,
+		adbRunner: opts.ADBRunner,
+		ops:       make(map[string]opSpec),
 	}
 	app.controller = browser.NewController(cfg, browser.Options{
 		FlowStore: fs,
