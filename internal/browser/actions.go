@@ -8,6 +8,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -1112,33 +1113,118 @@ func (c *BrowserController) Batch(ctx context.Context, tabID string, actions []P
 		frameID   string
 		signature string
 	}
-	targets := make([]resolvedTarget, 0, len(actions))
-	defer func() {
-		for _, t := range targets {
-			c.releaseObject(ps.SessionID, t.objID)
-		}
-	}()
+	type uniqueRef struct {
+		ref string
+	}
 
-	watchedFrames := map[string]bool{ps.mainFrameID: true}
-	for _, act := range actions {
+	actionToUniqueIdx := make([]int, len(actions))
+	refToUniqueIdx := make(map[string]int, len(actions))
+	uniqueRefs := make([]uniqueRef, 0, len(actions))
+
+	// Validate all non-empty action refs against the active tab and session
+	// before starting any CDP calls, and deduplicate repeated refs.
+	c.mu.Lock()
+	for i, act := range actions {
 		if act.Ref == "" {
-			targets = append(targets, resolvedTarget{})
+			actionToUniqueIdx[i] = -1
 			continue
 		}
-		objID, frameID, err := c.ResolveRef(ctx, act.Ref, ps)
-		if err != nil {
-			return nil, err
+		entry, ok := c.refs[act.Ref]
+		if !ok || entry.TabID != ps.TabID || entry.SessionID != ps.SessionID {
+			c.mu.Unlock()
+			return nil, errs.New("STALE_REF", "The element reference is outdated or belongs to another tab.", "Call browser_snapshot on the intended tab and use a ref from that result.", nil)
 		}
-		rawSig, _, err := c.callOnObject(ctx, ps.SessionID, objID, dom.IdentityJS, nil, true, false, "")
-		if err != nil {
-			c.releaseObject(ps.SessionID, objID)
-			return nil, err
+		if uIdx, seen := refToUniqueIdx[act.Ref]; seen {
+			actionToUniqueIdx[i] = uIdx
+			continue
 		}
-		var sig string
-		_ = json.Unmarshal(rawSig, &sig)
-		targets = append(targets, resolvedTarget{objID: objID, frameID: frameID, signature: sig})
-		if frameID != "" {
-			watchedFrames[frameID] = true
+		uIdx := len(uniqueRefs)
+		refToUniqueIdx[act.Ref] = uIdx
+		uniqueRefs = append(uniqueRefs, uniqueRef{ref: act.Ref})
+		actionToUniqueIdx[i] = uIdx
+	}
+	c.mu.Unlock()
+
+	uniqueResults := make([]resolvedTarget, len(uniqueRefs))
+	if len(uniqueRefs) > 0 {
+		uniqueErrs := make([]error, len(uniqueRefs))
+		canceledErrs := make([]error, len(uniqueRefs))
+		resolveCtx, cancelResolve := context.WithCancel(ctx)
+		defer cancelResolve()
+
+		const maxBatchResolveConcurrency = 16
+		sem := make(chan struct{}, maxBatchResolveConcurrency)
+		var wg sync.WaitGroup
+		for uIdx, ur := range uniqueRefs {
+			wg.Add(1)
+			go func(idx int, ref string) {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-resolveCtx.Done():
+					return
+				}
+
+				objID, frameID, err := c.ResolveRef(resolveCtx, ref, ps)
+				if err != nil {
+					if resolveCtx.Err() != nil && ctx.Err() == nil {
+						canceledErrs[idx] = err
+					} else {
+						uniqueErrs[idx] = err
+						cancelResolve()
+					}
+					return
+				}
+
+				rawSig, _, err := c.callOnObject(resolveCtx, ps.SessionID, objID, dom.IdentityJS, nil, true, false, "")
+				if err != nil {
+					c.releaseObject(ps.SessionID, objID)
+					if resolveCtx.Err() != nil && ctx.Err() == nil {
+						canceledErrs[idx] = err
+					} else {
+						uniqueErrs[idx] = err
+						cancelResolve()
+					}
+					return
+				}
+				var sig string
+				_ = json.Unmarshal(rawSig, &sig)
+				uniqueResults[idx] = resolvedTarget{objID: objID, frameID: frameID, signature: sig}
+			}(uIdx, ur.ref)
+		}
+		wg.Wait()
+
+		// Release each unique acquired remote object once on exit (both normal completion and partial failure).
+		defer func() {
+			for _, t := range uniqueResults {
+				c.releaseObject(ps.SessionID, t.objID)
+			}
+		}()
+
+		for _, err := range uniqueErrs {
+			if err != nil {
+				return nil, err
+			}
+		}
+		for _, err := range canceledErrs {
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	targets := make([]resolvedTarget, len(actions))
+	for i, uIdx := range actionToUniqueIdx {
+		if uIdx >= 0 {
+			targets[i] = uniqueResults[uIdx]
+		}
+	}
+
+	watchedFrames := map[string]bool{ps.mainFrameID: true}
+	for _, t := range uniqueResults {
+		if t.frameID != "" {
+			watchedFrames[t.frameID] = true
 		}
 	}
 
@@ -1207,7 +1293,7 @@ func (c *BrowserController) Batch(ctx context.Context, tabID string, actions []P
 		}
 		c.mu.Unlock()
 
-		if t.objID != "" {
+		if t.objID != "" && i > 0 {
 			rawCheck, _, err := c.callOnObject(ctx, ps.SessionID, t.objID, `function() {
 				const node = this;
 				return {
