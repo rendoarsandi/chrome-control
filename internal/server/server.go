@@ -159,11 +159,21 @@ func okResult(value map[string]any) mcp.ToolResult {
 	for k, v := range value {
 		out[k] = v
 	}
-	raw, _ := json.Marshal(out)
 	return mcp.ToolResult{
-		Content:           []mcp.ContentItem{{Type: "text", Text: string(raw)}},
 		StructuredContent: out,
 	}
+}
+
+func ensureTextContent(res mcp.ToolResult) mcp.ToolResult {
+	if len(res.Content) > 0 && res.Content[0].Type == "text" {
+		return res
+	}
+	raw, _ := json.Marshal(res.StructuredContent)
+	content := make([]mcp.ContentItem, 0, len(res.Content)+1)
+	content = append(content, mcp.ContentItem{Type: "text", Text: string(raw)})
+	content = append(content, res.Content...)
+	res.Content = content
+	return res
 }
 
 func errResult(value map[string]any) mcp.ToolResult {
@@ -211,8 +221,6 @@ func observedResult(ctx context.Context, br *browser.BrowserController, args map
 	}
 	if err != nil {
 		res.StructuredContent["screenshot_error"] = errs.Describe(err)
-		raw, _ := json.Marshal(res.StructuredContent)
-		res.Content[0].Text = string(raw)
 		return res
 	}
 	res.Content = append(res.Content, mcp.ContentItem{
@@ -263,7 +271,7 @@ func (a *App) runTool(ctx context.Context, name string, args map[string]any, fn 
 				"error": errs.Describe(err),
 			})
 		}
-		return output
+		return ensureTextContent(output)
 	}
 
 	current := a.currentController()
@@ -338,7 +346,7 @@ func (a *App) runTool(ctx context.Context, name string, args map[string]any, fn 
 				a.resetController(false)
 			}
 		}
-		return output
+		return ensureTextContent(output)
 	}
 
 	if name == "browser_exec" && errs.NeedsReconnect(err) && a.executor != nil {

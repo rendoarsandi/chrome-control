@@ -2,6 +2,7 @@ package exec
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
 	"sort"
@@ -219,7 +220,32 @@ func (e *BrowserExecutor) ensureVMLocked() *goja.Runtime {
 	return vm
 }
 
-func (e *BrowserExecutor) invokeHelperFromJS(vm *goja.Runtime, name string, jsArgs []goja.Value) goja.Value {
+var errArgSizeExceeded = errors.New("browser helper arguments exceed limit")
+
+type limitedCountWriter struct {
+	limit int
+	n     int
+}
+
+func (w *limitedCountWriter) Write(p []byte) (int, error) {
+	w.n += len(p)
+	if w.n > w.limit {
+		return 0, errArgSizeExceeded
+	}
+	return len(p), nil
+}
+
+func exceedsMaxArgBytes(args []any, limit int) bool {
+	if len(args) == 0 {
+		return false
+	}
+	// json.Encoder.Encode appends a single trailing newline byte.
+	w := limitedCountWriter{limit: limit + 1}
+	err := json.NewEncoder(&w).Encode(args)
+	return errors.Is(err, errArgSizeExceeded)
+}
+
+func (e *BrowserExecutor) invokeHelperRaw(vm *goja.Runtime, name string, args []any) any {
 	e.mu.Lock()
 	st := e.active
 	if st == nil {
@@ -230,15 +256,7 @@ func (e *BrowserExecutor) invokeHelperFromJS(vm *goja.Runtime, name string, jsAr
 		e.mu.Unlock()
 		panic(makeJSError(vm, "EXEC_STEP_LIMIT", "A browser_exec call supports at most 100 browser helpers.", "Inspect the completed steps and continue in another call."))
 	}
-	args := make([]any, len(jsArgs))
-	for i, a := range jsArgs {
-		if goja.IsUndefined(a) {
-			args[i] = nil
-		} else {
-			args[i] = a.Export()
-		}
-	}
-	if raw, err := json.Marshal(args); err == nil && len(raw) > MaxArgBytes {
+	if exceedsMaxArgBytes(args, MaxArgBytes) {
 		e.mu.Unlock()
 		panic(vm.NewTypeError("Browser helper arguments exceed one megabyte."))
 	}
@@ -264,7 +282,22 @@ func (e *BrowserExecutor) invokeHelperFromJS(vm *goja.Runtime, name string, jsAr
 		desc := errs.Describe(err)
 		panic(makeJSError(vm, desc.Code, desc.Message, desc.Recovery))
 	}
-	// Normalize through JSON so Go maps/structs become clean JS objects/arrays.
+	return val
+}
+
+func (e *BrowserExecutor) invokeHelperFromJS(vm *goja.Runtime, name string, jsArgs []goja.Value) goja.Value {
+	var args []any
+	if len(jsArgs) > 0 {
+		args = make([]any, len(jsArgs))
+		for i, a := range jsArgs {
+			if goja.IsUndefined(a) {
+				args[i] = nil
+			} else {
+				args[i] = a.Export()
+			}
+		}
+	}
+	val := e.invokeHelperRaw(vm, name, args)
 	return toJSValue(vm, val)
 }
 
@@ -281,15 +314,59 @@ func toJSValue(vm *goja.Runtime, val any) goja.Value {
 	if val == nil {
 		return goja.Null()
 	}
-	raw, err := json.Marshal(val)
-	if err != nil {
-		return vm.ToValue(val)
+	switch x := val.(type) {
+	case bool, string,
+		int, int8, int16, int32, int64,
+		uint, uint8, uint16, uint32, uint64,
+		float32, float64:
+		return vm.ToValue(x)
+	case map[string]any:
+		if x == nil {
+			return goja.Null()
+		}
+		obj := vm.NewObject()
+		for k, v := range x {
+			_ = obj.Set(k, toJSValue(vm, v))
+		}
+		return obj
+	case []map[string]any:
+		if x == nil {
+			return goja.Null()
+		}
+		elems := make([]any, len(x))
+		for i, item := range x {
+			elems[i] = toJSValue(vm, item)
+		}
+		return vm.NewArray(elems...)
+	case []any:
+		if x == nil {
+			return goja.Null()
+		}
+		elems := make([]any, len(x))
+		for i, item := range x {
+			elems[i] = toJSValue(vm, item)
+		}
+		return vm.NewArray(elems...)
+	case []string:
+		if x == nil {
+			return goja.Null()
+		}
+		elems := make([]any, len(x))
+		for i, item := range x {
+			elems[i] = vm.ToValue(item)
+		}
+		return vm.NewArray(elems...)
+	default:
+		raw, err := json.Marshal(val)
+		if err != nil {
+			return vm.ToValue(val)
+		}
+		var generic any
+		if err := json.Unmarshal(raw, &generic); err != nil {
+			return vm.ToValue(val)
+		}
+		return toJSValue(vm, generic)
 	}
-	var generic any
-	if err := json.Unmarshal(raw, &generic); err != nil {
-		return vm.ToValue(val)
-	}
-	return vm.ToValue(generic)
 }
 
 func (e *BrowserExecutor) resolveSnapshotElements(vm *goja.Runtime, opts map[string]any) []map[string]any {
@@ -300,8 +377,8 @@ func (e *BrowserExecutor) resolveSnapshotElements(vm *goja.Runtime, opts map[str
 			}
 		}
 	}
-	snapVal := e.invokeHelperFromJS(vm, "page_info", nil)
-	if m, ok := snapVal.Export().(map[string]any); ok {
+	raw := e.invokeHelperRaw(vm, "page_info", nil)
+	if m, ok := raw.(map[string]any); ok {
 		return toMapSlice(m["elements"])
 	}
 	return nil
@@ -464,7 +541,7 @@ func (e *BrowserExecutor) builtinClickText(vm *goja.Runtime, args []goja.Value) 
 	}
 	actionOpts := stripMatchOpts(opts)
 	ref := asString(matches[0]["ref"])
-	return e.invokeHelperFromJS(vm, "click", []goja.Value{vm.ToValue(ref), vm.ToValue(actionOpts)})
+	return toJSValue(vm, e.invokeHelperRaw(vm, "click", []any{ref, actionOpts}))
 }
 
 func (e *BrowserExecutor) builtinFillLabel(vm *goja.Runtime, args []goja.Value) goja.Value {
@@ -503,7 +580,7 @@ func (e *BrowserExecutor) builtinFillLabel(vm *goja.Runtime, args []goja.Value) 
 	}
 	actionOpts := stripMatchOpts(opts)
 	ref := asString(matches[0]["ref"])
-	return e.invokeHelperFromJS(vm, "fill", []goja.Value{vm.ToValue(ref), vm.ToValue(text), vm.ToValue(actionOpts)})
+	return toJSValue(vm, e.invokeHelperRaw(vm, "fill", []any{ref, text, actionOpts}))
 }
 
 func sampleElements(els []map[string]any) string {
@@ -609,9 +686,7 @@ func (e *BrowserExecutor) Run(code string, invoke HelperInvoker, timeout time.Du
 			e.progress.ResultText = string(raw[:MaxOutputChars])
 			e.progress.ResultTruncated = true
 		} else {
-			var normalized any
-			_ = json.Unmarshal(raw, &normalized)
-			e.progress.Result = normalized
+			e.progress.Result = normalizeExportedResult(exported)
 			e.progress.HasResult = true
 		}
 	}
@@ -669,6 +744,27 @@ func (e *BrowserExecutor) handleRunError(st *execState, timeout time.Duration, e
 		msg = msg[:4000]
 	}
 	return e.CurrentProgress(), errs.New(code, msg, recovery, nil)
+}
+
+func normalizeExportedResult(v any) any {
+	switch x := v.(type) {
+	case int64:
+		return float64(x)
+	case int:
+		return float64(x)
+	case map[string]any:
+		for k, val := range x {
+			x[k] = normalizeExportedResult(val)
+		}
+		return x
+	case []any:
+		for i, item := range x {
+			x[i] = normalizeExportedResult(item)
+		}
+		return x
+	default:
+		return v
+	}
 }
 
 func summarizeNestedSnapshots(v any) any {
