@@ -454,7 +454,7 @@ func (c *BrowserController) WaitForLoadState(ctx context.Context, tabID, state s
 	timeout := time.Duration(minInt(5000, c.Config.ActionTimeout)) * time.Millisecond
 	switch state {
 	case "networkidle":
-		_, stream, _, err := c.Events(ctx, id)
+		_, stream, _, err := c.EventsForPage(ctx, ps, id)
 		if err != nil {
 			return nil, err
 		}
@@ -939,7 +939,7 @@ func (c *BrowserController) WaitFor(ctx context.Context, ps *PageState, cond *Wa
 		if remMS < 100 {
 			remMS = 100
 		}
-		_, stream, _, err := c.Events(ctx, tabID)
+		_, stream, _, err := c.EventsForPage(ctx, ps, tabID)
 		if err != nil {
 			return nil, err
 		}

@@ -198,10 +198,19 @@ func observedResult(ctx context.Context, br *browser.BrowserController, args map
 			tabID = sid
 		}
 	}
-	data, _, err := br.Screenshot(ctx, browser.ScreenshotOptions{
+	shotOpts := browser.ScreenshotOptions{
 		TabID:    tabID,
 		Annotate: argBool(args, "annotate_screenshot", false),
-	})
+	}
+	var (
+		data string
+		err  error
+	)
+	if value["action"] == "exec" && snap == nil {
+		data, _, err = br.Screenshot(ctx, shotOpts)
+	} else {
+		data, _, err = br.ScreenshotFromSynced(ctx, shotOpts)
+	}
 	if err != nil {
 		res.StructuredContent["screenshot_error"] = errs.Describe(err)
 		raw, _ := json.Marshal(res.StructuredContent)
@@ -938,11 +947,15 @@ func (a *App) registerTools() {
 		}),
 		true, false, true, false,
 		func(ctx context.Context, br *browser.BrowserController, args map[string]any) (mcp.ToolResult, error) {
-			id, stream, newlyStarted, err := br.Events(ctx, strVal(args, "tab_id"))
+			ps, id, err := br.Page(ctx, strVal(args, "tab_id"), false)
 			if err != nil {
 				return mcp.ToolResult{}, err
 			}
-			if err := br.EnsureRuntimeEnabled(ctx, id); err != nil {
+			id, stream, newlyStarted, err := br.EventsForPage(ctx, ps, id)
+			if err != nil {
+				return mcp.ToolResult{}, err
+			}
+			if err := br.EnsureRuntimeEnabledForPage(ctx, ps); err != nil {
 				return mcp.ToolResult{}, err
 			}
 			act := strValDef(args, "action", "drain")

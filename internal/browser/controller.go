@@ -1212,7 +1212,7 @@ func (c *BrowserController) SelectTab(ctx context.Context, tabID string) (map[st
 	c.mu.Unlock()
 
 	_ = cl.Call(ctx, ps.SessionID, "Page.bringToFront", nil, nil)
-	return c.Snapshot(ctx, SnapshotOptions{TabID: id})
+	return c.SnapshotForPage(ctx, ps, id, SnapshotOptions{TabID: id})
 }
 
 // NewTab opens a new tab at url, activates it, and returns its snapshot.
@@ -1234,7 +1234,6 @@ func (c *BrowserController) NewTab(ctx context.Context, targetURL string) (map[s
 		return nil, err
 	}
 	c.SetOutcomeExecuted()
-	_ = cl.Call(ctx, "", "Target.activateTarget", map[string]any{"targetId": createRes.TargetID}, nil)
 
 	deadline := time.Now().Add(time.Duration(c.Config.ActionTimeout) * time.Millisecond)
 	var tabID string
@@ -1268,7 +1267,7 @@ func (c *BrowserController) NewTab(ctx context.Context, targetURL string) (map[s
 	c.Outcome["executed"] = true
 	c.mu.Unlock()
 
-	ps, id, err := c.Page(ctx, tabID, true)
+	ps, id, err := c.PageFromSynced(ctx, tabID, true)
 	if err != nil {
 		return nil, err
 	}
@@ -1276,7 +1275,7 @@ func (c *BrowserController) NewTab(ctx context.Context, targetURL string) (map[s
 		_ = c.waitForDocumentReady(ctx, ps, time.Duration(c.Config.ActionTimeout)*time.Millisecond)
 	}
 	_ = cl.Call(ctx, ps.SessionID, "Page.bringToFront", nil, nil)
-	return c.Snapshot(ctx, SnapshotOptions{TabID: id})
+	return c.SnapshotForPage(ctx, ps, id, SnapshotOptions{TabID: id})
 }
 
 // CloseTab closes only the specified tab and returns remaining tabs.
@@ -1465,6 +1464,11 @@ func (c *BrowserController) EnsureRuntimeEnabled(ctx context.Context, tabID stri
 	if err != nil {
 		return err
 	}
+	return c.ensureRuntimeEnabled(ctx, ps)
+}
+
+// EnsureRuntimeEnabledForPage lazily enables Runtime events on an already-resolved page without repeating Target.getTargets.
+func (c *BrowserController) EnsureRuntimeEnabledForPage(ctx context.Context, ps *PageState) error {
 	return c.ensureRuntimeEnabled(ctx, ps)
 }
 
