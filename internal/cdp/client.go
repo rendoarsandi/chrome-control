@@ -62,7 +62,6 @@ type cdpResponse struct {
 }
 
 type listener struct {
-	id        int64
 	sessionID string // "" matches all sessions; "*" matches all; specific matches exact
 	method    string // "" matches all methods
 	fn        func(Event)
@@ -78,7 +77,6 @@ type Client struct {
 	pending   map[int64]pendingCall
 	listeners map[int64]listener
 	closed    bool
-	closedCh  chan struct{}
 	closeErr  error
 }
 
@@ -107,7 +105,6 @@ func Dial(ctx context.Context, endpoint string) (*Client, error) {
 		conn:      conn,
 		pending:   make(map[int64]pendingCall),
 		listeners: make(map[int64]listener),
-		closedCh:  make(chan struct{}),
 	}
 	go c.readLoop()
 	return c, nil
@@ -234,7 +231,6 @@ func (c *Client) failAll(err error) {
 	c.closeErr = err
 	pending := c.pending
 	c.pending = make(map[int64]pendingCall)
-	close(c.closedCh)
 	c.mu.Unlock()
 
 	_ = c.conn.Close()
@@ -253,11 +249,6 @@ func (c *Client) IsConnected() bool {
 	return !c.closed
 }
 
-// Closed returns a channel that closes when the CDP connection closes.
-func (c *Client) Closed() <-chan struct{} {
-	return c.closedCh
-}
-
 // Close closes the CDP WebSocket without closing Chrome or any of its tabs.
 func (c *Client) Close() error {
 	c.failAll(errors.New("browser disconnected: client closed"))
@@ -271,7 +262,6 @@ func (c *Client) Subscribe(sessionID, method string, fn func(Event)) func() {
 	id := c.nextSubID.Add(1)
 	c.mu.Lock()
 	c.listeners[id] = listener{
-		id:        id,
 		sessionID: sessionID,
 		method:    method,
 		fn:        fn,

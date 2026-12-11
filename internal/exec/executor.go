@@ -70,10 +70,9 @@ type BrowserExecutor struct {
 }
 
 type execState struct {
-	invoke             HelperInvoker
-	summarizeSnapshots bool
-	onInvalidate       func()
-	timedOut           bool
+	invoke       HelperInvoker
+	onInvalidate func()
+	timedOut     bool
 }
 
 // New creates a new BrowserExecutor with the allowed helper names.
@@ -544,9 +543,8 @@ func (e *BrowserExecutor) Run(code string, invoke HelperInvoker, timeout time.Du
 	e.progress = Progress{Action: "exec", Output: "", Steps: []Step{}}
 	vm := e.ensureVMLocked()
 	st := &execState{
-		invoke:             invoke,
-		summarizeSnapshots: opts.SummarizeSnapshots,
-		onInvalidate:       opts.OnObservationInvalidation,
+		invoke:       invoke,
+		onInvalidate: opts.OnObservationInvalidation,
 	}
 	e.active = st
 	e.mu.Unlock()
@@ -579,7 +577,7 @@ func (e *BrowserExecutor) Run(code string, invoke HelperInvoker, timeout time.Du
 		}
 		prepared := StripAsyncAwait(src.Code)
 		if _, err := vm.RunScript(src.Path, prepared); err != nil {
-			return e.handleRunError(vm, st, timeout, err)
+			return e.handleRunError(st, timeout, err)
 		}
 		e.mu.Lock()
 		e.loadedHelpers[src.Path] = src.Hash
@@ -589,7 +587,7 @@ func (e *BrowserExecutor) Run(code string, invoke HelperInvoker, timeout time.Du
 	prepared := StripAsyncAwait(code)
 	val, err := vm.RunScript("browser_exec", prepared)
 	if err != nil {
-		return e.handleRunError(vm, st, timeout, err)
+		return e.handleRunError(st, timeout, err)
 	}
 
 	e.mu.Lock()
@@ -623,7 +621,7 @@ func (e *BrowserExecutor) Run(code string, invoke HelperInvoker, timeout time.Du
 	return out, nil
 }
 
-func (e *BrowserExecutor) handleRunError(vm *goja.Runtime, st *execState, timeout time.Duration, err error) (Progress, error) {
+func (e *BrowserExecutor) handleRunError(st *execState, timeout time.Duration, err error) (Progress, error) {
 	e.mu.Lock()
 	timedOut := st.timedOut
 	e.mu.Unlock()

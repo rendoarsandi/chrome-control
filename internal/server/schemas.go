@@ -13,7 +13,6 @@ import (
 var (
 	frameIDPattern   = regexp.MustCompile(`^frame_\d+$`)
 	cdpMethodPattern = regexp.MustCompile(`^[A-Za-z]+\.[A-Za-z]+$`)
-	flowNamePattern  = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 )
 
 func objSchema(props map[string]any, required ...string) map[string]any {
