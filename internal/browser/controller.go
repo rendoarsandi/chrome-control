@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -81,6 +82,7 @@ type RouteEntry struct {
 	BodyBytes   int               `json:"body_bytes,omitempty"`
 	Headers     map[string]string `json:"headers,omitempty"`
 	ErrorCode   string            `json:"error_code,omitempty"`
+	compiled    *regexp.Regexp
 }
 
 // PageState holds live state for an attached Chrome page target.
@@ -106,6 +108,7 @@ type PageState struct {
 	fileChooser   *FileChooserInfo
 	navListeners  []func(frameID string)
 	downloads     []*DownloadRecord
+	routeMu       sync.Mutex
 	routes        []RouteEntry
 	fetchEnabled  bool
 	unsubs        []func()
