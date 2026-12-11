@@ -1300,10 +1300,15 @@ func TestAndroidAppControlToolsAndExecWithoutChrome(t *testing.T) {
   <node index="1" text="Wi-Fi" resource-id="com.android.settings:id/wifi_row" class="android.widget.Button" package="com.android.settings" content-desc="" clickable="true" enabled="true" focusable="true" focused="false" scrollable="false" long-clickable="false" checkable="false" checked="false" password="false" selected="false" bounds="[40,300][1040,460]" />
 </hierarchy>`
 
-	var adbCalls []string
+	var (
+		adbMu    sync.Mutex
+		adbCalls []string
+	)
 	runner := func(_ context.Context, _ string, args []string) (string, string, error) {
 		line := strings.Join(args, " ")
+		adbMu.Lock()
 		adbCalls = append(adbCalls, line)
+		adbMu.Unlock()
 		switch {
 		case line == "devices":
 			return "List of devices attached\nPHONE_99\tdevice\n", "", nil

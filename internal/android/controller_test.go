@@ -9,10 +9,15 @@ import (
 	"image/color"
 	"image/jpeg"
 	"image/png"
+	"os/exec"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/rendoarsandi/chrome-control/internal/config"
+	"github.com/rendoarsandi/chrome-control/internal/errs"
 )
 
 const sampleHierarchyXML = `<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
@@ -134,11 +139,16 @@ func TestProcessScreenshotAndAnnotation(t *testing.T) {
 }
 
 func TestControllerActionsAndBatch(t *testing.T) {
-	var calls [][]string
+	var (
+		callsMu sync.Mutex
+		calls   [][]string
+	)
 	pngData := makeTestPNG(t, 540, 1200, color.RGBA{R: 80, G: 120, B: 200, A: 255})
 
 	runner := func(_ context.Context, _ string, args []string) (string, string, error) {
+		callsMu.Lock()
 		calls = append(calls, append([]string(nil), args...))
+		callsMu.Unlock()
 		joined := strings.Join(args, " ")
 		switch {
 		case joined == "devices":
@@ -161,7 +171,9 @@ func TestControllerActionsAndBatch(t *testing.T) {
 	}
 	bytesRunner := func(ctx context.Context, name string, args []string) ([]byte, string, error) {
 		if strings.Contains(strings.Join(args, " "), "screencap -p") {
+			callsMu.Lock()
 			calls = append(calls, append([]string(nil), args...))
+			callsMu.Unlock()
 			return pngData, "", nil
 		}
 		out, stderr, err := runner(ctx, name, args)
@@ -257,4 +269,464 @@ func TestControllerActionsAndBatch(t *testing.T) {
 	if err != nil || snap2["element_count"].(int) != 5 {
 		t.Fatalf("expected fallback uiautomator dump to succeed, err=%v snap=%+v", err, snap2)
 	}
+}
+
+func TestStatusAndManageCurrentConcurrentProbes(t *testing.T) {
+	cfg, _ := config.ReadConfig(func(string) (string, bool) { return "", false })
+	ctx := context.Background()
+
+	// Barrier verifies all 3 Status probes execute concurrently.
+	var statusArrived atomic.Int32
+	statusAllStarted := make(chan struct{})
+	statusRunner := func(ctx context.Context, _ string, args []string) (string, string, error) {
+		joined := strings.Join(args, " ")
+		if joined == "devices" {
+			return "List of devices attached\nSERIAL123\tdevice\n", "", nil
+		}
+		if statusArrived.Add(1) == 3 {
+			close(statusAllStarted)
+		}
+		select {
+		case <-statusAllStarted:
+		case <-time.After(2 * time.Second):
+			return "", "timed out waiting for concurrent status probes", errors.New("not concurrent")
+		case <-ctx.Done():
+			return "", "", ctx.Err()
+		}
+		switch {
+		case strings.Contains(joined, "wm size"):
+			return "Physical size: 1080x2400\n", "", nil
+		case strings.Contains(joined, "dumpsys window displays"):
+			return "mCurrentFocus=Window{abc u0 com.example.chat/.MainActivity}\n", "", nil
+		case strings.Contains(joined, "dumpsys power"):
+			return "mWakefulness=Awake\nmDreamingLockscreen=false\n", "", nil
+		default:
+			return "", "", nil
+		}
+	}
+
+	ctrl := NewController(cfg, Options{ADBRunner: statusRunner})
+	st, err := ctrl.Status(ctx, StatusOptions{})
+	if err != nil {
+		t.Fatalf("Status error: %v", err)
+	}
+	screen, _ := st["screen"].(map[string]any)
+	if st["connected"] != true || st["android_serial"] != "SERIAL123" ||
+		st["package"] != "com.example.chat" || st["activity"] != "com.example.chat.MainActivity" ||
+		st["screen_awake"] != true || st["locked"] != false ||
+		screen["width"] != 1080 || screen["height"] != 2400 {
+		t.Fatalf("unexpected Status output: %+v", st)
+	}
+
+	// Barrier verifies both Manage("current") probes execute concurrently.
+	var manageArrived atomic.Int32
+	manageAllStarted := make(chan struct{})
+	manageRunner := func(ctx context.Context, _ string, args []string) (string, string, error) {
+		joined := strings.Join(args, " ")
+		if joined == "devices" {
+			return "List of devices attached\nSERIAL123\tdevice\n", "", nil
+		}
+		if manageArrived.Add(1) == 2 {
+			close(manageAllStarted)
+		}
+		select {
+		case <-manageAllStarted:
+		case <-time.After(2 * time.Second):
+			return "", "timed out waiting for concurrent manage probes", errors.New("not concurrent")
+		case <-ctx.Done():
+			return "", "", ctx.Err()
+		}
+		switch {
+		case strings.Contains(joined, "wm size"):
+			return "Physical size: 1440x3200\n", "", nil
+		case strings.Contains(joined, "dumpsys window displays"):
+			return "mCurrentFocus=Window{abc u0 com.example.chat/.MainActivity}\n", "", nil
+		default:
+			return "", "", nil
+		}
+	}
+
+	ctrl2 := NewController(cfg, Options{ADBRunner: manageRunner})
+	cur, err := ctrl2.Manage(ctx, ManageOptions{Operation: "current"})
+	if err != nil {
+		t.Fatalf("Manage current error: %v", err)
+	}
+	curScreen, _ := cur["screen"].(map[string]any)
+	if cur["operation"] != "current" || cur["android_serial"] != "SERIAL123" ||
+		cur["package"] != "com.example.chat" || cur["activity"] != "com.example.chat.MainActivity" ||
+		curScreen["width"] != 1440 || curScreen["height"] != 3200 {
+		t.Fatalf("unexpected Manage current output: %+v", cur)
+	}
+}
+
+func TestSnapshotConcurrentProbesFallbackAndCancellation(t *testing.T) {
+	cfg, _ := config.ReadConfig(func(string) (string, bool) { return "", false })
+	ctx := context.Background()
+
+	// 1. Overlap dumpUIXML, currentForeground, and ensureScreenSize; empty foreground falls back to rootPkg.
+	var arrived atomic.Int32
+	allStarted := make(chan struct{})
+	runner := func(ctx context.Context, _ string, args []string) (string, string, error) {
+		joined := strings.Join(args, " ")
+		if joined == "devices" {
+			return "List of devices attached\nSERIAL123\tdevice\n", "", nil
+		}
+		if strings.Contains(joined, "uiautomator dump /dev/tty") ||
+			strings.Contains(joined, "dumpsys window displays") ||
+			strings.Contains(joined, "wm size") {
+			if arrived.Add(1) == 3 {
+				close(allStarted)
+			}
+			select {
+			case <-allStarted:
+			case <-time.After(2 * time.Second):
+				return "", "timed out waiting for concurrent snapshot probes", errors.New("not concurrent")
+			case <-ctx.Done():
+				return "", "", ctx.Err()
+			}
+		}
+		switch {
+		case strings.Contains(joined, "uiautomator dump /dev/tty"):
+			return sampleHierarchyXML, "", nil
+		case strings.Contains(joined, "wm size"):
+			return "Physical size: 1080x2400\n", "", nil
+		default:
+			// Return empty foreground so Snapshot falls back to rootPkg from XML.
+			return "", "", nil
+		}
+	}
+
+	ctrl := NewController(cfg, Options{ADBRunner: runner})
+	snap, err := ctrl.Snapshot(ctx, SnapshotOptions{})
+	if err != nil {
+		t.Fatalf("Snapshot error: %v", err)
+	}
+	if snap["package"] != "com.example.chat" {
+		t.Fatalf("expected rootPkg fallback com.example.chat, got %+v", snap["package"])
+	}
+
+	// 2. dumpUIXML failure cancels child probe context and waits for helper goroutines to exit.
+	var activeProbes atomic.Int32
+	var probesCanceled atomic.Int32
+	failRunner := func(ctx context.Context, _ string, args []string) (string, string, error) {
+		joined := strings.Join(args, " ")
+		switch {
+		case joined == "devices":
+			return "List of devices attached\nSERIAL123\tdevice\n", "", nil
+		case strings.Contains(joined, "uiautomator dump"):
+			time.Sleep(30 * time.Millisecond)
+			return "", "ERROR: could not get idle state", errors.New("exit status 1")
+		case strings.Contains(joined, "dumpsys window displays"), strings.Contains(joined, "wm size"):
+			activeProbes.Add(1)
+			defer activeProbes.Add(-1)
+			<-ctx.Done()
+			probesCanceled.Add(1)
+			return "", "", ctx.Err()
+		default:
+			return "", "", nil
+		}
+	}
+
+	ctrlFail := NewController(cfg, Options{ADBRunner: failRunner})
+	_, err = ctrlFail.Snapshot(ctx, SnapshotOptions{})
+	if err == nil {
+		t.Fatalf("expected UI_DUMP_FAILED error")
+	}
+	var toolErr *errs.ControlError
+	if !errors.As(err, &toolErr) || toolErr.Code != "UI_DUMP_FAILED" {
+		t.Fatalf("expected UI_DUMP_FAILED, got %v", err)
+	}
+	if got := activeProbes.Load(); got != 0 {
+		t.Fatalf("expected 0 leaked probe goroutines after Snapshot returned, got %d", got)
+	}
+	if got := probesCanceled.Load(); got < 2 {
+		t.Fatalf("expected both helper probes to observe cancellation, got %d", got)
+	}
+}
+
+func TestWaitPackageOnlyFastPollAndFallbacks(t *testing.T) {
+	cfg, _ := config.ReadConfig(func(string) (string, bool) { return "", false })
+	ctx := context.Background()
+
+	// 1. Package wait matches on poll 3 with at most 1 uiautomator dump.
+	t.Run("package_match_single_dump", func(t *testing.T) {
+		var fgPolls, uiDumps atomic.Int32
+		runner := func(_ context.Context, _ string, args []string) (string, string, error) {
+			joined := strings.Join(args, " ")
+			switch {
+			case joined == "devices":
+				return "List of devices attached\nSERIAL123\tdevice\n", "", nil
+			case strings.Contains(joined, "dumpsys window displays"):
+				if fgPolls.Add(1) < 3 {
+					return "mCurrentFocus=Window{1 u0 com.android.launcher/.Launcher}\n", "", nil
+				}
+				return "mCurrentFocus=Window{2 u0 com.example.chat/.MainActivity}\n", "", nil
+			case strings.Contains(joined, "uiautomator dump /dev/tty"):
+				uiDumps.Add(1)
+				return sampleHierarchyXML, "", nil
+			case strings.Contains(joined, "wm size"):
+				return "Physical size: 1080x2400\n", "", nil
+			default:
+				return "", "", nil
+			}
+		}
+		ctrl := NewController(cfg, Options{ADBRunner: runner})
+		res, err := ctrl.Wait(ctx, WaitOptions{Package: "com.example.chat", TimeoutMS: 4000})
+		if err != nil {
+			t.Fatalf("Wait error: %v", err)
+		}
+		if res["matched"] != true {
+			t.Fatalf("expected matched=true, got %+v", res)
+		}
+		snap, ok := res["snapshot"].(map[string]any)
+		if !ok || snap["package"] != "com.example.chat" {
+			t.Fatalf("expected populated snapshot, got %+v", res["snapshot"])
+		}
+		if got := uiDumps.Load(); got != 1 {
+			t.Fatalf("expected exactly 1 uiautomator dump, got %d", got)
+		}
+	})
+
+	// 2. PackageAbsent wait matches on poll 3 with at most 1 uiautomator dump.
+	t.Run("package_absent_single_dump", func(t *testing.T) {
+		var fgPolls, uiDumps atomic.Int32
+		runner := func(_ context.Context, _ string, args []string) (string, string, error) {
+			joined := strings.Join(args, " ")
+			switch {
+			case joined == "devices":
+				return "List of devices attached\nSERIAL123\tdevice\n", "", nil
+			case strings.Contains(joined, "dumpsys window displays"):
+				if fgPolls.Add(1) < 3 {
+					return "mCurrentFocus=Window{1 u0 com.example.splash/.SplashActivity}\n", "", nil
+				}
+				return "mCurrentFocus=Window{2 u0 com.example.chat/.MainActivity}\n", "", nil
+			case strings.Contains(joined, "uiautomator dump /dev/tty"):
+				uiDumps.Add(1)
+				return sampleHierarchyXML, "", nil
+			case strings.Contains(joined, "wm size"):
+				return "Physical size: 1080x2400\n", "", nil
+			default:
+				return "", "", nil
+			}
+		}
+		ctrl := NewController(cfg, Options{ADBRunner: runner})
+		res, err := ctrl.Wait(ctx, WaitOptions{PackageAbsent: "com.example.splash", TimeoutMS: 4000})
+		if err != nil {
+			t.Fatalf("Wait error: %v", err)
+		}
+		if res["matched"] != true {
+			t.Fatalf("expected matched=true, got %+v", res)
+		}
+		if _, ok := res["snapshot"].(map[string]any); !ok {
+			t.Fatalf("expected populated snapshot, got %+v", res["snapshot"])
+		}
+		if got := uiDumps.Load(); got != 1 {
+			t.Fatalf("expected exactly 1 uiautomator dump, got %d", got)
+		}
+	})
+
+	// 3. Empty currentForeground falls back to Snapshot so rootPkg matches.
+	t.Run("empty_foreground_falls_back_to_snapshot", func(t *testing.T) {
+		var uiDumps atomic.Int32
+		runner := func(_ context.Context, _ string, args []string) (string, string, error) {
+			joined := strings.Join(args, " ")
+			switch {
+			case joined == "devices":
+				return "List of devices attached\nSERIAL123\tdevice\n", "", nil
+			case strings.Contains(joined, "uiautomator dump /dev/tty"):
+				uiDumps.Add(1)
+				return sampleHierarchyXML, "", nil
+			case strings.Contains(joined, "wm size"):
+				return "Physical size: 1080x2400\n", "", nil
+			default:
+				return "", "", nil
+			}
+		}
+		ctrl := NewController(cfg, Options{ADBRunner: runner})
+		res, err := ctrl.Wait(ctx, WaitOptions{Package: "com.example.chat", TimeoutMS: 2000})
+		if err != nil {
+			t.Fatalf("Wait error: %v", err)
+		}
+		snap, ok := res["snapshot"].(map[string]any)
+		if !ok || snap["package"] != "com.example.chat" {
+			t.Fatalf("expected rootPkg fallback snapshot, got %+v", res)
+		}
+		if got := uiDumps.Load(); got != 1 {
+			t.Fatalf("expected 1 uiautomator dump on fallback match, got %d", got)
+		}
+	})
+
+	// 4. WAIT_TIMEOUT populates last_snapshot via best-effort Snapshot.
+	t.Run("timeout_populates_last_snapshot", func(t *testing.T) {
+		var uiDumps atomic.Int32
+		runner := func(_ context.Context, _ string, args []string) (string, string, error) {
+			joined := strings.Join(args, " ")
+			switch {
+			case joined == "devices":
+				return "List of devices attached\nSERIAL123\tdevice\n", "", nil
+			case strings.Contains(joined, "dumpsys window displays"):
+				return "mCurrentFocus=Window{1 u0 com.android.launcher/.Launcher}\n", "", nil
+			case strings.Contains(joined, "uiautomator dump /dev/tty"):
+				uiDumps.Add(1)
+				return sampleHierarchyXML, "", nil
+			case strings.Contains(joined, "wm size"):
+				return "Physical size: 1080x2400\n", "", nil
+			default:
+				return "", "", nil
+			}
+		}
+		ctrl := NewController(cfg, Options{ADBRunner: runner})
+		_, err := ctrl.Wait(ctx, WaitOptions{Package: "com.never.matches", TimeoutMS: 200})
+		if err == nil {
+			t.Fatalf("expected WAIT_TIMEOUT")
+		}
+		var toolErr *errs.ControlError
+		if !errors.As(err, &toolErr) || toolErr.Code != "WAIT_TIMEOUT" {
+			t.Fatalf("expected WAIT_TIMEOUT, got %v", err)
+		}
+		if toolErr.Details["last_snapshot"] == nil {
+			t.Fatalf("expected last_snapshot to be populated on WAIT_TIMEOUT, got %+v", toolErr.Details)
+		}
+		if got := uiDumps.Load(); got != 1 {
+			t.Fatalf("expected 1 best-effort uiautomator dump on timeout, got %d", got)
+		}
+	})
+}
+
+func TestTypeBatchedShellExecutionAndChunking(t *testing.T) {
+	cfg, _ := config.ReadConfig(func(string) (string, bool) { return "", false })
+	ctx := context.Background()
+
+	// 1. 10-line tabbed message with Clear and PressEnter runs in 1 ADB shell call.
+	t.Run("ten_lines_tabbed_single_call", func(t *testing.T) {
+		var mu sync.Mutex
+		var shellArgs []string
+		runner := func(_ context.Context, _ string, args []string) (string, string, error) {
+			joined := strings.Join(args, " ")
+			if joined == "devices" {
+				return "List of devices attached\nSERIAL123\tdevice\n", "", nil
+			}
+			if len(args) >= 4 && args[2] == "shell" {
+				mu.Lock()
+				shellArgs = append(shellArgs, args[3])
+				mu.Unlock()
+			}
+			return "", "", nil
+		}
+		ctrl := NewController(cfg, Options{ADBRunner: runner})
+		lines := make([]string, 10)
+		for i := range lines {
+			lines[i] = "a'b $1 `cmd`\tcol 2"
+		}
+		text := strings.Join(lines, "\r\n")
+		res, err := ctrl.Type(ctx, TypeOptions{Text: text, Clear: true, PressEnter: true})
+		if err != nil {
+			t.Fatalf("Type error: %v", err)
+		}
+		if res["executed"] != true || res["press_enter"] != true {
+			t.Fatalf("unexpected Type result: %+v", res)
+		}
+		if len(shellArgs) != 1 {
+			t.Fatalf("expected 1 batched ADB shell call, got %d: %v", len(shellArgs), shellArgs)
+		}
+		script := shellArgs[0]
+		if !strings.HasPrefix(script, "(input keycombination 113 29 || true) && (input keyevent KEYCODE_DEL || true) && ") {
+			t.Fatalf("unexpected clear prefix in script: %s", script)
+		}
+		if !strings.Contains(script, `input text 'a'\''b%s$1%s`+"`cmd`"+`'`) {
+			t.Fatalf("expected shell-safe quoted segment in script: %s", script)
+		}
+		if !strings.HasSuffix(script, " && input keyevent KEYCODE_ENTER") {
+			t.Fatalf("expected PressEnter suffix in script: %s", script)
+		}
+
+		// Execute the generated script in /bin/sh with a fake `input` function where keycombination fails,
+		// verifying that Clear errors do not abort typing and shell metacharacters are never expanded.
+		if shPath, err := exec.LookPath("sh"); err == nil {
+			harness := `input() {
+  if [ "$1" = "keycombination" ]; then
+    return 1
+  fi
+  printf '%s\n' "$*"
+}
+` + script
+			out, err := exec.Command(shPath, "-c", harness).CombinedOutput()
+			if err != nil {
+				t.Fatalf("sh execution failed: %v\noutput: %s", err, string(out))
+			}
+			outLines := strings.Split(strings.TrimSpace(string(out)), "\n")
+			// 1 (KEYCODE_DEL) + 10*(2 text + 1 tab) + 9 (newlines) + 1 (PressEnter) = 41 logged commands
+			if len(outLines) != 41 {
+				t.Fatalf("expected 41 executed input commands, got %d:\n%s", len(outLines), string(out))
+			}
+			if outLines[1] != "text a'b%s$1%s`cmd`" {
+				t.Fatalf("expected unexpanded literal text, got %q", outLines[1])
+			}
+		}
+	})
+
+	// 2. Empty text with Clear=false and PressEnter=false runs zero extra ADB input commands.
+	t.Run("empty_noop", func(t *testing.T) {
+		var shellCalls atomic.Int32
+		runner := func(_ context.Context, _ string, args []string) (string, string, error) {
+			if strings.Join(args, " ") == "devices" {
+				return "List of devices attached\nSERIAL123\tdevice\n", "", nil
+			}
+			shellCalls.Add(1)
+			return "", "", nil
+		}
+		ctrl := NewController(cfg, Options{ADBRunner: runner})
+		if _, err := ctrl.Type(ctx, TypeOptions{Text: "", Clear: false, PressEnter: false}); err != nil {
+			t.Fatalf("Type empty error: %v", err)
+		}
+		if got := shellCalls.Load(); got != 0 {
+			t.Fatalf("expected 0 extra ADB shell calls for empty no-op Type, got %d", got)
+		}
+	})
+
+	// 3. 4096-byte chunking for both multi-command and single-long-segment inputs.
+	t.Run("chunking_under_4096_bytes", func(t *testing.T) {
+		var mu sync.Mutex
+		var chunks []string
+		runner := func(_ context.Context, _ string, args []string) (string, string, error) {
+			if strings.Join(args, " ") == "devices" {
+				return "List of devices attached\nSERIAL123\tdevice\n", "", nil
+			}
+			if len(args) >= 4 && args[2] == "shell" {
+				mu.Lock()
+				chunks = append(chunks, args[3])
+				mu.Unlock()
+			}
+			return "", "", nil
+		}
+		ctrl := NewController(cfg, Options{ADBRunner: runner})
+		longText := strings.Repeat("word ", 1200) + "\n" + strings.Repeat("x", 5000)
+		if _, err := ctrl.Type(ctx, TypeOptions{Text: longText}); err != nil {
+			t.Fatalf("Type long text error: %v", err)
+		}
+		if len(chunks) < 3 {
+			t.Fatalf("expected multiple chunks for >10KB text, got %d", len(chunks))
+		}
+		for i, ch := range chunks {
+			if len(ch) > maxTypeShellBytes {
+				t.Fatalf("chunk %d exceeded %d bytes: %d", i, maxTypeShellBytes, len(ch))
+			}
+		}
+	})
+
+	// 4. Chunk failure returns ADB_ACTION_FAILED.
+	t.Run("chunk_failure_returns_adb_action_failed", func(t *testing.T) {
+		runner := func(_ context.Context, _ string, args []string) (string, string, error) {
+			if strings.Join(args, " ") == "devices" {
+				return "List of devices attached\nSERIAL123\tdevice\n", "", nil
+			}
+			return "", "input failed", errors.New("exit status 1")
+		}
+		ctrl := NewController(cfg, Options{ADBRunner: runner})
+		_, err := ctrl.Type(ctx, TypeOptions{Text: "hello"})
+		var toolErr *errs.ControlError
+		if !errors.As(err, &toolErr) || toolErr.Code != "ADB_ACTION_FAILED" {
+			t.Fatalf("expected ADB_ACTION_FAILED, got %v", err)
+		}
+	})
 }

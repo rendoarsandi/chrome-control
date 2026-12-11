@@ -200,8 +200,27 @@ func (c *Controller) Status(ctx context.Context, opts StatusOptions) (map[string
 	if err != nil {
 		return nil, err
 	}
-	w, h := c.ensureScreenSize(ctx, serial)
-	pkg, act := c.currentForeground(ctx, serial)
+	var (
+		w, h     int
+		pkg, act string
+		powerOut string
+		perr     error
+		wg       sync.WaitGroup
+	)
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		w, h = c.ensureScreenSize(ctx, serial)
+	}()
+	go func() {
+		defer wg.Done()
+		pkg, act = c.currentForeground(ctx, serial)
+	}()
+	go func() {
+		defer wg.Done()
+		powerOut, _, perr = c.runADB(ctx, 4*time.Second, "-s", serial, "shell", "dumpsys", "power")
+	}()
+	wg.Wait()
 
 	out := map[string]any{
 		"connected":      true,
@@ -214,7 +233,7 @@ func (c *Controller) Status(ctx context.Context, opts StatusOptions) (map[string
 	if act != "" {
 		out["activity"] = act
 	}
-	if powerOut, _, perr := c.runADB(ctx, 4*time.Second, "-s", serial, "shell", "dumpsys", "power"); perr == nil {
+	if perr == nil {
 		awakeKnown, awake, lockedKnown, locked := ParsePowerState(powerOut)
 		if awakeKnown {
 			out["screen_awake"] = awake
@@ -289,9 +308,36 @@ func (c *Controller) Snapshot(ctx context.Context, opts SnapshotOptions) (map[st
 	if err != nil {
 		return nil, err
 	}
-	rawXML, err := c.dumpUIXML(ctx, serial)
-	if err != nil {
-		return nil, err
+	probeCtx, cancelProbes := context.WithCancel(ctx)
+	defer cancelProbes()
+
+	var (
+		rawXML       string
+		dumpErr      error
+		fgPkg, fgAct string
+		w, h         int
+		wg           sync.WaitGroup
+	)
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		rawXML, dumpErr = c.dumpUIXML(probeCtx, serial)
+		if dumpErr != nil {
+			cancelProbes()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		fgPkg, fgAct = c.currentForeground(probeCtx, serial)
+	}()
+	go func() {
+		defer wg.Done()
+		w, h = c.ensureScreenSize(probeCtx, serial)
+	}()
+	wg.Wait()
+
+	if dumpErr != nil {
+		return nil, dumpErr
 	}
 	elements, rootPkg, rotation, truncated, err := ParseHierarchy(rawXML, ParseOptions{
 		Filter:          opts.Filter,
@@ -302,11 +348,9 @@ func (c *Controller) Snapshot(ctx context.Context, opts SnapshotOptions) (map[st
 		return nil, errs.New("UI_PARSE_FAILED", err.Error(), "Retry app_snapshot or use app_screenshot for visual inspection.", nil)
 	}
 
-	fgPkg, fgAct := c.currentForeground(ctx, serial)
 	if fgPkg == "" {
 		fgPkg = rootPkg
 	}
-	w, h := c.ensureScreenSize(ctx, serial)
 
 	c.mu.Lock()
 	c.snapSeq++
@@ -515,35 +559,85 @@ func (c *Controller) Wait(ctx context.Context, opts WaitOptions) (map[string]any
 	started := time.Now()
 	var lastSnap map[string]any
 
+	packageOnly := opts.Text == "" && opts.TextAbsent == "" && opts.ResourceID == ""
+	var serial string
+
 	for {
-		snap, err := c.Snapshot(ctx, SnapshotOptions{})
-		if err == nil {
-			lastSnap = snap
-			if c.matchesWait(opts, snap) {
-				return map[string]any{
-					"matched":    true,
-					"elapsed_ms": time.Since(started).Milliseconds(),
-					"snapshot":   snap,
-				}, nil
+		if packageOnly {
+			if serial == "" {
+				if s, err := c.ensureSerial(ctx, false); err == nil {
+					serial = s
+				}
+			}
+			if serial != "" {
+				fgPkg, _ := c.currentForeground(ctx, serial)
+				if fgPkg == "" {
+					snap, err := c.Snapshot(ctx, SnapshotOptions{})
+					if err == nil {
+						lastSnap = snap
+						if c.matchesWait(opts, snap) {
+							return map[string]any{
+								"matched":    true,
+								"elapsed_ms": time.Since(started).Milliseconds(),
+								"snapshot":   snap,
+							}, nil
+						}
+					}
+				} else if matchesPackageWait(opts, fgPkg) {
+					snap, err := c.Snapshot(ctx, SnapshotOptions{})
+					if err == nil {
+						return map[string]any{
+							"matched":    true,
+							"elapsed_ms": time.Since(started).Milliseconds(),
+							"snapshot":   snap,
+						}, nil
+					}
+				}
+			}
+		} else {
+			snap, err := c.Snapshot(ctx, SnapshotOptions{})
+			if err == nil {
+				lastSnap = snap
+				if c.matchesWait(opts, snap) {
+					return map[string]any{
+						"matched":    true,
+						"elapsed_ms": time.Since(started).Milliseconds(),
+						"snapshot":   snap,
+					}, nil
+				}
 			}
 		}
 		if time.Now().After(deadline) {
+			if lastSnap == nil && ctx.Err() == nil {
+				if snap, err := c.Snapshot(ctx, SnapshotOptions{}); err == nil {
+					lastSnap = snap
+				}
+			}
 			return nil, errs.New("WAIT_TIMEOUT", fmt.Sprintf("Android wait condition not met within %d ms.", timeoutMS), "Inspect app_snapshot or app_screenshot to see the current screen state.", map[string]any{"last_snapshot": lastSnap})
 		}
+		timer := time.NewTimer(350 * time.Millisecond)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return nil, ctx.Err()
-		case <-time.After(350 * time.Millisecond):
+		case <-timer.C:
 		}
 	}
 }
 
-func (c *Controller) matchesWait(opts WaitOptions, snap map[string]any) bool {
-	pkg, _ := snap["package"].(string)
+func matchesPackageWait(opts WaitOptions, pkg string) bool {
 	if opts.Package != "" && !strings.EqualFold(pkg, opts.Package) {
 		return false
 	}
 	if opts.PackageAbsent != "" && strings.EqualFold(pkg, opts.PackageAbsent) {
+		return false
+	}
+	return true
+}
+
+func (c *Controller) matchesWait(opts WaitOptions, snap map[string]any) bool {
+	pkg, _ := snap["package"].(string)
+	if !matchesPackageWait(opts, pkg) {
 		return false
 	}
 	c.mu.Lock()
@@ -835,10 +929,13 @@ func (c *Controller) Type(ctx context.Context, opts TypeOptions) (map[string]any
 		time.Sleep(150 * time.Millisecond)
 	}
 
+	var cmds []string
 	if opts.Clear {
-		// Move to end, select all (Ctrl+A via keycombination on API 33+ or fallback move-end + DEL burst).
-		_, _, _ = c.runADB(ctx, c.actionTimeout(), "-s", serial, "shell", "input", "keycombination", "113", "29")
-		_, _, _ = c.runADB(ctx, c.actionTimeout(), "-s", serial, "shell", "input", "keyevent", "KEYCODE_DEL")
+		// Move to end, select all (Ctrl+A via keycombination on API 33+ or fallback DEL); ignore clear errors on older APIs.
+		cmds = append(cmds,
+			"(input keycombination 113 29 || true)",
+			"(input keyevent KEYCODE_DEL || true)",
+		)
 	}
 
 	normalized := strings.ReplaceAll(opts.Text, "\r\n", "\n")
@@ -847,27 +944,24 @@ func (c *Controller) Type(ctx context.Context, opts TypeOptions) (map[string]any
 		segments := strings.Split(line, "\t")
 		for si, seg := range segments {
 			if seg != "" {
-				encoded := encodeInputText(seg)
-				if _, stderr, err := c.runADB(ctx, c.actionTimeout(), "-s", serial, "shell", "input", "text", encoded); err != nil {
-					return nil, wrapInputErr("type", stderr, err)
-				}
+				cmds = appendInputTextCommands(cmds, seg, maxTypeShellBytes)
 			}
 			if si+1 < len(segments) {
-				if _, stderr, err := c.runADB(ctx, c.actionTimeout(), "-s", serial, "shell", "input", "keyevent", "KEYCODE_TAB"); err != nil {
-					return nil, wrapInputErr("tab", stderr, err)
-				}
+				cmds = append(cmds, "input keyevent KEYCODE_TAB")
 			}
 		}
 		if li+1 < len(lines) {
-			if _, stderr, err := c.runADB(ctx, c.actionTimeout(), "-s", serial, "shell", "input", "keyevent", "KEYCODE_ENTER"); err != nil {
-				return nil, wrapInputErr("enter", stderr, err)
-			}
+			cmds = append(cmds, "input keyevent KEYCODE_ENTER")
 		}
 	}
 
 	if opts.PressEnter {
-		if _, stderr, err := c.runADB(ctx, c.actionTimeout(), "-s", serial, "shell", "input", "keyevent", "KEYCODE_ENTER"); err != nil {
-			return nil, wrapInputErr("enter", stderr, err)
+		cmds = append(cmds, "input keyevent KEYCODE_ENTER")
+	}
+
+	for _, chunk := range batchTypeShellScripts(cmds, maxTypeShellBytes) {
+		if _, stderr, err := c.runADB(ctx, c.actionTimeout(), "-s", serial, "shell", chunk); err != nil {
+			return nil, wrapInputErr("type", stderr, err)
 		}
 	}
 
@@ -882,6 +976,62 @@ func (c *Controller) Type(ctx context.Context, opts TypeOptions) (map[string]any
 		out["ref"] = opts.Ref
 	}
 	return c.observeAfterAction(ctx, out, opts.WaitFor, opts.IncludeSnapshot), nil
+}
+
+const maxTypeShellBytes = 4096
+
+func appendInputTextCommands(cmds []string, seg string, maxBytes int) []string {
+	const prefix = "input text "
+	cmd := prefix + encodeInputText(seg)
+	if len(cmd) <= maxBytes {
+		return append(cmds, cmd)
+	}
+	var chunk strings.Builder
+	chunkLen := len(prefix) + 2
+	for i := 0; i < len(seg); i++ {
+		ch := seg[i]
+		addLen := 1
+		switch ch {
+		case ' ':
+			addLen = 2 // "%s"
+		case '\'':
+			addLen = 4 // `'\''`
+		}
+		if chunk.Len() > 0 && chunkLen+addLen > maxBytes {
+			cmds = append(cmds, prefix+encodeInputText(chunk.String()))
+			chunk.Reset()
+			chunkLen = len(prefix) + 2
+		}
+		chunk.WriteByte(ch)
+		chunkLen += addLen
+	}
+	if chunk.Len() > 0 {
+		cmds = append(cmds, prefix+encodeInputText(chunk.String()))
+	}
+	return cmds
+}
+
+func batchTypeShellScripts(cmds []string, maxBytes int) []string {
+	if len(cmds) == 0 {
+		return nil
+	}
+	const sep = " && "
+	var chunks []string
+	var cur strings.Builder
+	for _, cmd := range cmds {
+		if cur.Len() > 0 && cur.Len()+len(sep)+len(cmd) > maxBytes {
+			chunks = append(chunks, cur.String())
+			cur.Reset()
+		}
+		if cur.Len() > 0 {
+			cur.WriteString(sep)
+		}
+		cur.WriteString(cmd)
+	}
+	if cur.Len() > 0 {
+		chunks = append(chunks, cur.String())
+	}
+	return chunks
 }
 
 // encodeInputText formats printable ASCII for `adb shell input text` safely through /system/bin/sh.
@@ -1012,8 +1162,21 @@ func (c *Controller) Manage(ctx context.Context, opts ManageOptions) (map[string
 	op := strings.ToLower(strings.TrimSpace(opts.Operation))
 	switch op {
 	case "current":
-		pkg, act := c.currentForeground(ctx, serial)
-		w, h := c.ensureScreenSize(ctx, serial)
+		var (
+			pkg, act string
+			w, h     int
+			wg       sync.WaitGroup
+		)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			pkg, act = c.currentForeground(ctx, serial)
+		}()
+		go func() {
+			defer wg.Done()
+			w, h = c.ensureScreenSize(ctx, serial)
+		}()
+		wg.Wait()
 		return map[string]any{
 			"operation":      "current",
 			"android_serial": serial,
