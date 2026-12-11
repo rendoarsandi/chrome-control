@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"encoding/json"
 	"strings"
 
 	"github.com/rendoarsandi/chrome-control/internal/android"
@@ -90,8 +89,6 @@ func (a *App) appObservedResult(ctx context.Context, args map[string]any, value 
 	})
 	if err != nil {
 		res.StructuredContent["screenshot_error"] = errs.Describe(err)
-		raw, _ := json.Marshal(res.StructuredContent)
-		res.Content[0].Text = string(raw)
 		return res
 	}
 	res.Content = append(res.Content, mcp.ContentItem{

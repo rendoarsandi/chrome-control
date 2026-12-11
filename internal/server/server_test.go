@@ -1517,5 +1517,115 @@ func TestPostScriptObservationReusesResolvedPageState(t *testing.T) {
 	}
 }
 
+func TestDirectMCPCallsEmitTextContentBeforeImages(t *testing.T) {
+	mock := newMockCDP(t)
+
+	// Minimal valid 1x1 PNG for Android screenshot mock.
+	var pngBuf bytes.Buffer
+	img := image.NewRGBA(image.Rect(0, 0, 1, 1))
+	img.Set(0, 0, color.RGBA{R: 255, A: 255})
+	_ = png.Encode(&pngBuf, img)
+	pngBytes := pngBuf.Bytes()
+
+	failAndroidShot := false
+	adbRunner := func(_ context.Context, _ string, args []string) (string, string, error) {
+		joined := strings.Join(args, " ")
+		switch {
+		case len(args) > 0 && args[0] == "devices":
+			return "List of devices attached\nPHONE_1\tdevice\n", "", nil
+		case strings.Contains(joined, "uiautomator dump /dev/tty"):
+			return `<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><hierarchy rotation="0"><node index="0" text="Wi-Fi" resource-id="com.android.settings:id/wifi" class="android.widget.Button" package="com.android.settings" content-desc="" clickable="true" enabled="true" bounds="[0,0][100,50]" /></hierarchy>`, "", nil
+		case strings.Contains(joined, "dumpsys window"):
+			return "mCurrentFocus=Window{1 u0 com.android.settings/.Settings}\n", "", nil
+		case strings.Contains(joined, "wm size"):
+			return "Physical size: 1080x2400\n", "", nil
+		default:
+			return "", "", nil
+		}
+	}
+	adbBytesRunner := func(ctx context.Context, name string, args []string) ([]byte, string, error) {
+		if strings.Contains(strings.Join(args, " "), "screencap -p") {
+			if failAndroidShot {
+				return nil, "screencap failed", errs.New("ADB_FAILED", "screencap failed", "Retry.", nil)
+			}
+			return pngBytes, "", nil
+		}
+		out, stderr, err := adbRunner(ctx, name, args)
+		return []byte(out), stderr, err
+	}
+
+	cfg := config.Config{
+		Endpoint:       mock.server.URL,
+		Serial:         "PHONE_1",
+		ToolMode:       "full",
+		SnapshotFormat: "json",
+		ActionTimeout:  3000,
+		RequestTimeout: 8000,
+	}
+	app := NewApp(cfg, Options{ADBRunner: adbRunner, ADBBytesRunner: adbBytesRunner})
+	defer app.Close()
+
+	ctx := context.Background()
+	verifyTextMatchesStructured := func(name string, args map[string]any, wantImages int) {
+		t.Helper()
+		res, found := app.MCP.CallTool(ctx, name, args)
+		if !found {
+			t.Fatalf("tool not found: %s", name)
+		}
+		if res.IsError {
+			t.Fatalf("%s returned error: %#v", name, res.StructuredContent)
+		}
+		if len(res.Content) != 1+wantImages {
+			t.Fatalf("%s expected %d content items, got %d: %#v", name, 1+wantImages, len(res.Content), res.Content)
+		}
+		if res.Content[0].Type != "text" {
+			t.Fatalf("%s expected Content[0].Type == text, got %q", name, res.Content[0].Type)
+		}
+		wantJSON, err := json.Marshal(res.StructuredContent)
+		if err != nil {
+			t.Fatalf("%s marshal StructuredContent: %v", name, err)
+		}
+		if res.Content[0].Text != string(wantJSON) {
+			t.Fatalf("%s Content[0].Text mismatch:\ngot:  %s\nwant: %s", name, res.Content[0].Text, string(wantJSON))
+		}
+		for i := 1; i < len(res.Content); i++ {
+			if res.Content[i].Type != "image" || res.Content[i].Data == "" {
+				t.Fatalf("%s expected image item at Content[%d], got %#v", name, i, res.Content[i])
+			}
+		}
+	}
+
+	// Select tab first so browser_* calls operate on T1.
+	verifyTextMatchesStructured("browser_select_tab", map[string]any{"tab_id": "tab_T1"}, 0)
+
+	// 1. browser_snapshot emits text at index 0; observed action with include_screenshot emits text before image.
+	verifyTextMatchesStructured("browser_snapshot", map[string]any{"format": "json"}, 0)
+	verifyTextMatchesStructured("browser_reload", map[string]any{"include_screenshot": true}, 1)
+
+	// 2. browser_screenshot emits text at index 0 and image at index 1.
+	verifyTextMatchesStructured("browser_screenshot", map[string]any{}, 1)
+
+	// 3. browser_exec calling browser_screenshot() internally emits text at index 0 and helper image at index 1.
+	verifyTextMatchesStructured("browser_exec", map[string]any{
+		"code": `browser_screenshot(); var el = find_element("Continue"); el.name;`,
+	}, 1)
+
+	// 4. app_snapshot without screenshot, with screenshot, and on screenshot error.
+	verifyTextMatchesStructured("app_snapshot", map[string]any{}, 0)
+	verifyTextMatchesStructured("app_snapshot", map[string]any{"include_screenshot": true}, 1)
+
+	failAndroidShot = true
+	resErrShot, found := app.MCP.CallTool(ctx, "app_snapshot", map[string]any{"include_screenshot": true})
+	if !found || resErrShot.IsError {
+		t.Fatalf("app_snapshot with screenshot error should still succeed: found=%v err=%v", found, resErrShot.IsError)
+	}
+	if len(resErrShot.Content) != 1 || resErrShot.Content[0].Type != "text" {
+		t.Fatalf("expected single text item on screenshot error, got %#v", resErrShot.Content)
+	}
+	if resErrShot.StructuredContent["screenshot_error"] == nil || !strings.Contains(resErrShot.Content[0].Text, `"screenshot_error"`) {
+		t.Fatalf("expected screenshot_error in both StructuredContent and Content[0].Text, got %s", resErrShot.Content[0].Text)
+	}
+}
+
 
 
