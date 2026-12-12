@@ -1602,6 +1602,11 @@ func (c *BrowserController) evalInFrameContext(ctx context.Context, ps *PageStat
 // evalInMainWorld evaluates a JS expression in the page's default (main) JS world.
 // Used by browser_evaluate so user scripts can access page globals (window.*).
 // For the main frame, Runtime.evaluate is called without contextId so Runtime.enable is not needed.
+// For subframes, if a main-world context is already known (e.g. Runtime.enable was explicitly
+// activated for browser_console_messages), it is used; otherwise we evaluate in the frame's
+// isolated world via Page.createIsolatedWorld without calling Runtime.enable (avoiding
+// anti-DevTools scripts that detect Runtime.enable via console.* serialization and redirect
+// the tab to about:blank).
 func (c *BrowserController) evalInMainWorld(ctx context.Context, ps *PageState, frameID, expression string, returnByValue, awaitPromise bool, objectGroup string) (json.RawMessage, string, error) {
 	if ps.isCrashed() {
 		return nil, "", targetCrashedError(ps.TabID)
@@ -1614,12 +1619,8 @@ func (c *BrowserController) evalInMainWorld(ctx context.Context, ps *PageState, 
 	if frameID != "" && frameID != mainID {
 		ctxID = ps.contextIDForFrame(frameID)
 		if ctxID == 0 {
-			if err := c.ensureRuntimeEnabled(ctx, ps); err == nil {
-				ctxID = ps.contextIDForFrame(frameID)
-			}
-		}
-		if ctxID == 0 {
-			// Fall back to isolated world for cross-frame evaluation if main-world context is unavailable.
+			// Fall back to isolated world for cross-frame evaluation so we never call
+			// Runtime.enable implicitly on subframe browser_evaluate calls.
 			return c.evalInFrame(ctx, ps, frameID, expression, returnByValue, awaitPromise, objectGroup)
 		}
 	}
