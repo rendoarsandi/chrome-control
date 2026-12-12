@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/rendoarsandi/chrome-control/internal/cdp"
@@ -271,11 +272,38 @@ func (c *BrowserController) screenshotForPage(ctx context.Context, ps *PageState
 	var annotatedFrames []snapshotFrameEntry
 	annotatedMeta := map[string]any{}
 	defer func() {
-		for _, entry := range annotatedFrames {
-			uctx, cancel := context.WithTimeout(context.Background(), 1000*time.Millisecond)
-			_, _, _ = c.evalInFrame(uctx, ps, entry.FrameID, "("+dom.UnmountAnnotationsJS+")()", true, false, "")
-			cancel()
+		if len(annotatedFrames) == 0 {
+			return
 		}
+		ps.mu.Lock()
+		mainFrameID := ps.mainFrameID
+		ps.mu.Unlock()
+
+		unmountExpr := "(" + dom.UnmountAnnotationsJS + ")()"
+		workers := minInt(len(annotatedFrames), maxSnapshotFrameWorkers)
+		jobs := make(chan snapshotFrameEntry, len(annotatedFrames))
+		for _, entry := range annotatedFrames {
+			jobs <- entry
+		}
+		close(jobs)
+
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for entry := range jobs {
+					uctx, cancel := context.WithTimeout(context.Background(), 1000*time.Millisecond)
+					if entry.ContextID <= 0 && entry.FrameID != "" && entry.FrameID != mainFrameID {
+						_, _, _ = c.evalInFrame(uctx, ps, entry.FrameID, unmountExpr, true, false, "")
+					} else {
+						_, _, _ = c.evalWithContext(uctx, ps, entry.ContextID, unmountExpr, true, false, "")
+					}
+					cancel()
+				}
+			}()
+		}
+		wg.Wait()
 	}()
 
 	if opts.Annotate {
@@ -294,22 +322,60 @@ func (c *BrowserController) screenshotForPage(ctx context.Context, ps *PageState
 			snapID, _ = c.lastSnapshot["snapshot_id"].(string)
 		}
 		c.mu.Unlock()
-		totalCount := 0
+
+		mountTargets := make([]snapshotFrameEntry, 0, len(frames))
 		for _, entry := range frames {
-			if len(entry.Labels) == 0 {
-				continue
+			if len(entry.Labels) > 0 {
+				mountTargets = append(mountTargets, entry)
 			}
-			labelsJSON, err := json.Marshal(entry.Labels)
-			if err != nil {
-				continue
+		}
+
+		totalCount := 0
+		if len(mountTargets) > 0 {
+			type mountResult struct {
+				ok    bool
+				count int
 			}
-			expr := "(" + dom.MountAnnotationsJS + ")(" + string(labelsJSON) + ")"
-			rawCnt, _, merr := c.evalWithContext(ctx, ps, entry.ContextID, expr, true, false, "")
-			if merr == nil {
-				annotatedFrames = append(annotatedFrames, entry)
-				var cnt int
-				_ = json.Unmarshal(rawCnt, &cnt)
-				totalCount += cnt
+			results := make([]mountResult, len(mountTargets))
+			workers := minInt(len(mountTargets), maxSnapshotFrameWorkers)
+			jobs := make(chan int, len(mountTargets))
+			for idx := range mountTargets {
+				jobs <- idx
+			}
+			close(jobs)
+
+			var wg sync.WaitGroup
+			for w := 0; w < workers; w++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for idx := range jobs {
+						if ctx.Err() != nil {
+							return
+						}
+						entry := mountTargets[idx]
+						labelsJSON, err := json.Marshal(entry.Labels)
+						if err != nil {
+							continue
+						}
+						expr := "(" + dom.MountAnnotationsJS + ")(" + string(labelsJSON) + ")"
+						rawCnt, _, merr := c.evalWithContext(ctx, ps, entry.ContextID, expr, true, false, "")
+						if merr == nil {
+							var cnt int
+							_ = json.Unmarshal(rawCnt, &cnt)
+							results[idx] = mountResult{ok: true, count: cnt}
+						}
+					}
+				}()
+			}
+			wg.Wait()
+
+			annotatedFrames = make([]snapshotFrameEntry, 0, len(mountTargets))
+			for idx, res := range results {
+				if res.ok {
+					annotatedFrames = append(annotatedFrames, mountTargets[idx])
+					totalCount += res.count
+				}
 			}
 		}
 		annotatedMeta["annotated"] = true
