@@ -531,27 +531,31 @@ func TestCurrentSnapshot25FramesParallelAndCancelOnMismatch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("initial snapshot failed: %v", err)
 	}
+	ps, id, err := ctrl.Page(ctx, tabID, false)
+	if err != nil {
+		t.Fatalf("resolve page failed: %v", err)
+	}
 
 	mock.resetMetrics()
 	start := time.Now()
-	cached, err := ctrl.CurrentSnapshot(ctx, tabID)
+	cached, err := ctrl.CurrentSnapshotForPage(ctx, ps, id)
 	elapsed := time.Since(start)
 	if err != nil {
-		t.Fatalf("CurrentSnapshot failed: %v", err)
+		t.Fatalf("CurrentSnapshotForPage failed: %v", err)
 	}
 	if cached == nil || cached["snapshot_id"] != snap["snapshot_id"] {
-		t.Fatalf("expected CurrentSnapshot cache hit")
+		t.Fatalf("expected CurrentSnapshotForPage cache hit")
 	}
-	t.Logf("25-frame CurrentSnapshot hit: elapsed=%v totalCalls=%d maxInFlight=%d",
+	t.Logf("25-frame CurrentSnapshotForPage hit: elapsed=%v totalCalls=%d maxInFlight=%d",
 		elapsed, mock.totalCalls.Load(), mock.maxInFlight.Load())
 	if elapsed >= 250*time.Millisecond {
-		t.Fatalf("expected 25-frame CurrentSnapshot < 250ms, got %v", elapsed)
+		t.Fatalf("expected 25-frame CurrentSnapshotForPage < 250ms, got %v", elapsed)
 	}
 	if got := mock.maxInFlight.Load(); got <= 1 || got > 8 {
 		t.Fatalf("expected 1 < max_in_flight <= 8, got %d", got)
 	}
 
-	// Now force a mismatch on frame 0 and make later frames slow; CurrentSnapshot should cancel quickly.
+	// Now force a mismatch on frame 0 and make later frames slow; CurrentSnapshotForPage should cancel quickly.
 	mock.mu.Lock()
 	f0Ctx := mock.frameToCtx["F_0"]
 	mock.stampOverrides[f0Ctx] = "mutated_stamp"
@@ -564,15 +568,15 @@ func TestCurrentSnapshot25FramesParallelAndCancelOnMismatch(t *testing.T) {
 
 	mock.resetMetrics()
 	cancelStart := time.Now()
-	cachedAfter, err := ctrl.CurrentSnapshot(ctx, tabID)
+	cachedAfter, err := ctrl.CurrentSnapshotForPage(ctx, ps, id)
 	cancelElapsed := time.Since(cancelStart)
 	if err != nil {
-		t.Fatalf("CurrentSnapshot after mutation returned error: %v", err)
+		t.Fatalf("CurrentSnapshotForPage after mutation returned error: %v", err)
 	}
 	if cachedAfter != nil {
 		t.Fatalf("expected nil cache on stamp mismatch")
 	}
-	t.Logf("25-frame CurrentSnapshot mismatch cancel: elapsed=%v evalCalls=%d",
+	t.Logf("25-frame CurrentSnapshotForPage mismatch cancel: elapsed=%v evalCalls=%d",
 		cancelElapsed, mock.count("Runtime.evaluate"))
 	if cancelElapsed >= 200*time.Millisecond {
 		t.Fatalf("expected early cancellation < 200ms, got %v", cancelElapsed)

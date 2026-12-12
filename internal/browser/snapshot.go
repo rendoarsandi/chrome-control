@@ -572,23 +572,6 @@ func (c *BrowserController) snapshotPage(ctx context.Context, ps *PageState, id 
 	return nil, errs.New("SNAPSHOT_FAILED", "Snapshot failed after retry.", "Call browser_snapshot again.", nil)
 }
 
-// CurrentSnapshot returns the cached snapshot if it is still valid for tabID and default filter options.
-func (c *BrowserController) CurrentSnapshot(ctx context.Context, tabID string) (map[string]any, error) {
-	c.mu.Lock()
-	cached := c.lastSnapshot
-	filterKey := c.snapshotFilterKey
-	c.mu.Unlock()
-
-	if cached == nil || filterKey != defaultSnapshotKey {
-		return nil, nil
-	}
-	ps, id, err := c.Page(ctx, tabID, false)
-	if err != nil {
-		return nil, err
-	}
-	return c.CurrentSnapshotForPage(ctx, ps, id)
-}
-
 // CurrentSnapshotForPage returns the cached snapshot if it is still valid for an
 // already-resolved page without repeating Target.getTargets.
 func (c *BrowserController) CurrentSnapshotForPage(ctx context.Context, ps *PageState, id string) (map[string]any, error) {
