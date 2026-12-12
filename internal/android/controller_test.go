@@ -138,6 +138,132 @@ func TestProcessScreenshotAndAnnotation(t *testing.T) {
 	}
 }
 
+func referenceResizeImageRGBA(src image.Image, dstW, dstH int) *image.RGBA {
+	sb := src.Bounds()
+	srcW, srcH := sb.Dx(), sb.Dy()
+	dst := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
+	if srcW <= 0 || srcH <= 0 || dstW <= 0 || dstH <= 0 {
+		return dst
+	}
+	for y := range dstH {
+		sy := sb.Min.Y + (y*srcH)/dstH
+		for x := range dstW {
+			sx := sb.Min.X + (x*srcW)/dstW
+			dst.Set(x, y, src.At(sx, sy))
+		}
+	}
+	return dst
+}
+
+func TestResizeImageRGBAEquivalence(t *testing.T) {
+	// *image.NRGBA with opaque (0xff), transparent (0x00), and translucent (0x01..0xfe) pixels.
+	nrgba := image.NewNRGBA(image.Rect(0, 0, 64, 96))
+	for y := range 96 {
+		for x := range 64 {
+			var a uint8
+			switch (x + y) % 5 {
+			case 0:
+				a = 0xff
+			case 1:
+				a = 0x00
+			default:
+				a = uint8((x*7+y*13)%254 + 1)
+			}
+			nrgba.SetNRGBA(x, y, color.NRGBA{
+				R: uint8((x*11 + y*3) & 0xff),
+				G: uint8((x*5 + y*17) & 0xff),
+				B: uint8((x*19 + y*23) & 0xff),
+				A: a,
+			})
+		}
+	}
+
+	// *image.RGBA with varied premultiplied pixels.
+	rgba := image.NewRGBA(image.Rect(0, 0, 64, 96))
+	for y := range 96 {
+		for x := range 64 {
+			a := uint8((x*9 + y*15) & 0xff)
+			rgba.SetRGBA(x, y, color.RGBA{
+				R: uint8(uint32((x*13)&0xff) * uint32(a) / 0xff),
+				G: uint8(uint32((y*19)&0xff) * uint32(a) / 0xff),
+				B: uint8(uint32(((x+y)*7)&0xff) * uint32(a) / 0xff),
+				A: a,
+			})
+		}
+	}
+
+	// Non-zero Bounds().Min sub-images.
+	nrgbaSub := nrgba.SubImage(image.Rect(11, 17, 57, 83)).(*image.NRGBA)
+	rgbaSub := rgba.SubImage(image.Rect(9, 13, 55, 79)).(*image.RGBA)
+
+	// Fallback image.Image type (*image.Gray).
+	gray := image.NewGray(image.Rect(5, 7, 53, 71))
+	for y := 7; y < 71; y++ {
+		for x := 5; x < 53; x++ {
+			gray.SetGray(x, y, color.Gray{Y: uint8((x*3 + y*5) & 0xff)})
+		}
+	}
+
+	cases := []struct {
+		name string
+		src  image.Image
+		dstW int
+		dstH int
+	}{
+		{name: "nrgba_downscale", src: nrgba, dstW: 37, dstH: 53},
+		{name: "nrgba_upscale", src: nrgba, dstW: 80, dstH: 110},
+		{name: "nrgba_same_size", src: nrgba, dstW: 64, dstH: 96},
+		{name: "rgba_downscale", src: rgba, dstW: 37, dstH: 53},
+		{name: "rgba_same_size", src: rgba, dstW: 64, dstH: 96},
+		{name: "nrgba_subimage", src: nrgbaSub, dstW: 29, dstH: 41},
+		{name: "rgba_subimage", src: rgbaSub, dstW: 29, dstH: 41},
+		{name: "gray_fallback", src: gray, dstW: 25, dstH: 33},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := resizeImageRGBA(tc.src, tc.dstW, tc.dstH)
+			want := referenceResizeImageRGBA(tc.src, tc.dstW, tc.dstH)
+			if got.Bounds() != want.Bounds() {
+				t.Fatalf("bounds mismatch: got %v want %v", got.Bounds(), want.Bounds())
+			}
+			if got.Stride != want.Stride {
+				t.Fatalf("stride mismatch: got %d want %d", got.Stride, want.Stride)
+			}
+			if !bytes.Equal(got.Pix, want.Pix) {
+				for i := range got.Pix {
+					if got.Pix[i] != want.Pix[i] {
+						t.Fatalf("pixel byte mismatch at offset %d: got 0x%02x want 0x%02x", i, got.Pix[i], want.Pix[i])
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestResizeImageRGBAAllocs(t *testing.T) {
+	nrgba := image.NewNRGBA(image.Rect(0, 0, 1080, 2400))
+	for i := 0; i < len(nrgba.Pix); i += 4 {
+		nrgba.Pix[i] = 40
+		nrgba.Pix[i+1] = 90
+		nrgba.Pix[i+2] = 180
+		nrgba.Pix[i+3] = 255
+	}
+	rgba := image.NewRGBA(image.Rect(0, 0, 1080, 2400))
+	copy(rgba.Pix, nrgba.Pix)
+
+	if allocs := testing.AllocsPerRun(5, func() {
+		_ = resizeImageRGBA(nrgba, 576, 1280)
+	}); allocs > 3 {
+		t.Fatalf("expected <= 3 allocs/op for NRGBA resize, got %.1f", allocs)
+	}
+	if allocs := testing.AllocsPerRun(5, func() {
+		_ = resizeImageRGBA(rgba, 576, 1280)
+	}); allocs > 3 {
+		t.Fatalf("expected <= 3 allocs/op for RGBA resize, got %.1f", allocs)
+	}
+}
+
 func TestControllerActionsAndBatch(t *testing.T) {
 	var (
 		callsMu sync.Mutex

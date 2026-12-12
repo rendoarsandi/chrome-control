@@ -89,18 +89,89 @@ func resizeImageRGBA(src image.Image, dstW, dstH int) *image.RGBA {
 	sb := src.Bounds()
 	srcW, srcH := sb.Dx(), sb.Dy()
 	dst := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
+	if srcW <= 0 || srcH <= 0 || dstW <= 0 || dstH <= 0 {
+		return dst
+	}
 	if srcW == dstW && srcH == dstH {
 		draw.Draw(dst, dst.Bounds(), src, sb.Min, draw.Src)
 		return dst
 	}
-	for y := 0; y < dstH; y++ {
-		sy := sb.Min.Y + (y*srcH)/dstH
-		for x := 0; x < dstW; x++ {
+
+	switch s := src.(type) {
+	case *image.RGBA:
+		xOff := make([]int, dstW)
+		for x := range dstW {
 			sx := sb.Min.X + (x*srcW)/dstW
-			dst.Set(x, y, src.At(sx, sy))
+			xOff[x] = (sx - sb.Min.X) * 4
 		}
+		for y := range dstH {
+			sy := sb.Min.Y + (y*srcH)/dstH
+			syOff := (sy - sb.Min.Y) * s.Stride
+			srcRow := s.Pix[syOff : syOff+srcW*4]
+			dstRow := dst.Pix[y*dst.Stride : y*dst.Stride+dstW*4]
+			for x, sxOff := range xOff {
+				di := x * 4
+				sp := srcRow[sxOff : sxOff+4 : sxOff+4]
+				dp := dstRow[di : di+4 : di+4]
+				dp[0] = sp[0]
+				dp[1] = sp[1]
+				dp[2] = sp[2]
+				dp[3] = sp[3]
+			}
+		}
+		return dst
+
+	case *image.NRGBA:
+		xOff := make([]int, dstW)
+		for x := range dstW {
+			sx := sb.Min.X + (x*srcW)/dstW
+			xOff[x] = (sx - sb.Min.X) * 4
+		}
+		for y := range dstH {
+			sy := sb.Min.Y + (y*srcH)/dstH
+			syOff := (sy - sb.Min.Y) * s.Stride
+			srcRow := s.Pix[syOff : syOff+srcW*4]
+			dstRow := dst.Pix[y*dst.Stride : y*dst.Stride+dstW*4]
+			for x, sxOff := range xOff {
+				di := x * 4
+				sp := srcRow[sxOff : sxOff+4 : sxOff+4]
+				dp := dstRow[di : di+4 : di+4]
+				a := sp[3]
+				switch a {
+				case 0xff:
+					dp[0] = sp[0]
+					dp[1] = sp[1]
+					dp[2] = sp[2]
+					dp[3] = 0xff
+				case 0:
+					dp[0] = 0
+					dp[1] = 0
+					dp[2] = 0
+					dp[3] = 0
+				default:
+					a32 := uint32(a)
+					r := uint32(sp[0])
+					g := uint32(sp[1])
+					b := uint32(sp[2])
+					dp[0] = uint8(((r | r<<8) * a32 / 0xff) >> 8)
+					dp[1] = uint8(((g | g<<8) * a32 / 0xff) >> 8)
+					dp[2] = uint8(((b | b<<8) * a32 / 0xff) >> 8)
+					dp[3] = a
+				}
+			}
+		}
+		return dst
+
+	default:
+		for y := range dstH {
+			sy := sb.Min.Y + (y*srcH)/dstH
+			for x := range dstW {
+				sx := sb.Min.X + (x*srcW)/dstW
+				dst.Set(x, y, src.At(sx, sy))
+			}
+		}
+		return dst
 	}
-	return dst
 }
 
 // isAllBlack samples a grid of pixels to detect blank FLAG_SECURE screenshots quickly.

@@ -2,6 +2,7 @@ package android
 
 import (
 	"context"
+	"image"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -151,4 +152,33 @@ func BenchmarkControllerType10LinesTabbed(b *testing.B) {
 	}
 	b.StopTimer()
 	b.ReportMetric(float64(totalCalls.Load())/float64(b.N), "adb-calls/op")
+}
+
+func BenchmarkResizeImageRGBA(b *testing.B) {
+	nrgba := image.NewNRGBA(image.Rect(0, 0, 1080, 2400))
+	for i := 0; i < len(nrgba.Pix); i += 4 {
+		nrgba.Pix[i] = uint8(i)
+		nrgba.Pix[i+1] = uint8(i >> 2)
+		nrgba.Pix[i+2] = uint8(i >> 4)
+		nrgba.Pix[i+3] = 0xff
+	}
+
+	rgba := image.NewRGBA(image.Rect(0, 0, 1080, 2400))
+	copy(rgba.Pix, nrgba.Pix)
+
+	b.Run("NRGBA_1080x2400_to_576x1280", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			_ = resizeImageRGBA(nrgba, 576, 1280)
+		}
+	})
+
+	b.Run("RGBA_1080x2400_to_576x1280", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			_ = resizeImageRGBA(rgba, 576, 1280)
+		}
+	})
 }
