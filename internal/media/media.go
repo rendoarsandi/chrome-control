@@ -275,6 +275,40 @@ const FindFrameMediaElementsJS = `function(opts) {
   return Array.from(new Set(candidates));
 }`
 
+// CountFrameMediaElementsJS returns the count of matching <video>/<audio> elements in DOM/shadow order.
+const CountFrameMediaElementsJS = `function(opts) {
+  const mediaType = (opts && opts.mediaType) || 'any';
+  const selector = mediaType === 'video' ? 'video' : mediaType === 'audio' ? 'audio' : 'video, audio';
+  const roots = [document];
+  const candidates = [];
+  for (let i = 0; i < roots.length; i++) {
+    const root = roots[i];
+    candidates.push(...root.querySelectorAll(selector));
+    for (const element of root.querySelectorAll('*')) {
+      if (element.shadowRoot) roots.push(element.shadowRoot);
+    }
+  }
+  return new Set(candidates).size;
+}`
+
+// FindFrameMediaElementAtJS returns the matching <video>/<audio> element at opts.index in DOM/shadow order, or null.
+const FindFrameMediaElementAtJS = `function(opts) {
+  const mediaType = (opts && opts.mediaType) || 'any';
+  const index = opts && typeof opts.index === 'number' ? opts.index : 0;
+  const selector = mediaType === 'video' ? 'video' : mediaType === 'audio' ? 'audio' : 'video, audio';
+  const roots = [document];
+  const candidates = [];
+  for (let i = 0; i < roots.length; i++) {
+    const root = roots[i];
+    candidates.push(...root.querySelectorAll(selector));
+    for (const element of root.querySelectorAll('*')) {
+      if (element.shadowRoot) roots.push(element.shadowRoot);
+    }
+  }
+  const list = Array.from(new Set(candidates));
+  return index >= 0 && index < list.length ? list[index] : null;
+}`
+
 // InspectElementMediaJS reads metadata for a single <video>/<audio> element.
 const InspectElementMediaJS = `function() {
   const element = this;
