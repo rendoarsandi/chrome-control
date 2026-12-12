@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/rendoarsandi/chrome-control/internal/cdp"
@@ -1490,24 +1491,70 @@ func (c *BrowserController) Media(ctx context.Context, args MediaArgs) (map[stri
 		warnings := make([]map[string]any, 0)
 		optsJSON, _ := json.Marshal(map[string]any{"mediaType": mediaType})
 		expr := "(" + media.CollectFrameMediaJS + ")(" + string(optsJSON) + ")"
-		for i, f := range frames {
-			fid := fmt.Sprintf("frame_%d", i)
-			timeout := 1500 * time.Millisecond
-			if i == 0 {
-				timeout = time.Duration(c.Config.ActionTimeout) * time.Millisecond
-			}
-			fctx, cancel := context.WithTimeout(ctx, timeout)
-			raw, _, ferr := c.evalInFrame(fctx, ps, f.ID, expr, true, false, "")
-			cancel()
-			if ferr != nil {
-				if i == 0 {
-					return nil, ferr
+
+		type frameMediaInspectResult struct {
+			raw       json.RawMessage
+			err       error
+			completed bool
+		}
+		results := make([]frameMediaInspectResult, len(frames))
+		waveCtx, waveCancel := context.WithCancel(ctx)
+		defer waveCancel()
+
+		workers := minInt(len(frames), maxSnapshotFrameWorkers)
+		if workers < 1 {
+			workers = 1
+		}
+		jobs := make(chan int, len(frames))
+		for i := range frames {
+			jobs <- i
+		}
+		close(jobs)
+
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := range jobs {
+					if waveCtx.Err() != nil {
+						return
+					}
+					timeout := 1500 * time.Millisecond
+					if i == 0 {
+						timeout = time.Duration(c.Config.ActionTimeout) * time.Millisecond
+					}
+					fctx, cancel := context.WithTimeout(waveCtx, timeout)
+					raw, _, ferr := c.evalInFrame(fctx, ps, frames[i].ID, expr, true, false, "")
+					cancel()
+					results[i] = frameMediaInspectResult{raw: raw, err: ferr, completed: true}
+					if ferr != nil && i == 0 {
+						waveCancel()
+					}
 				}
-				warnings = append(warnings, map[string]any{"frame_id": fid, "error": ferr.Error()})
+			}()
+		}
+		wg.Wait()
+
+		for i := range frames {
+			fid := fmt.Sprintf("frame_%d", i)
+			res := results[i]
+			if !res.completed {
+				if cerr := ctx.Err(); cerr != nil {
+					res.err = cerr
+				} else if cerr := waveCtx.Err(); cerr != nil {
+					res.err = cerr
+				}
+			}
+			if res.err != nil {
+				if i == 0 {
+					return nil, res.err
+				}
+				warnings = append(warnings, map[string]any{"frame_id": fid, "error": res.err.Error()})
 				continue
 			}
 			var frameItems []map[string]any
-			if json.Unmarshal(raw, &frameItems) == nil {
+			if json.Unmarshal(res.raw, &frameItems) == nil {
 				for _, item := range frameItems {
 					item["index"] = len(items)
 					item["frame_id"] = fid
@@ -1587,7 +1634,10 @@ func (c *BrowserController) Media(ctx context.Context, args MediaArgs) (map[stri
 		}
 		directURL = parsed.String()
 	} else {
-		// Find matching media element by index across frames.
+		// Find matching media element by index across frames using a parallel count-then-fetch lookup.
+		if args.Index < 0 {
+			return nil, errs.New("MEDIA_NOT_FOUND", "No matching video or audio element was found on the page.", "Inspect the page with browser_snapshot or pass a direct media url.", nil)
+		}
 		frames := ps.orderedFrames()
 		if len(frames) == 0 {
 			frames = []FrameInfo{{ID: ps.mainFrameID}}
@@ -1595,30 +1645,82 @@ func (c *BrowserController) Media(ctx context.Context, args MediaArgs) (map[stri
 		if len(frames) > 25 {
 			frames = frames[:25]
 		}
-		remaining := args.Index
 		optsJSON, _ := json.Marshal(map[string]any{"mediaType": mediaType})
-		findExpr := "(" + media.FindFrameMediaElementsJS + ")(" + string(optsJSON) + ")"
-		for _, f := range frames {
-			_, listObj, ferr := c.evalInFrame(ctx, ps, f.ID, findExpr, false, false, "chrome-control-target")
-			if ferr != nil || listObj == "" {
-				continue
-			}
-			rawLen, _, lerr := c.callOnObject(ctx, ps.SessionID, listObj, `function() { return this.length; }`, nil, true, false, "")
-			var cnt int
-			if lerr == nil {
-				_ = json.Unmarshal(rawLen, &cnt)
-			}
-			if remaining < cnt {
-				_, itemObj, ierr := c.callOnObject(ctx, ps.SessionID, listObj, `function(i) { return this[i]; }`, []any{remaining}, false, false, "chrome-control-target")
-				c.releaseObject(ps.SessionID, listObj)
-				if ierr == nil && itemObj != "" {
-					elemObjID = itemObj
-					elemFrameID = f.ID
-					break
+		countExpr := "(" + media.CountFrameMediaElementsJS + ")(" + string(optsJSON) + ")"
+
+		// Phase 1: Count matching media elements per frame in parallel without creating RemoteObject handles.
+		counts := make([]int, len(frames))
+		workers := minInt(len(frames), maxSnapshotFrameWorkers)
+		if workers < 1 {
+			workers = 1
+		}
+		jobs := make(chan int, len(frames))
+		for i := range frames {
+			jobs <- i
+		}
+		close(jobs)
+
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := range jobs {
+					if ctx.Err() != nil {
+						return
+					}
+					fctx := ctx
+					var cancel context.CancelFunc
+					if i > 0 {
+						fctx, cancel = context.WithTimeout(ctx, 1500*time.Millisecond)
+					} else if c.Config.ActionTimeout > 0 {
+						fctx, cancel = context.WithTimeout(ctx, time.Duration(c.Config.ActionTimeout)*time.Millisecond)
+					}
+					rawCnt, _, ferr := c.evalInFrame(fctx, ps, frames[i].ID, countExpr, true, false, "")
+					if cancel != nil {
+						cancel()
+					}
+					if ferr != nil {
+						continue
+					}
+					var cnt int
+					if json.Unmarshal(rawCnt, &cnt) == nil && cnt > 0 {
+						counts[i] = cnt
+					}
 				}
-			} else {
-				c.releaseObject(ps.SessionID, listObj)
-				remaining -= cnt
+			}()
+		}
+		wg.Wait()
+
+		// Phase 2: Walk per-frame counts in exact orderedFrames() order and fetch only the winning element.
+		remaining := args.Index
+		targetIdx := -1
+		localOffset := 0
+		for i, cnt := range counts {
+			if remaining < cnt {
+				targetIdx = i
+				localOffset = remaining
+				break
+			}
+			remaining -= cnt
+		}
+		if targetIdx >= 0 {
+			findOptsJSON, _ := json.Marshal(map[string]any{"mediaType": mediaType, "index": localOffset})
+			findExpr := "(" + media.FindFrameMediaElementAtJS + ")(" + string(findOptsJSON) + ")"
+			fctx := ctx
+			var cancel context.CancelFunc
+			if targetIdx > 0 {
+				fctx, cancel = context.WithTimeout(ctx, 1500*time.Millisecond)
+			} else if c.Config.ActionTimeout > 0 {
+				fctx, cancel = context.WithTimeout(ctx, time.Duration(c.Config.ActionTimeout)*time.Millisecond)
+			}
+			_, itemObj, ferr := c.evalInFrame(fctx, ps, frames[targetIdx].ID, findExpr, false, false, "chrome-control-target")
+			if cancel != nil {
+				cancel()
+			}
+			if ferr == nil && itemObj != "" {
+				elemObjID = itemObj
+				elemFrameID = frames[targetIdx].ID
 			}
 		}
 		if elemObjID == "" {
