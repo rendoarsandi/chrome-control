@@ -1461,15 +1461,6 @@ func (c *BrowserController) ensureRuntimeEnabled(ctx context.Context, ps *PageSt
 	return nil
 }
 
-// EnsureRuntimeEnabled lazily enables Runtime events on the selected tab (for console_messages).
-func (c *BrowserController) EnsureRuntimeEnabled(ctx context.Context, tabID string) error {
-	ps, _, err := c.Page(ctx, tabID, false)
-	if err != nil {
-		return err
-	}
-	return c.ensureRuntimeEnabled(ctx, ps)
-}
-
 // EnsureRuntimeEnabledForPage lazily enables Runtime events on an already-resolved page without repeating Target.getTargets.
 func (c *BrowserController) EnsureRuntimeEnabledForPage(ctx context.Context, ps *PageState) error {
 	return c.ensureRuntimeEnabled(ctx, ps)
