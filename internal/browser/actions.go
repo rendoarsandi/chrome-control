@@ -31,30 +31,31 @@ type WaitCondition struct {
 
 // ActionArgs holds unified parameters for ordinary browser actions.
 type ActionArgs struct {
-	TabID        string
-	Ref          string
-	Selector     string
-	FrameID      string
-	SourceRef    string
-	TargetRef    string
-	Button       string
-	ClickCount   int
-	Modifiers    []string
-	Text         string
-	PressEnter   bool
-	Slowly       bool
-	Values       []string
-	Key          string
-	IntoView     bool
-	X            float64
-	Y            float64
-	DX           *float64
-	DY           *float64
-	Steps        int
-	URL          string
-	Milliseconds int
-	WaitFor      *WaitCondition
-	Snapshot     *bool
+	TabID             string
+	Ref               string
+	Selector          string
+	FrameID           string
+	SourceRef         string
+	TargetRef         string
+	Button            string
+	ClickCount        int
+	Modifiers         []string
+	Text              string
+	PressEnter        bool
+	Slowly            bool
+	Values            []string
+	Key               string
+	IntoView          bool
+	X                 float64
+	Y                 float64
+	DX                *float64
+	DY                *float64
+	Steps             int
+	URL               string
+	Milliseconds      int
+	WaitFor           *WaitCondition
+	Snapshot          *bool
+	IncludeScreenshot bool
 }
 
 type actionPoint struct {
@@ -560,10 +561,11 @@ func (c *BrowserController) Action(ctx context.Context, name string, args Action
 	}
 
 	res, err := c.Observe(ctx, ps, id, map[string]any{"action": name, "executed": true}, args.WaitFor, name == "wait", includeSnapshot, ObserveMeta{
-		BeforeTabIDs:    beforeTabIDs,
-		BeforeDownloads: beforeDownloads,
-		HasDownloads:    true,
-		PrevSnapshot:    prevSnapshot,
+		BeforeTabIDs:      beforeTabIDs,
+		BeforeDownloads:   beforeDownloads,
+		HasDownloads:      true,
+		PrevSnapshot:      prevSnapshot,
+		IncludeScreenshot: args.IncludeScreenshot,
 	})
 	if err != nil {
 		return nil, err
@@ -964,12 +966,38 @@ func (c *BrowserController) WaitFor(ctx context.Context, ps *PageState, cond *Wa
 	return map[string]any{"matched": true}, nil
 }
 
-// ObserveMeta carries optional pre-action context for diffs, popups, and downloads.
+// ObservedScreenshot holds a non-annotated screenshot (or error) captured concurrently inside Observe.
+type ObservedScreenshot struct {
+	Data string
+	Err  error
+}
+
+// ObservedScreenshotKey is the internal map key used by Observe to hand off a pre-captured
+// screenshot to server.observedResult. Callers must extract and remove it via TakeObservedScreenshot
+// before serializing the observation map.
+const ObservedScreenshotKey = "_observed_screenshot"
+
+// TakeObservedScreenshot extracts and removes any pre-captured screenshot from an Observe result map.
+func TakeObservedScreenshot(value map[string]any) (*ObservedScreenshot, bool) {
+	if value == nil {
+		return nil, false
+	}
+	raw, ok := value[ObservedScreenshotKey]
+	if !ok {
+		return nil, false
+	}
+	delete(value, ObservedScreenshotKey)
+	shot, ok := raw.(*ObservedScreenshot)
+	return shot, ok && shot != nil
+}
+
+// ObserveMeta carries optional pre-action context for diffs, popups, downloads, and screenshot prefetching.
 type ObserveMeta struct {
-	BeforeTabIDs    map[string]bool
-	BeforeDownloads int
-	HasDownloads    bool
-	PrevSnapshot    map[string]any
+	BeforeTabIDs      map[string]bool
+	BeforeDownloads   int
+	HasDownloads      bool
+	PrevSnapshot      map[string]any
+	IncludeScreenshot bool
 }
 
 // Observe waits (if configured), attaches popup/download/file-chooser hints, and takes a fresh snapshot with diff summary.
@@ -1006,25 +1034,64 @@ func (c *BrowserController) Observe(ctx context.Context, ps *PageState, id strin
 		}
 	}
 
-	if meta.BeforeTabIDs != nil {
-		if _, err := c.SyncPages(ctx); err == nil {
-			c.mu.Lock()
-			var opened []map[string]any
-			for _, tid := range c.tabOrder {
-				if !meta.BeforeTabIDs[tid] {
-					info := c.tabInfo[tid]
-					t := info.Title
-					if t == "" {
-						t = "(loading)"
-					}
-					opened = append(opened, map[string]any{"tab_id": tid, "url": info.URL, "title": t})
+	runSync := meta.BeforeTabIDs != nil
+	runSnap := includeSnapshot
+	runShot := meta.IncludeScreenshot && !ps.hasDialog()
+
+	var (
+		syncErr  error
+		snap     map[string]any
+		snapErr  error
+		shotData string
+		shotErr  error
+		wg       sync.WaitGroup
+	)
+	if runSync {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, syncErr = c.SyncPages(ctx)
+		}()
+	}
+	if runSnap {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			snap, snapErr = c.snapshotPage(ctx, ps, id, SnapshotOptions{TabID: id, MaxText: 2000})
+		}()
+	}
+	if runShot {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			shotData, _, shotErr = c.screenshotForPage(ctx, ps, id, ScreenshotOptions{TabID: id})
+		}()
+	}
+	wg.Wait()
+
+	if runSync && syncErr == nil {
+		c.mu.Lock()
+		var opened []map[string]any
+		for _, tid := range c.tabOrder {
+			if !meta.BeforeTabIDs[tid] {
+				info := c.tabInfo[tid]
+				t := info.Title
+				if t == "" {
+					t = "(loading)"
 				}
+				opened = append(opened, map[string]any{"tab_id": tid, "url": info.URL, "title": t})
 			}
-			c.mu.Unlock()
-			if len(opened) > 0 {
-				output["new_tabs"] = opened
-				output["new_tabs_hint"] = "A new tab opened. Call browser_select_tab with its tab_id to inspect or interact with it."
+		}
+		if _, tabStillOpen := c.tabInfo[id]; !tabStillOpen {
+			delete(c.lastSnapshotByTab, id)
+			if c.lastSnapshot != nil && c.lastSnapshot["tab_id"] == id {
+				c.lastSnapshot = nil
 			}
+		}
+		c.mu.Unlock()
+		if len(opened) > 0 {
+			output["new_tabs"] = opened
+			output["new_tabs_hint"] = "A new tab opened. Call browser_select_tab with its tab_id to inspect or interact with it."
 		}
 	}
 
@@ -1045,12 +1112,14 @@ func (c *BrowserController) Observe(ctx context.Context, ps *PageState, id strin
 		c.mu.Lock()
 		output["refs_invalidated"] = c.lastSnapshot == nil
 		c.mu.Unlock()
+		if runShot {
+			output[ObservedScreenshotKey] = &ObservedScreenshot{Data: shotData, Err: shotErr}
+		}
 		return output, nil
 	}
 
-	snap, err := c.snapshotPage(ctx, ps, id, SnapshotOptions{TabID: id, MaxText: 2000})
-	if err != nil {
-		output["observation_error"] = errs.Describe(err)
+	if snapErr != nil {
+		output["observation_error"] = errs.Describe(snapErr)
 		output["recovery"] = "Inspect the page before repeating any completed actions."
 		return output, nil
 	}
@@ -1064,6 +1133,9 @@ func (c *BrowserController) Observe(ctx context.Context, ps *PageState, id strin
 		snap = dom.ElideUnchangedFrameText(meta.PrevSnapshot, snap)
 	}
 	output["snapshot"] = snap
+	if runShot && snap["dialog"] == nil {
+		output[ObservedScreenshotKey] = &ObservedScreenshot{Data: shotData, Err: shotErr}
+	}
 	return output, nil
 }
 
@@ -1088,7 +1160,7 @@ type PlannedAction struct {
 }
 
 // Batch executes up to 10 known actions from one snapshot (or selector/wait/evaluate steps), verifying ref node identity before each step.
-func (c *BrowserController) Batch(ctx context.Context, tabID string, actions []PlannedAction, waitFor *WaitCondition, includeSnapshot bool) (map[string]any, error) {
+func (c *BrowserController) Batch(ctx context.Context, tabID string, actions []PlannedAction, waitFor *WaitCondition, includeSnapshot bool, includeScreenshot ...bool) (map[string]any, error) {
 	ps, id, err := c.Page(ctx, tabID, false)
 	if err != nil {
 		return nil, err
@@ -1461,10 +1533,12 @@ func (c *BrowserController) Batch(ctx context.Context, tabID string, actions []P
 	if stopped != nil {
 		out["stopped"] = stopped
 	}
+	prefetchShot := len(includeScreenshot) > 0 && includeScreenshot[0]
 	return c.Observe(ctx, ps, id, out, waitFor, false, includeSnapshot, ObserveMeta{
-		BeforeTabIDs:    beforeTabIDs,
-		BeforeDownloads: beforeDownloads,
-		HasDownloads:    true,
-		PrevSnapshot:    prevSnapshot,
+		BeforeTabIDs:      beforeTabIDs,
+		BeforeDownloads:   beforeDownloads,
+		HasDownloads:      true,
+		PrevSnapshot:      prevSnapshot,
+		IncludeScreenshot: prefetchShot,
 	})
 }

@@ -38,13 +38,14 @@ var uploadMimeTypes = map[string]string{
 
 // UploadOptions configures BrowserController.Upload.
 type UploadOptions struct {
-	TabID           string
-	Ref             string
-	Selector        string
-	FrameID         string
-	Paths           []string
-	WaitFor         *WaitCondition
-	IncludeSnapshot bool
+	TabID             string
+	Ref               string
+	Selector          string
+	FrameID           string
+	Paths             []string
+	WaitFor           *WaitCondition
+	IncludeSnapshot   bool
+	IncludeScreenshot bool
 }
 
 func (c *BrowserController) resolveUploadChooser(ctx context.Context, ps *PageState) (string, error) {
@@ -189,7 +190,9 @@ func (c *BrowserController) Upload(ctx context.Context, opts UploadOptions) (map
 		"action":   "upload",
 		"executed": true,
 		"files":    metaFiles,
-	}, opts.WaitFor, false, opts.IncludeSnapshot, ObserveMeta{})
+	}, opts.WaitFor, false, opts.IncludeSnapshot, ObserveMeta{
+		IncludeScreenshot: opts.IncludeScreenshot,
+	})
 }
 
 // ScreenshotOptions configures BrowserController.Screenshot.
@@ -949,12 +952,12 @@ func (c *BrowserController) Route(ctx context.Context, args RouteArgs) (map[stri
 
 // PDFArgs configures browser_pdf.
 type PDFArgs struct {
-	TabID              string
-	Path               string
-	Landscape          bool
-	PrintBackground    bool
-	Scale              float64
-	PreferCSSPageSize  bool
+	TabID             string
+	Path              string
+	Landscape         bool
+	PrintBackground   bool
+	Scale             float64
+	PreferCSSPageSize bool
 }
 
 // PDF exports the selected tab via CDP Page.printToPDF.
@@ -983,10 +986,10 @@ func (c *BrowserController) PDF(ctx context.Context, args PDFArgs) (map[string]a
 		Data string `json:"data"`
 	}
 	if err := cl.Call(pctx, ps.SessionID, "Page.printToPDF", map[string]any{
-		"landscape":           args.Landscape,
-		"printBackground":     args.PrintBackground,
-		"scale":               scale,
-		"preferCSSPageSize":   args.PreferCSSPageSize,
+		"landscape":         args.Landscape,
+		"printBackground":   args.PrintBackground,
+		"scale":             scale,
+		"preferCSSPageSize": args.PreferCSSPageSize,
 	}, &res); err != nil {
 		low := strings.ToLower(err.Error())
 		if strings.Contains(low, "printtopdf is not implemented") || strings.Contains(low, "printing is not available") {
@@ -1084,17 +1087,17 @@ func (c *BrowserController) ListOrSaveDownloads(ctx context.Context, tabID, oper
 
 // CookieArgs configures browser_cookies.
 type CookieArgs struct {
-	TabID    string
+	TabID     string
 	Operation string
-	Name     string
-	Value    *string
-	URL      string
-	Domain   string
-	Path     string
-	HTTPOnly *bool
-	Secure   *bool
-	SameSite string
-	Expires  *float64
+	Name      string
+	Value     *string
+	URL       string
+	Domain    string
+	Path      string
+	HTTPOnly  *bool
+	Secure    *bool
+	SameSite  string
+	Expires   *float64
 }
 
 // Cookies gets, sets, deletes, or clears cookies via CDP Network.* methods.
