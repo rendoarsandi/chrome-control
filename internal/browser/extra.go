@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/rendoarsandi/chrome-control/internal/cdp"
@@ -283,30 +282,16 @@ func (c *BrowserController) screenshotForPage(ctx context.Context, ps *PageState
 		ps.mu.Unlock()
 
 		unmountExpr := "(" + dom.UnmountAnnotationsJS + ")()"
-		workers := minInt(len(annotatedFrames), maxSnapshotFrameWorkers)
-		jobs := make(chan snapshotFrameEntry, len(annotatedFrames))
-		for _, entry := range annotatedFrames {
-			jobs <- entry
-		}
-		close(jobs)
-
-		var wg sync.WaitGroup
-		for w := 0; w < workers; w++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				for entry := range jobs {
-					uctx, cancel := context.WithTimeout(context.Background(), 1000*time.Millisecond)
-					if entry.ContextID <= 0 && entry.FrameID != "" && entry.FrameID != mainFrameID {
-						_, _, _ = c.evalInFrame(uctx, ps, entry.FrameID, unmountExpr, true, false, "")
-					} else {
-						_, _, _ = c.evalWithContext(uctx, ps, entry.ContextID, unmountExpr, true, false, "")
-					}
-					cancel()
-				}
-			}()
-		}
-		wg.Wait()
+		runBoundedFrameWorkers(context.Background(), len(annotatedFrames), maxSnapshotFrameWorkers, func(idx int) {
+			entry := annotatedFrames[idx]
+			uctx, cancel := context.WithTimeout(context.Background(), 1000*time.Millisecond)
+			defer cancel()
+			if entry.ContextID <= 0 && entry.FrameID != "" && entry.FrameID != mainFrameID {
+				_, _, _ = c.evalInFrame(uctx, ps, entry.FrameID, unmountExpr, true, false, "")
+			} else {
+				_, _, _ = c.evalWithContext(uctx, ps, entry.ContextID, unmountExpr, true, false, "")
+			}
+		})
 	}()
 
 	if opts.Annotate {
@@ -340,38 +325,20 @@ func (c *BrowserController) screenshotForPage(ctx context.Context, ps *PageState
 				count int
 			}
 			results := make([]mountResult, len(mountTargets))
-			workers := minInt(len(mountTargets), maxSnapshotFrameWorkers)
-			jobs := make(chan int, len(mountTargets))
-			for idx := range mountTargets {
-				jobs <- idx
-			}
-			close(jobs)
-
-			var wg sync.WaitGroup
-			for w := 0; w < workers; w++ {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					for idx := range jobs {
-						if ctx.Err() != nil {
-							return
-						}
-						entry := mountTargets[idx]
-						labelsJSON, err := json.Marshal(entry.Labels)
-						if err != nil {
-							continue
-						}
-						expr := "(" + dom.MountAnnotationsJS + ")(" + string(labelsJSON) + ")"
-						rawCnt, _, merr := c.evalWithContext(ctx, ps, entry.ContextID, expr, true, false, "")
-						if merr == nil {
-							var cnt int
-							_ = json.Unmarshal(rawCnt, &cnt)
-							results[idx] = mountResult{ok: true, count: cnt}
-						}
-					}
-				}()
-			}
-			wg.Wait()
+			runBoundedFrameWorkers(ctx, len(mountTargets), maxSnapshotFrameWorkers, func(idx int) {
+				entry := mountTargets[idx]
+				labelsJSON, err := json.Marshal(entry.Labels)
+				if err != nil {
+					return
+				}
+				expr := "(" + dom.MountAnnotationsJS + ")(" + string(labelsJSON) + ")"
+				rawCnt, _, merr := c.evalWithContext(ctx, ps, entry.ContextID, expr, true, false, "")
+				if merr == nil {
+					var cnt int
+					_ = json.Unmarshal(rawCnt, &cnt)
+					results[idx] = mountResult{ok: true, count: cnt}
+				}
+			})
 
 			annotatedFrames = make([]snapshotFrameEntry, 0, len(mountTargets))
 			for idx, res := range results {
@@ -1569,40 +1536,19 @@ func (c *BrowserController) Media(ctx context.Context, args MediaArgs) (map[stri
 		waveCtx, waveCancel := context.WithCancel(ctx)
 		defer waveCancel()
 
-		workers := minInt(len(frames), maxSnapshotFrameWorkers)
-		if workers < 1 {
-			workers = 1
-		}
-		jobs := make(chan int, len(frames))
-		for i := range frames {
-			jobs <- i
-		}
-		close(jobs)
-
-		var wg sync.WaitGroup
-		for w := 0; w < workers; w++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				for i := range jobs {
-					if waveCtx.Err() != nil {
-						return
-					}
-					timeout := 1500 * time.Millisecond
-					if i == 0 {
-						timeout = time.Duration(c.Config.ActionTimeout) * time.Millisecond
-					}
-					fctx, cancel := context.WithTimeout(waveCtx, timeout)
-					raw, _, ferr := c.evalInFrame(fctx, ps, frames[i].ID, expr, true, false, "")
-					cancel()
-					results[i] = frameMediaInspectResult{raw: raw, err: ferr, completed: true}
-					if ferr != nil && i == 0 {
-						waveCancel()
-					}
-				}
-			}()
-		}
-		wg.Wait()
+		runBoundedFrameWorkers(waveCtx, len(frames), maxSnapshotFrameWorkers, func(i int) {
+			timeout := 1500 * time.Millisecond
+			if i == 0 {
+				timeout = time.Duration(c.Config.ActionTimeout) * time.Millisecond
+			}
+			fctx, cancel := context.WithTimeout(waveCtx, timeout)
+			raw, _, ferr := c.evalInFrame(fctx, ps, frames[i].ID, expr, true, false, "")
+			cancel()
+			results[i] = frameMediaInspectResult{raw: raw, err: ferr, completed: true}
+			if ferr != nil && i == 0 {
+				waveCancel()
+			}
+		})
 
 		for i := range frames {
 			fid := fmt.Sprintf("frame_%d", i)
@@ -1718,47 +1664,26 @@ func (c *BrowserController) Media(ctx context.Context, args MediaArgs) (map[stri
 
 		// Phase 1: Count matching media elements per frame in parallel without creating RemoteObject handles.
 		counts := make([]int, len(frames))
-		workers := minInt(len(frames), maxSnapshotFrameWorkers)
-		if workers < 1 {
-			workers = 1
-		}
-		jobs := make(chan int, len(frames))
-		for i := range frames {
-			jobs <- i
-		}
-		close(jobs)
-
-		var wg sync.WaitGroup
-		for w := 0; w < workers; w++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				for i := range jobs {
-					if ctx.Err() != nil {
-						return
-					}
-					fctx := ctx
-					var cancel context.CancelFunc
-					if i > 0 {
-						fctx, cancel = context.WithTimeout(ctx, 1500*time.Millisecond)
-					} else if c.Config.ActionTimeout > 0 {
-						fctx, cancel = context.WithTimeout(ctx, time.Duration(c.Config.ActionTimeout)*time.Millisecond)
-					}
-					rawCnt, _, ferr := c.evalInFrame(fctx, ps, frames[i].ID, countExpr, true, false, "")
-					if cancel != nil {
-						cancel()
-					}
-					if ferr != nil {
-						continue
-					}
-					var cnt int
-					if json.Unmarshal(rawCnt, &cnt) == nil && cnt > 0 {
-						counts[i] = cnt
-					}
-				}
-			}()
-		}
-		wg.Wait()
+		runBoundedFrameWorkers(ctx, len(frames), maxSnapshotFrameWorkers, func(i int) {
+			fctx := ctx
+			var cancel context.CancelFunc
+			if i > 0 {
+				fctx, cancel = context.WithTimeout(ctx, 1500*time.Millisecond)
+			} else if c.Config.ActionTimeout > 0 {
+				fctx, cancel = context.WithTimeout(ctx, time.Duration(c.Config.ActionTimeout)*time.Millisecond)
+			}
+			rawCnt, _, ferr := c.evalInFrame(fctx, ps, frames[i].ID, countExpr, true, false, "")
+			if cancel != nil {
+				cancel()
+			}
+			if ferr != nil {
+				return
+			}
+			var cnt int
+			if json.Unmarshal(rawCnt, &cnt) == nil && cnt > 0 {
+				counts[i] = cnt
+			}
+		})
 
 		// Phase 2: Walk per-frame counts in exact orderedFrames() order and fetch only the winning element.
 		remaining := args.Index
