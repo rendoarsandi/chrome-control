@@ -1,8 +1,11 @@
 package android
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"image"
+	"image/png"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -181,4 +184,163 @@ func BenchmarkResizeImageRGBA(b *testing.B) {
 			_ = resizeImageRGBA(rgba, 576, 1280)
 		}
 	})
+}
+
+func makeBenchPNG(b *testing.B, w, h int) []byte {
+	b.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for i := 0; i < len(img.Pix); i += 4 {
+		img.Pix[i] = 40
+		img.Pix[i+1] = 90
+		img.Pix[i+2] = 180
+		img.Pix[i+3] = 255
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		b.Fatalf("encode bench png: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func newVisualBenchController(b *testing.B, pngBytes []byte, failDevTTY bool, adbCalls *atomic.Int64) *Controller {
+	b.Helper()
+	const (
+		simStandardRTT  = 50 * time.Millisecond
+		simDumpRTT      = 400 * time.Millisecond
+		simScreencapRTT = 300 * time.Millisecond
+	)
+	runner := func(ctx context.Context, _ string, args []string) (string, string, error) {
+		if adbCalls != nil {
+			adbCalls.Add(1)
+		}
+		joined := strings.Join(args, " ")
+		switch {
+		case strings.Contains(joined, "wm size"):
+			if err := sleepCtx(ctx, simStandardRTT); err != nil {
+				return "", "", err
+			}
+			return "Physical size: 1080x2400\n", "", nil
+		case strings.Contains(joined, "dumpsys window displays"):
+			if err := sleepCtx(ctx, simStandardRTT); err != nil {
+				return "", "", err
+			}
+			return "mCurrentFocus=Window{abc u0 com.example.chat/.MainActivity}\n", "", nil
+		default:
+			if err := sleepCtx(ctx, simStandardRTT); err != nil {
+				return "", "", err
+			}
+			return "", "", nil
+		}
+	}
+	bytesRunner := func(ctx context.Context, name string, args []string) ([]byte, string, error) {
+		if adbCalls != nil {
+			adbCalls.Add(1)
+		}
+		joined := strings.Join(args, " ")
+		switch {
+		case strings.Contains(joined, "uiautomator dump /dev/tty"):
+			if failDevTTY {
+				if err := sleepCtx(ctx, simStandardRTT); err != nil {
+					return nil, "", err
+				}
+				return nil, "ERROR: /dev/tty unsupported", errors.New("exit status 1")
+			}
+			if err := sleepCtx(ctx, simDumpRTT); err != nil {
+				return nil, "", err
+			}
+			return []byte(sampleHierarchyXML), "", nil
+		case strings.Contains(joined, "uiautomator dump "+dumpTmpPath):
+			if err := sleepCtx(ctx, simDumpRTT); err != nil {
+				return nil, "", err
+			}
+			return []byte(sampleHierarchyXML), "", nil
+		case strings.Contains(joined, "screencap -p"):
+			if err := sleepCtx(ctx, simScreencapRTT); err != nil {
+				return nil, "", err
+			}
+			return pngBytes, "", nil
+		default:
+			out, stderr, err := runner(ctx, name, args)
+			return []byte(out), stderr, err
+		}
+	}
+	cfg, _ := config.ReadConfig(func(string) (string, bool) { return "", false })
+	ctrl := NewController(cfg, Options{ADBRunner: runner, ADBBytesRunner: bytesRunner})
+	ctrl.mu.Lock()
+	ctrl.serial = "SERIAL123"
+	ctrl.screenW = 1080
+	ctrl.screenH = 2400
+	ctrl.mu.Unlock()
+	return ctrl
+}
+
+func BenchmarkControllerScreenshotAnnotatedAfterClearRefs(b *testing.B) {
+	ctx := context.Background()
+	pngBytes := makeBenchPNG(b, 540, 1200)
+	var totalCalls atomic.Int64
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		ctrl := newVisualBenchController(b, pngBytes, false, &totalCalls)
+		ctrl.ClearRefs()
+		if _, _, err := ctrl.Screenshot(ctx, ScreenshotOptions{Annotate: true}); err != nil {
+			b.Fatalf("Screenshot failed: %v", err)
+		}
+	}
+	b.StopTimer()
+	b.ReportMetric(float64(totalCalls.Load())/float64(b.N), "adb-calls/op")
+}
+
+func BenchmarkControllerSnapshotWithScreenshot(b *testing.B) {
+	ctx := context.Background()
+	pngBytes := makeBenchPNG(b, 540, 1200)
+	var totalCalls atomic.Int64
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		ctrl := newVisualBenchController(b, pngBytes, false, &totalCalls)
+		if _, cap, err := ctrl.SnapshotWithScreenshot(ctx, SnapshotOptions{}, ScreenshotOptions{Annotate: true}); err != nil || cap.Err != nil {
+			b.Fatalf("SnapshotWithScreenshot failed: err=%v capErr=%v", err, cap.Err)
+		}
+	}
+	b.StopTimer()
+	b.ReportMetric(float64(totalCalls.Load())/float64(b.N), "adb-calls/op")
+}
+
+func BenchmarkControllerTapSnapshotAndScreenshot(b *testing.B) {
+	ctx := context.Background()
+	pngBytes := makeBenchPNG(b, 540, 1200)
+	var totalCalls atomic.Int64
+	x, y := 100, 200
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		ctrl := newVisualBenchController(b, pngBytes, false, &totalCalls)
+		res, err := ctrl.Tap(ctx, TapOptions{
+			X:                  &x,
+			Y:                  &y,
+			IncludeSnapshot:    true,
+			IncludeScreenshot:  true,
+			AnnotateScreenshot: true,
+		})
+		if err != nil {
+			b.Fatalf("Tap failed: %v", err)
+		}
+		if cap, ok := ExtractObservedScreenshot(res); !ok || cap.Err != nil {
+			b.Fatalf("expected screenshot capture: ok=%v err=%v", ok, cap.Err)
+		}
+	}
+	b.StopTimer()
+	b.ReportMetric(float64(totalCalls.Load())/float64(b.N), "adb-calls/op")
+}
+
+func BenchmarkControllerDumpUIXMLFallback(b *testing.B) {
+	ctx := context.Background()
+	var totalCalls atomic.Int64
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		ctrl := newVisualBenchController(b, nil, true, &totalCalls)
+		if _, err := ctrl.dumpUIXML(ctx, "SERIAL123"); err != nil {
+			b.Fatalf("dumpUIXML fallback failed: %v", err)
+		}
+	}
+	b.StopTimer()
+	b.ReportMetric(float64(totalCalls.Load())/float64(b.N), "adb-calls/op")
 }

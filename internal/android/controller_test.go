@@ -375,7 +375,7 @@ func TestControllerActionsAndBatch(t *testing.T) {
 		t.Fatalf("Screenshot failed: err=%v meta=%+v", err, meta)
 	}
 
-	// 6. Fallback when /dev/tty fails
+	// 6. Fallback when /dev/tty fails (single compound shell command)
 	ctrl2 := NewController(cfg, Options{ADBRunner: func(_ context.Context, _ string, args []string) (string, string, error) {
 		joined := strings.Join(args, " ")
 		switch {
@@ -383,9 +383,9 @@ func TestControllerActionsAndBatch(t *testing.T) {
 			return "List of devices attached\nSERIAL123\tdevice\n", "", nil
 		case strings.Contains(joined, "uiautomator dump /dev/tty"):
 			return "", "ERROR: could not get idle state", errors.New("exit status 1")
-		case strings.Contains(joined, "uiautomator dump "+dumpTmpPath):
-			return "UI hierchary dumped to: " + dumpTmpPath, "", nil
-		case strings.Contains(joined, "cat "+dumpTmpPath):
+		case strings.Contains(joined, "uiautomator dump "+dumpTmpPath) &&
+			strings.Contains(joined, "cat "+dumpTmpPath) &&
+			strings.Contains(joined, "rm -f "+dumpTmpPath):
 			return sampleHierarchyXML, "", nil
 		default:
 			return "", "", nil
@@ -855,4 +855,483 @@ func TestTypeBatchedShellExecutionAndChunking(t *testing.T) {
 			t.Fatalf("expected ADB_ACTION_FAILED, got %v", err)
 		}
 	})
+}
+
+func TestScreenshotAnnotatedOverlapsSnapshotAndScreencap(t *testing.T) {
+	cfg, _ := config.ReadConfig(func(string) (string, bool) { return "", false })
+	ctx := context.Background()
+	pngData := makeTestPNG(t, 540, 1200, color.RGBA{R: 50, G: 100, B: 180, A: 255})
+
+	// 1. Barrier + timing regression: after ClearRefs, Screenshot(Annotate: true) must run dump and screencap in parallel.
+	t.Run("parallel_overlap_and_metadata", func(t *testing.T) {
+		var arrived atomic.Int32
+		bothStarted := make(chan struct{})
+
+		runner := func(ctx context.Context, _ string, args []string) (string, string, error) {
+			joined := strings.Join(args, " ")
+			switch {
+			case joined == "devices":
+				return "List of devices attached\nSERIAL123\tdevice\n", "", nil
+			case strings.Contains(joined, "wm size"):
+				return "Physical size: 1080x2400\n", "", nil
+			case strings.Contains(joined, "dumpsys window displays"):
+				return "mCurrentFocus=Window{abc u0 com.example.chat/.MainActivity}\n", "", nil
+			default:
+				return "", "", nil
+			}
+		}
+		bytesRunner := func(ctx context.Context, name string, args []string) ([]byte, string, error) {
+			joined := strings.Join(args, " ")
+			if strings.Contains(joined, "uiautomator dump /dev/tty") {
+				if arrived.Add(1) == 2 {
+					close(bothStarted)
+				}
+				select {
+				case <-bothStarted:
+				case <-time.After(1500 * time.Millisecond):
+					return nil, "timed out waiting for screencap to start concurrently", errors.New("not concurrent")
+				case <-ctx.Done():
+					return nil, "", ctx.Err()
+				}
+				if err := sleepCtx(ctx, 250*time.Millisecond); err != nil {
+					return nil, "", err
+				}
+				return []byte(sampleHierarchyXML), "", nil
+			}
+			if strings.Contains(joined, "screencap -p") {
+				if arrived.Add(1) == 2 {
+					close(bothStarted)
+				}
+				select {
+				case <-bothStarted:
+				case <-time.After(1500 * time.Millisecond):
+					return nil, "timed out waiting for uiautomator dump to start concurrently", errors.New("not concurrent")
+				case <-ctx.Done():
+					return nil, "", ctx.Err()
+				}
+				if err := sleepCtx(ctx, 200*time.Millisecond); err != nil {
+					return nil, "", err
+				}
+				return pngData, "", nil
+			}
+			out, stderr, err := runner(ctx, name, args)
+			return []byte(out), stderr, err
+		}
+
+		ctrl := NewController(cfg, Options{ADBRunner: runner, ADBBytesRunner: bytesRunner})
+		ctrl.ClearRefs()
+		start := time.Now()
+		b64, meta, err := ctrl.Screenshot(ctx, ScreenshotOptions{MaxDim: 600, Annotate: true})
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("Screenshot failed: %v", err)
+		}
+		// Sequential would take >= 450ms plus image processing; barrier already proves overlap.
+		_ = elapsed
+		if b64 == "" || meta["annotated"] != true || meta["annotated_count"].(int) < 3 ||
+			meta["snapshot_id"] != "asnap_1" || meta["android_serial"] != "SERIAL123" {
+			t.Fatalf("unexpected screenshot metadata: %+v", meta)
+		}
+	})
+
+	// 2. Screencap failure cancels in-flight snapshot child context and waits for goroutines to exit.
+	t.Run("screencap_failure_cancels_snapshot", func(t *testing.T) {
+		var activeSnap atomic.Int32
+		var snapCanceled atomic.Int32
+
+		runner := func(ctx context.Context, _ string, args []string) (string, string, error) {
+			joined := strings.Join(args, " ")
+			if joined == "devices" {
+				return "List of devices attached\nSERIAL123\tdevice\n", "", nil
+			}
+			<-ctx.Done()
+			return "", "", ctx.Err()
+		}
+		bytesRunner := func(ctx context.Context, name string, args []string) ([]byte, string, error) {
+			joined := strings.Join(args, " ")
+			if strings.Contains(joined, "uiautomator dump") {
+				activeSnap.Add(1)
+				defer activeSnap.Add(-1)
+				<-ctx.Done()
+				snapCanceled.Add(1)
+				return nil, "", ctx.Err()
+			}
+			if strings.Contains(joined, "screencap -p") {
+				time.Sleep(25 * time.Millisecond)
+				return nil, "screencap failed", errors.New("exit status 1")
+			}
+			out, stderr, err := runner(ctx, name, args)
+			return []byte(out), stderr, err
+		}
+
+		ctrl := NewController(cfg, Options{ADBRunner: runner, ADBBytesRunner: bytesRunner})
+		ctrl.ClearRefs()
+		_, _, err := ctrl.Screenshot(ctx, ScreenshotOptions{Annotate: true})
+		var toolErr *errs.ControlError
+		if !errors.As(err, &toolErr) || toolErr.Code != "SCREENSHOT_FAILED" {
+			t.Fatalf("expected SCREENSHOT_FAILED, got %v", err)
+		}
+		if got := activeSnap.Load(); got != 0 {
+			t.Fatalf("expected 0 active snapshot goroutines after return, got %d", got)
+		}
+		if got := snapCanceled.Load(); got != 1 {
+			t.Fatalf("expected in-flight snapshot dump to observe cancellation, got %d", got)
+		}
+	})
+
+	// 3. Snapshot failure while screencap succeeds preserves resilience (empty elements, no snapshot_id).
+	t.Run("snapshot_failure_resilience", func(t *testing.T) {
+		runner := func(_ context.Context, _ string, args []string) (string, string, error) {
+			if strings.Join(args, " ") == "devices" {
+				return "List of devices attached\nSERIAL123\tdevice\n", "", nil
+			}
+			return "", "", nil
+		}
+		bytesRunner := func(ctx context.Context, name string, args []string) ([]byte, string, error) {
+			joined := strings.Join(args, " ")
+			if strings.Contains(joined, "uiautomator dump") {
+				return nil, "ERROR: could not get idle state", errors.New("exit status 1")
+			}
+			if strings.Contains(joined, "screencap -p") {
+				return pngData, "", nil
+			}
+			out, stderr, err := runner(ctx, name, args)
+			return []byte(out), stderr, err
+		}
+
+		ctrl := NewController(cfg, Options{ADBRunner: runner, ADBBytesRunner: bytesRunner})
+		ctrl.ClearRefs()
+		b64, meta, err := ctrl.Screenshot(ctx, ScreenshotOptions{MaxDim: 600, Annotate: true})
+		if err != nil {
+			t.Fatalf("expected Screenshot to succeed despite Snapshot failure, got %v", err)
+		}
+		if b64 == "" || meta["annotated"] != true || meta["annotated_count"] != 0 {
+			t.Fatalf("unexpected screenshot meta on snapshot failure: %+v", meta)
+		}
+		if _, hasSnapID := meta["snapshot_id"]; hasSnapID {
+			t.Fatalf("expected snapshot_id to be omitted when Snapshot failed, got %+v", meta)
+		}
+	})
+}
+
+func TestSnapshotWithScreenshotOverlapAndErrors(t *testing.T) {
+	cfg, _ := config.ReadConfig(func(string) (string, bool) { return "", false })
+	ctx := context.Background()
+	pngData := makeTestPNG(t, 540, 1200, color.RGBA{R: 60, G: 110, B: 190, A: 255})
+
+	// 1. Concurrent overlap produces snapshot + annotated JPEG with matching snapshot_id.
+	t.Run("concurrent_success", func(t *testing.T) {
+		var arrived atomic.Int32
+		bothStarted := make(chan struct{})
+		runner := func(_ context.Context, _ string, args []string) (string, string, error) {
+			joined := strings.Join(args, " ")
+			switch {
+			case joined == "devices":
+				return "List of devices attached\nSERIAL123\tdevice\n", "", nil
+			case strings.Contains(joined, "wm size"):
+				return "Physical size: 1080x2400\n", "", nil
+			case strings.Contains(joined, "dumpsys window displays"):
+				return "mCurrentFocus=Window{abc u0 com.example.chat/.MainActivity}\n", "", nil
+			default:
+				return "", "", nil
+			}
+		}
+		bytesRunner := func(ctx context.Context, name string, args []string) ([]byte, string, error) {
+			joined := strings.Join(args, " ")
+			if strings.Contains(joined, "uiautomator dump /dev/tty") || strings.Contains(joined, "screencap -p") {
+				if arrived.Add(1) == 2 {
+					close(bothStarted)
+				}
+				select {
+				case <-bothStarted:
+				case <-time.After(1500 * time.Millisecond):
+					return nil, "not concurrent", errors.New("not concurrent")
+				case <-ctx.Done():
+					return nil, "", ctx.Err()
+				}
+			}
+			if strings.Contains(joined, "uiautomator dump /dev/tty") {
+				return []byte(sampleHierarchyXML), "", nil
+			}
+			if strings.Contains(joined, "screencap -p") {
+				return pngData, "", nil
+			}
+			out, stderr, err := runner(ctx, name, args)
+			return []byte(out), stderr, err
+		}
+
+		ctrl := NewController(cfg, Options{ADBRunner: runner, ADBBytesRunner: bytesRunner})
+		snap, cap, err := ctrl.SnapshotWithScreenshot(ctx, SnapshotOptions{}, ScreenshotOptions{Annotate: true})
+		if err != nil {
+			t.Fatalf("SnapshotWithScreenshot error: %v", err)
+		}
+		if cap.Err != nil || cap.Data == "" {
+			t.Fatalf("expected valid screenshot capture, got %+v", cap)
+		}
+		if snap["snapshot_id"] != cap.Meta["snapshot_id"] || cap.Meta["annotated_count"].(int) < 3 {
+			t.Fatalf("expected matching snapshot_id and annotations: snap=%+v meta=%+v", snap, cap.Meta)
+		}
+	})
+
+	// 2. Snapshot failure cancels in-flight screencap and returns snapshot error directly.
+	t.Run("snapshot_failure_cancels_screencap", func(t *testing.T) {
+		var activeCap atomic.Int32
+		var capCanceled atomic.Int32
+		runner := func(_ context.Context, _ string, args []string) (string, string, error) {
+			if strings.Join(args, " ") == "devices" {
+				return "List of devices attached\nSERIAL123\tdevice\n", "", nil
+			}
+			return "", "", nil
+		}
+		bytesRunner := func(ctx context.Context, name string, args []string) ([]byte, string, error) {
+			joined := strings.Join(args, " ")
+			if strings.Contains(joined, "uiautomator dump") {
+				time.Sleep(20 * time.Millisecond)
+				return nil, "ERROR: dump failed", errors.New("exit status 1")
+			}
+			if strings.Contains(joined, "screencap -p") {
+				activeCap.Add(1)
+				defer activeCap.Add(-1)
+				<-ctx.Done()
+				capCanceled.Add(1)
+				return nil, "", ctx.Err()
+			}
+			out, stderr, err := runner(ctx, name, args)
+			return []byte(out), stderr, err
+		}
+
+		ctrl := NewController(cfg, Options{ADBRunner: runner, ADBBytesRunner: bytesRunner})
+		_, _, err := ctrl.SnapshotWithScreenshot(ctx, SnapshotOptions{}, ScreenshotOptions{Annotate: true})
+		var toolErr *errs.ControlError
+		if !errors.As(err, &toolErr) || toolErr.Code != "UI_DUMP_FAILED" {
+			t.Fatalf("expected UI_DUMP_FAILED, got %v", err)
+		}
+		if got := activeCap.Load(); got != 0 {
+			t.Fatalf("expected 0 leaked screencap goroutines, got %d", got)
+		}
+		if got := capCanceled.Load(); got != 1 {
+			t.Fatalf("expected screencap to observe cancellation, got %d", got)
+		}
+	})
+
+	// 3. Screencap failure returns snapshot with ScreenshotCapture.Err populated.
+	t.Run("screencap_failure_preserves_snapshot", func(t *testing.T) {
+		runner := func(_ context.Context, _ string, args []string) (string, string, error) {
+			if strings.Join(args, " ") == "devices" {
+				return "List of devices attached\nSERIAL123\tdevice\n", "", nil
+			}
+			return "", "", nil
+		}
+		bytesRunner := func(ctx context.Context, name string, args []string) ([]byte, string, error) {
+			joined := strings.Join(args, " ")
+			if strings.Contains(joined, "uiautomator dump /dev/tty") {
+				return []byte(sampleHierarchyXML), "", nil
+			}
+			if strings.Contains(joined, "screencap -p") {
+				return nil, "device offline", errors.New("exit status 1")
+			}
+			out, stderr, err := runner(ctx, name, args)
+			return []byte(out), stderr, err
+		}
+
+		ctrl := NewController(cfg, Options{ADBRunner: runner, ADBBytesRunner: bytesRunner})
+		snap, cap, err := ctrl.SnapshotWithScreenshot(ctx, SnapshotOptions{}, ScreenshotOptions{Annotate: true})
+		if err != nil {
+			t.Fatalf("expected SnapshotWithScreenshot to return snapshot on screencap failure, got err=%v", err)
+		}
+		if snap["element_count"].(int) != 5 {
+			t.Fatalf("expected populated snapshot, got %+v", snap)
+		}
+		var toolErr *errs.ControlError
+		if !errors.As(cap.Err, &toolErr) || toolErr.Code != "SCREENSHOT_FAILED" {
+			t.Fatalf("expected SCREENSHOT_FAILED in cap.Err, got %v", cap.Err)
+		}
+	})
+}
+
+func TestDumpUIXMLFallbackSingleCommandAndShellExecution(t *testing.T) {
+	cfg, _ := config.ReadConfig(func(string) (string, bool) { return "", false })
+	ctx := context.Background()
+
+	// 1. Single compound fallback call via ADBBytesRunner (not ADBRunner).
+	t.Run("single_bytes_runner_fallback", func(t *testing.T) {
+		var fallbackCmd string
+		var bytesCalls, textFallbackCalls atomic.Int32
+
+		runner := func(_ context.Context, _ string, args []string) (string, string, error) {
+			joined := strings.Join(args, " ")
+			if joined == "devices" {
+				return "List of devices attached\nSERIAL123\tdevice\n", "", nil
+			}
+			if strings.Contains(joined, dumpTmpPath) {
+				textFallbackCalls.Add(1)
+			}
+			return "", "", nil
+		}
+		bytesRunner := func(_ context.Context, _ string, args []string) ([]byte, string, error) {
+			bytesCalls.Add(1)
+			joined := strings.Join(args, " ")
+			if strings.Contains(joined, "uiautomator dump /dev/tty") {
+				return nil, "ERROR: /dev/tty unsupported", errors.New("exit status 1")
+			}
+			if len(args) >= 4 && args[2] == "shell" {
+				fallbackCmd = args[3]
+			}
+			return []byte(sampleHierarchyXML), "", nil
+		}
+
+		ctrl := NewController(cfg, Options{ADBRunner: runner, ADBBytesRunner: bytesRunner})
+		xml, err := ctrl.dumpUIXML(ctx, "SERIAL123")
+		if err != nil {
+			t.Fatalf("dumpUIXML fallback failed: %v", err)
+		}
+		if !strings.Contains(xml, "</hierarchy>") {
+			t.Fatalf("expected valid XML, got %q", xml)
+		}
+		if got := bytesCalls.Load(); got != 2 {
+			t.Fatalf("expected exactly 2 ADBBytesRunner calls (/dev/tty + 1 fallback), got %d", got)
+		}
+		if got := textFallbackCalls.Load(); got != 0 {
+			t.Fatalf("expected 0 ADBRunner calls for fallback path, got %d", got)
+		}
+
+		// Execute the generated fallback command in /bin/sh with a stub uiautomator to verify cleanup and exit codes.
+		if shPath, err := exec.LookPath("sh"); err == nil {
+			tmpFile := t.TempDir() + "/chrome_control_ui.xml"
+			script := strings.ReplaceAll(fallbackCmd, dumpTmpPath, tmpFile)
+
+			// Success path: writes XML, streams XML to stdout, removes tmpFile.
+			okHarness := `uiautomator() {
+  printf '%s' '<hierarchy rotation="0"><node text="OK" bounds="[0,0][10,10]"/></hierarchy>' > "$2"
+  echo "UI hierchary dumped to: $2"
+}
+` + script
+			out, err := exec.Command(shPath, "-c", okHarness).CombinedOutput()
+			if err != nil {
+				t.Fatalf("sh fallback success harness failed: %v\noutput: %s", err, string(out))
+			}
+			if !strings.Contains(string(out), "</hierarchy>") {
+				t.Fatalf("expected XML on stdout, got: %s", string(out))
+			}
+			if strings.Contains(string(out), "UI hierchary dumped") {
+				t.Fatalf("expected dump preamble suppressed from stdout, got: %s", string(out))
+			}
+			if _, statErr := exec.Command(shPath, "-c", "test ! -e "+tmpFile).CombinedOutput(); statErr != nil {
+				t.Fatalf("expected temp file %s to be removed after success", tmpFile)
+			}
+
+			// Failure path: dump writes partial file, prints stderr, exits 1 -> script exits 1 and still removes tmpFile.
+			failHarness := `uiautomator() {
+  printf 'partial' > "$2"
+  echo "ERROR: could not get idle state" >&2
+  return 1
+}
+` + script
+			cmd := exec.Command(shPath, "-c", failHarness)
+			var stdoutBuf, stderrBuf bytes.Buffer
+			cmd.Stdout = &stdoutBuf
+			cmd.Stderr = &stderrBuf
+			if err := cmd.Run(); err == nil {
+				t.Fatalf("expected non-zero exit when uiautomator fails")
+			}
+			if !strings.Contains(stderrBuf.String(), "ERROR: could not get idle state") {
+				t.Fatalf("expected stderr preserved, got %q", stderrBuf.String())
+			}
+			if _, statErr := exec.Command(shPath, "-c", "test ! -e "+tmpFile).CombinedOutput(); statErr != nil {
+				t.Fatalf("expected temp file %s to be removed after failure", tmpFile)
+			}
+		}
+	})
+
+	// 2. Fallback error preserves UI_DUMP_FAILED and stderr diagnostics.
+	t.Run("fallback_failure_and_incomplete_xml", func(t *testing.T) {
+		bytesRunnerFail := func(_ context.Context, _ string, args []string) ([]byte, string, error) {
+			joined := strings.Join(args, " ")
+			if strings.Contains(joined, "/dev/tty") {
+				return nil, "tty failed", errors.New("exit status 1")
+			}
+			return nil, "ERROR: null root node returned", errors.New("exit status 1")
+		}
+		ctrl := NewController(cfg, Options{ADBBytesRunner: bytesRunnerFail})
+		_, err := ctrl.dumpUIXML(ctx, "SERIAL123")
+		var toolErr *errs.ControlError
+		if !errors.As(err, &toolErr) || toolErr.Code != "UI_DUMP_FAILED" || !strings.Contains(toolErr.Message, "null root node") {
+			t.Fatalf("expected UI_DUMP_FAILED with stderr detail, got %v", err)
+		}
+
+		bytesRunnerTrunc := func(_ context.Context, _ string, args []string) ([]byte, string, error) {
+			joined := strings.Join(args, " ")
+			if strings.Contains(joined, "/dev/tty") {
+				return nil, "tty failed", errors.New("exit status 1")
+			}
+			return []byte("<hierarchy><node/>"), "", nil
+		}
+		ctrl2 := NewController(cfg, Options{ADBBytesRunner: bytesRunnerTrunc})
+		_, err = ctrl2.dumpUIXML(ctx, "SERIAL123")
+		if !errors.As(err, &toolErr) || toolErr.Code != "UI_DUMP_FAILED" {
+			t.Fatalf("expected UI_DUMP_FAILED on incomplete XML, got %v", err)
+		}
+	})
+}
+
+func TestObserveAfterActionWaitForCompletesBeforeScreencap(t *testing.T) {
+	cfg, _ := config.ReadConfig(func(string) (string, bool) { return "", false })
+	ctx := context.Background()
+	pngData := makeTestPNG(t, 540, 1200, color.RGBA{R: 30, G: 80, B: 160, A: 255})
+
+	var dumpCount atomic.Int32
+	var screencapSawPremature atomic.Bool
+
+	runner := func(_ context.Context, _ string, args []string) (string, string, error) {
+		joined := strings.Join(args, " ")
+		switch {
+		case joined == "devices":
+			return "List of devices attached\nSERIAL123\tdevice\n", "", nil
+		case strings.Contains(joined, "wm size"):
+			return "Physical size: 1080x2400\n", "", nil
+		case strings.Contains(joined, "dumpsys window displays"):
+			return "mCurrentFocus=Window{abc u0 com.example.chat/.MainActivity}\n", "", nil
+		default:
+			return "", "", nil
+		}
+	}
+	bytesRunner := func(ctx context.Context, name string, args []string) ([]byte, string, error) {
+		joined := strings.Join(args, " ")
+		if strings.Contains(joined, "uiautomator dump /dev/tty") {
+			if dumpCount.Add(1) < 2 {
+				// First poll does NOT contain "Send" yet.
+				return []byte(`<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><hierarchy rotation="0"><node text="Loading" bounds="[0,0][100,100]" /></hierarchy>`), "", nil
+			}
+			return []byte(sampleHierarchyXML), "", nil
+		}
+		if strings.Contains(joined, "screencap -p") {
+			if dumpCount.Load() < 2 {
+				screencapSawPremature.Store(true)
+			}
+			return pngData, "", nil
+		}
+		out, stderr, err := runner(ctx, name, args)
+		return []byte(out), stderr, err
+	}
+
+	ctrl := NewController(cfg, Options{ADBRunner: runner, ADBBytesRunner: bytesRunner})
+	x, y := 100, 200
+	res, err := ctrl.Tap(ctx, TapOptions{
+		X:                  &x,
+		Y:                  &y,
+		WaitFor:            &WaitOptions{Text: "Send", TimeoutMS: 3000},
+		IncludeSnapshot:    true,
+		IncludeScreenshot:  true,
+		AnnotateScreenshot: true,
+	})
+	if err != nil {
+		t.Fatalf("Tap with wait_for failed: %v", err)
+	}
+	if screencapSawPremature.Load() {
+		t.Fatalf("screencap -p started before wait_for condition was met")
+	}
+	cap, ok := ExtractObservedScreenshot(res)
+	if !ok || cap.Err != nil || cap.Data == "" {
+		t.Fatalf("expected attached screenshot capture after wait_for, got ok=%v cap=%+v", ok, cap)
+	}
 }

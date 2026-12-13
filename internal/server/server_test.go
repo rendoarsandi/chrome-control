@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"image"
 	"image/color"
 	"image/png"
@@ -14,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1740,6 +1742,167 @@ func TestDirectMCPCallsEmitTextContentBeforeImages(t *testing.T) {
 	}
 	if resErrShot.StructuredContent["screenshot_error"] == nil || !strings.Contains(resErrShot.Content[0].Text, `"screenshot_error"`) {
 		t.Fatalf("expected screenshot_error in both StructuredContent and Content[0].Text, got %s", resErrShot.Content[0].Text)
+	}
+}
+
+func TestAndroidMCPToolsOverlappedScreenshotAndErrors(t *testing.T) {
+	img := image.NewRGBA(image.Rect(0, 0, 200, 400))
+	for y := 0; y < 400; y++ {
+		for x := 0; x < 200; x++ {
+			img.SetRGBA(x, y, color.RGBA{R: 25, G: 75, B: 140, A: 255})
+		}
+	}
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, img); err != nil {
+		t.Fatal(err)
+	}
+	pngBytes := pngBuf.Bytes()
+
+	sampleXML := `<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy rotation="0">
+  <node index="0" text="Wi-Fi" resource-id="com.android.settings:id/wifi_row" class="android.widget.Button" package="com.android.settings" content-desc="" clickable="true" enabled="true" focusable="true" focused="false" scrollable="false" long-clickable="false" checkable="false" checked="false" password="false" selected="false" bounds="[40,300][1040,460]" />
+</hierarchy>`
+
+	var (
+		mu              sync.Mutex
+		barrierEnabled  bool
+		arrived         atomic.Int32
+		bothStarted     chan struct{}
+		failDump        bool
+		failScreencap   bool
+	)
+	resetBarrier := func(enable bool) {
+		mu.Lock()
+		barrierEnabled = enable
+		arrived.Store(0)
+		bothStarted = make(chan struct{})
+		mu.Unlock()
+	}
+
+	runner := func(_ context.Context, _ string, args []string) (string, string, error) {
+		line := strings.Join(args, " ")
+		switch {
+		case line == "devices":
+			return "List of devices attached\nPHONE_99\tdevice\n", "", nil
+		case strings.Contains(line, "wm size"):
+			return "Physical size: 1080x2400\n", "", nil
+		case strings.Contains(line, "dumpsys window displays"):
+			return "mCurrentFocus=Window{1 u0 com.android.settings/.Settings}\n", "", nil
+		case strings.Contains(line, "monkey -p com.example.notes"):
+			return "Events injected: 1\n", "", nil
+		default:
+			return "", "", nil
+		}
+	}
+	bytesRunner := func(ctx context.Context, name string, args []string) ([]byte, string, error) {
+		line := strings.Join(args, " ")
+		isDump := strings.Contains(line, "uiautomator dump")
+		isCap := strings.Contains(line, "screencap -p")
+		if isDump || isCap {
+			mu.Lock()
+			useBarrier := barrierEnabled
+			ch := bothStarted
+			fd := failDump
+			fc := failScreencap
+			mu.Unlock()
+
+			if useBarrier {
+				if arrived.Add(1) == 2 {
+					close(ch)
+				}
+				select {
+				case <-ch:
+				case <-time.After(1500 * time.Millisecond):
+					return nil, "timed out waiting for concurrent dump+screencap", errors.New("not concurrent")
+				case <-ctx.Done():
+					return nil, "", ctx.Err()
+				}
+			}
+			if isDump {
+				if fd {
+					return nil, "ERROR: dump failed", errors.New("exit status 1")
+				}
+				return []byte(sampleXML), "", nil
+			}
+			if fc {
+				return nil, "ERROR: screencap failed", errors.New("exit status 1")
+			}
+			return pngBytes, "", nil
+		}
+		out, stderr, err := runner(ctx, name, args)
+		return []byte(out), stderr, err
+	}
+
+	cfg, err := config.ReadConfig(func(k string) (string, bool) {
+		switch k {
+		case "CHROME_CDP_URL":
+			return "http://127.0.0.1:1", true
+		case "CHROME_AUTO_ADB":
+			return "0", true
+		default:
+			return "", false
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	app := NewApp(cfg, Options{ADBRunner: runner, ADBBytesRunner: bytesRunner})
+	defer app.Close()
+	ctx := context.Background()
+
+	// All 8 Android MCP tools with include_screenshot: true must overlap dump and screencap (proven by barrier).
+	cases := []struct {
+		tool string
+		args map[string]any
+	}{
+		{"app_snapshot", map[string]any{"include_screenshot": true, "annotate_screenshot": true}},
+		{"app_tap", map[string]any{"x": 100, "y": 200, "snapshot": true, "include_screenshot": true, "annotate_screenshot": true}},
+		{"app_swipe", map[string]any{"direction": "up", "snapshot": true, "include_screenshot": true, "annotate_screenshot": true}},
+		{"app_type", map[string]any{"text": "hi", "snapshot": true, "include_screenshot": true, "annotate_screenshot": true}},
+		{"app_key", map[string]any{"key": "home", "snapshot": true, "include_screenshot": true, "annotate_screenshot": true}},
+		{"app_manage", map[string]any{"operation": "launch", "package": "com.example.notes", "snapshot": true, "include_screenshot": true, "annotate_screenshot": true}},
+		{"app_wait", map[string]any{"package": "com.android.settings", "timeout_ms": 2000, "include_screenshot": true, "annotate_screenshot": true}},
+		{"app_batch", map[string]any{"actions": []any{map[string]any{"action": "key", "key": "back"}}, "snapshot": true, "include_screenshot": true, "annotate_screenshot": true}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.tool+"_overlapped", func(t *testing.T) {
+			resetBarrier(true)
+			res, found := app.MCP.CallTool(ctx, tc.tool, tc.args)
+			if !found || res.IsError {
+				t.Fatalf("%s failed: found=%v isError=%v structured=%#v", tc.tool, found, res.IsError, res.StructuredContent)
+			}
+			if len(res.Content) != 2 || res.Content[0].Type != "text" || res.Content[1].Type != "image" {
+				t.Fatalf("%s expected text+image content, got %#v", tc.tool, res.Content)
+			}
+			if _, leaked := res.StructuredContent["_observed_screenshot"]; leaked {
+				t.Fatalf("%s leaked internal _observed_screenshot key", tc.tool)
+			}
+		})
+	}
+
+	// Snapshot failure in app_snapshot returns snapshot error directly.
+	resetBarrier(false)
+	mu.Lock()
+	failDump = true
+	failScreencap = false
+	mu.Unlock()
+	resSnapErr, found := app.MCP.CallTool(ctx, "app_snapshot", map[string]any{"include_screenshot": true})
+	if !found || !resSnapErr.IsError {
+		t.Fatalf("expected app_snapshot to return error when Snapshot fails, got %#v", resSnapErr)
+	}
+
+	// Screencap failure in app_tap returns snapshot with screenshot_error in StructuredContent.
+	mu.Lock()
+	failDump = false
+	failScreencap = true
+	mu.Unlock()
+	resTapShotErr, found := app.MCP.CallTool(ctx, "app_tap", map[string]any{"x": 50, "y": 50, "snapshot": true, "include_screenshot": true})
+	if !found || resTapShotErr.IsError {
+		t.Fatalf("expected app_tap to succeed with screenshot_error, got %#v", resTapShotErr)
+	}
+	if resTapShotErr.StructuredContent["snapshot"] == nil || resTapShotErr.StructuredContent["screenshot_error"] == nil {
+		t.Fatalf("expected both snapshot and screenshot_error in StructuredContent: %#v", resTapShotErr.StructuredContent)
 	}
 }
 
