@@ -79,7 +79,24 @@ func argIntPtr(args map[string]any, key string) *int {
 	return nil
 }
 
+func appResultWithScreenshot(value map[string]any, cap android.ScreenshotCapture) mcp.ToolResult {
+	res := okResult(value)
+	if cap.Err != nil {
+		res.StructuredContent["screenshot_error"] = errs.Describe(cap.Err)
+		return res
+	}
+	res.Content = append(res.Content, mcp.ContentItem{
+		Type:     "image",
+		Data:     cap.Data,
+		MimeType: "image/jpeg",
+	})
+	return res
+}
+
 func (a *App) appObservedResult(ctx context.Context, args map[string]any, value map[string]any) mcp.ToolResult {
+	if cap, ok := android.ExtractObservedScreenshot(value); ok {
+		return appResultWithScreenshot(value, cap)
+	}
 	res := okResult(value)
 	if !argBool(args, "include_screenshot", false) {
 		return res
@@ -147,17 +164,27 @@ func (a *App) registerAppTools() {
 			if argBool(args, "compact", false) {
 				fmtOpt = "compact"
 			}
-			val, err := a.android.Snapshot(ctx, android.SnapshotOptions{
+			snapOpts := android.SnapshotOptions{
 				Format:          fmtOpt,
 				Filter:          strVal(args, "filter"),
 				InteractiveOnly: argBool(args, "interactive_only", false),
 				IncludeBounds:   argBool(args, "include_bounds", false),
 				MaxElements:     argInt(args, "max_elements", 150),
-			})
+			}
+			if argBool(args, "include_screenshot", false) {
+				val, cap, err := a.android.SnapshotWithScreenshot(ctx, snapOpts, android.ScreenshotOptions{
+					Annotate: argBool(args, "annotate_screenshot", false),
+				})
+				if err != nil {
+					return mcp.ToolResult{}, err
+				}
+				return appResultWithScreenshot(val, cap), nil
+			}
+			val, err := a.android.Snapshot(ctx, snapOpts)
 			if err != nil {
 				return mcp.ToolResult{}, err
 			}
-			return a.appObservedResult(ctx, args, val), nil
+			return okResult(val), nil
 		},
 	)
 
@@ -207,16 +234,18 @@ func (a *App) registerAppTools() {
 				return mcp.ToolResult{}, err
 			}
 			val, err := a.android.Tap(ctx, android.TapOptions{
-				Ref:             strVal(args, "ref"),
-				Text:            strVal(args, "text"),
-				ResourceID:      strVal(args, "resource_id"),
-				X:               argIntPtr(args, "x"),
-				Y:               argIntPtr(args, "y"),
-				LongPress:       argBool(args, "long_press", false),
-				DurationMS:      argInt(args, "duration_ms", 700),
-				TapCount:        argInt(args, "tap_count", 1),
-				WaitFor:         wf,
-				IncludeSnapshot: argBool(args, "snapshot", true),
+				Ref:                strVal(args, "ref"),
+				Text:               strVal(args, "text"),
+				ResourceID:         strVal(args, "resource_id"),
+				X:                  argIntPtr(args, "x"),
+				Y:                  argIntPtr(args, "y"),
+				LongPress:          argBool(args, "long_press", false),
+				DurationMS:         argInt(args, "duration_ms", 700),
+				TapCount:           argInt(args, "tap_count", 1),
+				WaitFor:            wf,
+				IncludeSnapshot:    argBool(args, "snapshot", true),
+				IncludeScreenshot:  argBool(args, "include_screenshot", false),
+				AnnotateScreenshot: argBool(args, "annotate_screenshot", false),
 			})
 			if err != nil {
 				return mcp.ToolResult{}, err
@@ -245,16 +274,18 @@ func (a *App) registerAppTools() {
 				return mcp.ToolResult{}, err
 			}
 			val, err := a.android.Swipe(ctx, android.SwipeOptions{
-				Direction:       strVal(args, "direction"),
-				Ref:             strVal(args, "ref"),
-				Distance:        argFloat(args, "distance", 0.55),
-				X1:              argIntPtr(args, "x1"),
-				Y1:              argIntPtr(args, "y1"),
-				X2:              argIntPtr(args, "x2"),
-				Y2:              argIntPtr(args, "y2"),
-				DurationMS:      argInt(args, "duration_ms", 300),
-				WaitFor:         wf,
-				IncludeSnapshot: argBool(args, "snapshot", true),
+				Direction:          strVal(args, "direction"),
+				Ref:                strVal(args, "ref"),
+				Distance:           argFloat(args, "distance", 0.55),
+				X1:                 argIntPtr(args, "x1"),
+				Y1:                 argIntPtr(args, "y1"),
+				X2:                 argIntPtr(args, "x2"),
+				Y2:                 argIntPtr(args, "y2"),
+				DurationMS:         argInt(args, "duration_ms", 300),
+				WaitFor:            wf,
+				IncludeSnapshot:    argBool(args, "snapshot", true),
+				IncludeScreenshot:  argBool(args, "include_screenshot", false),
+				AnnotateScreenshot: argBool(args, "annotate_screenshot", false),
 			})
 			if err != nil {
 				return mcp.ToolResult{}, err
@@ -283,12 +314,14 @@ func (a *App) registerAppTools() {
 				return mcp.ToolResult{}, err
 			}
 			val, err := a.android.Type(ctx, android.TypeOptions{
-				Ref:             strVal(args, "ref"),
-				Text:            txt,
-				Clear:           argBool(args, "clear", false),
-				PressEnter:      argBool(args, "press_enter", false),
-				WaitFor:         wf,
-				IncludeSnapshot: argBool(args, "snapshot", true),
+				Ref:                strVal(args, "ref"),
+				Text:               txt,
+				Clear:              argBool(args, "clear", false),
+				PressEnter:         argBool(args, "press_enter", false),
+				WaitFor:            wf,
+				IncludeSnapshot:    argBool(args, "snapshot", true),
+				IncludeScreenshot:  argBool(args, "include_screenshot", false),
+				AnnotateScreenshot: argBool(args, "annotate_screenshot", false),
 			})
 			if err != nil {
 				return mcp.ToolResult{}, err
@@ -311,10 +344,12 @@ func (a *App) registerAppTools() {
 				return mcp.ToolResult{}, err
 			}
 			val, err := a.android.Key(ctx, android.KeyOptions{
-				Key:             strVal(args, "key"),
-				LongPress:       argBool(args, "long_press", false),
-				WaitFor:         wf,
-				IncludeSnapshot: argBool(args, "snapshot", true),
+				Key:                strVal(args, "key"),
+				LongPress:          argBool(args, "long_press", false),
+				WaitFor:            wf,
+				IncludeSnapshot:    argBool(args, "snapshot", true),
+				IncludeScreenshot:  argBool(args, "include_screenshot", false),
+				AnnotateScreenshot: argBool(args, "annotate_screenshot", false),
 			})
 			if err != nil {
 				return mcp.ToolResult{}, err
@@ -344,14 +379,16 @@ func (a *App) registerAppTools() {
 			// Default snapshot=true for launch/open_uri, false for stop/list/current unless explicitly requested.
 			defaultSnap := op == "launch" || op == "open_uri"
 			val, err := a.android.Manage(ctx, android.ManageOptions{
-				Operation:       op,
-				Package:         strVal(args, "package"),
-				Activity:        strVal(args, "activity"),
-				URI:             strVal(args, "uri"),
-				Filter:          strVal(args, "filter"),
-				IncludeSystem:   argBool(args, "include_system", false),
-				WaitFor:         wf,
-				IncludeSnapshot: argBool(args, "snapshot", defaultSnap),
+				Operation:          op,
+				Package:            strVal(args, "package"),
+				Activity:           strVal(args, "activity"),
+				URI:                strVal(args, "uri"),
+				Filter:             strVal(args, "filter"),
+				IncludeSystem:      argBool(args, "include_system", false),
+				WaitFor:            wf,
+				IncludeSnapshot:    argBool(args, "snapshot", defaultSnap),
+				IncludeScreenshot:  argBool(args, "include_screenshot", false),
+				AnnotateScreenshot: argBool(args, "annotate_screenshot", false),
 			})
 			if err != nil {
 				return mcp.ToolResult{}, err
@@ -377,13 +414,15 @@ func (a *App) registerAppTools() {
 		false, false, true, false,
 		func(ctx context.Context, _ *browser.BrowserController, args map[string]any) (mcp.ToolResult, error) {
 			val, err := a.android.Wait(ctx, android.WaitOptions{
-				Text:          strVal(args, "text"),
-				TextAbsent:    strVal(args, "text_absent"),
-				ResourceID:    strVal(args, "resource_id"),
-				Package:       strVal(args, "package"),
-				PackageAbsent: strVal(args, "package_absent"),
-				MS:            argInt(args, "milliseconds", 500),
-				TimeoutMS:     argInt(args, "timeout_ms", 8000),
+				Text:               strVal(args, "text"),
+				TextAbsent:         strVal(args, "text_absent"),
+				ResourceID:         strVal(args, "resource_id"),
+				Package:            strVal(args, "package"),
+				PackageAbsent:      strVal(args, "package_absent"),
+				MS:                 argInt(args, "milliseconds", 500),
+				TimeoutMS:          argInt(args, "timeout_ms", 8000),
+				IncludeScreenshot:  argBool(args, "include_screenshot", false),
+				AnnotateScreenshot: argBool(args, "annotate_screenshot", false),
 			})
 			if err != nil {
 				return mcp.ToolResult{}, err
@@ -489,9 +528,11 @@ func (a *App) registerAppTools() {
 				return mcp.ToolResult{}, err
 			}
 			val, err := a.android.Batch(ctx, android.BatchOptions{
-				Actions:         steps,
-				WaitFor:         wf,
-				IncludeSnapshot: argBool(args, "snapshot", true),
+				Actions:            steps,
+				WaitFor:            wf,
+				IncludeSnapshot:    argBool(args, "snapshot", true),
+				IncludeScreenshot:  argBool(args, "include_screenshot", false),
+				AnnotateScreenshot: argBool(args, "annotate_screenshot", false),
 			})
 			if err != nil {
 				return mcp.ToolResult{}, err
