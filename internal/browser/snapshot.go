@@ -15,6 +15,36 @@ import (
 
 const maxSnapshotFrameWorkers = 8
 
+func runBoundedFrameWorkers(ctx context.Context, count, maxWorkers int, fn func(idx int)) {
+	if count <= 0 || fn == nil || (ctx != nil && ctx.Err() != nil) {
+		return
+	}
+	workers := minInt(count, maxWorkers)
+	if workers < 1 {
+		workers = 1
+	}
+	jobs := make(chan int, count)
+	for i := 0; i < count; i++ {
+		jobs <- i
+	}
+	close(jobs)
+
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				if ctx != nil && ctx.Err() != nil {
+					return
+				}
+				fn(idx)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
 // SnapshotOptions configures BrowserController.Snapshot.
 type SnapshotOptions struct {
 	TabID        string
@@ -276,62 +306,41 @@ func (c *BrowserController) snapshotPage(ctx context.Context, ps *PageState, id 
 			completed bool
 		}
 		results := make([]frameReadResult, len(frameIndices))
-		workers := minInt(len(frameIndices), maxSnapshotFrameWorkers)
-		if workers < 1 {
-			workers = 1
-		}
-		jobs := make(chan int, len(frameIndices))
-		for slot := range frameIndices {
-			jobs <- slot
-		}
-		close(jobs)
+		runBoundedFrameWorkers(waveCtx, len(frameIndices), maxSnapshotFrameWorkers, func(slot int) {
+			idx := frameIndices[slot]
+			frame := pageFrames[idx]
+			isPrimary := idx == 0 || opts.FrameID != ""
+			rem := time.Until(until)
+			if rem <= 0 && !isPrimary {
+				results[slot].skipped = true
+				return
+			}
+			frameTimeout := time.Duration(c.Config.ActionTimeout) * time.Millisecond
+			if !isPrimary {
+				frameTimeout = 1500 * time.Millisecond
+			}
+			if rem > 0 && rem < frameTimeout {
+				frameTimeout = rem
+			}
+			if frameTimeout < 100*time.Millisecond {
+				frameTimeout = 100 * time.Millisecond
+			}
 
-		var wg sync.WaitGroup
-		for w := 0; w < workers; w++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				for slot := range jobs {
-					if waveCtx.Err() != nil {
-						return
-					}
-					idx := frameIndices[slot]
-					frame := pageFrames[idx]
-					isPrimary := idx == 0 || opts.FrameID != ""
-					rem := time.Until(until)
-					if rem <= 0 && !isPrimary {
-						results[slot].skipped = true
-						continue
-					}
-					frameTimeout := time.Duration(c.Config.ActionTimeout) * time.Millisecond
-					if !isPrimary {
-						frameTimeout = 1500 * time.Millisecond
-					}
-					if rem > 0 && rem < frameTimeout {
-						frameTimeout = rem
-					}
-					if frameTimeout < 100*time.Millisecond {
-						frameTimeout = 100 * time.Millisecond
-					}
-
-					ctxID, data, rerr := c.readFrameDOM(waveCtx, ps, frame, map[string]any{
-						"maxElements":  opts.MaxElements,
-						"maxText":      opts.MaxText,
-						"viewportOnly": opts.ViewportOnly,
-						"scope":        scopeVal,
-						"filter":       filterVal,
-						"roles":        rolesVal,
-						"includeBbox":  opts.IncludeBBox,
-						"snapshotId":   snapshotID,
-					}, frameTimeout)
-					results[slot] = frameReadResult{ctxID: ctxID, data: data, err: rerr, completed: true}
-					if rerr != nil && isPrimary {
-						waveCancel()
-					}
-				}
-			}()
-		}
-		wg.Wait()
+			ctxID, data, rerr := c.readFrameDOM(waveCtx, ps, frame, map[string]any{
+				"maxElements":  opts.MaxElements,
+				"maxText":      opts.MaxText,
+				"viewportOnly": opts.ViewportOnly,
+				"scope":        scopeVal,
+				"filter":       filterVal,
+				"roles":        rolesVal,
+				"includeBbox":  opts.IncludeBBox,
+				"snapshotId":   snapshotID,
+			}, frameTimeout)
+			results[slot] = frameReadResult{ctxID: ctxID, data: data, err: rerr, completed: true}
+			if rerr != nil && isPrimary {
+				waveCancel()
+			}
+		})
 
 		framesOut := make([]map[string]any, 0, len(frameIndices))
 		warnings := make([]map[string]any, 0)
@@ -603,45 +612,31 @@ func (c *BrowserController) CurrentSnapshotForPage(ctx context.Context, ps *Page
 
 		var invalid atomic.Bool
 		stampExpr := "(" + dom.ObservationStampJS + ")()"
-		workers := minInt(len(frames), maxSnapshotFrameWorkers)
-		jobs := make(chan snapshotFrameEntry, len(frames))
-		for _, f := range frames {
-			jobs <- f
-		}
-		close(jobs)
-
-		var wg sync.WaitGroup
-		for w := 0; w < workers; w++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				for f := range jobs {
-					if checkCtx.Err() != nil || invalid.Load() {
-						return
-					}
-					if f.SessionID != ps.SessionID {
-						invalid.Store(true)
-						cancelAll()
-						return
-					}
-					sctx, scancel := context.WithTimeout(checkCtx, 500*time.Millisecond)
-					raw, _, err := c.evalWithContext(sctx, ps, f.ContextID, stampExpr, true, false, "")
-					scancel()
-					if err != nil {
-						invalid.Store(true)
-						cancelAll()
-						return
-					}
-					var stamp string
-					if json.Unmarshal(raw, &stamp) != nil || stamp == "" || stamp != f.Stamp {
-						invalid.Store(true)
-						cancelAll()
-						return
-					}
-				}
-			}()
-		}
-		wg.Wait()
+		runBoundedFrameWorkers(checkCtx, len(frames), maxSnapshotFrameWorkers, func(idx int) {
+			if invalid.Load() {
+				return
+			}
+			f := frames[idx]
+			if f.SessionID != ps.SessionID {
+				invalid.Store(true)
+				cancelAll()
+				return
+			}
+			sctx, scancel := context.WithTimeout(checkCtx, 500*time.Millisecond)
+			raw, _, err := c.evalWithContext(sctx, ps, f.ContextID, stampExpr, true, false, "")
+			scancel()
+			if err != nil {
+				invalid.Store(true)
+				cancelAll()
+				return
+			}
+			var stamp string
+			if json.Unmarshal(raw, &stamp) != nil || stamp == "" || stamp != f.Stamp {
+				invalid.Store(true)
+				cancelAll()
+				return
+			}
+		})
 		if invalid.Load() {
 			return nil, nil
 		}
