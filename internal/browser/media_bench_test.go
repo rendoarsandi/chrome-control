@@ -269,7 +269,7 @@ func (m *mediaMockCDP) handle(id int64, sessionID, method string, params map[str
 			return resp
 		}
 
-		// Legacy FindFrameMediaElementsJS (kept for before-benchmark comparison)
+		// Legacy media element list helper (kept for before-benchmark comparison)
 		if strings.Contains(expr, "Array.from(new Set(candidates))") {
 			objID := fmt.Sprintf("MEDIA_LIST_F%d", fidx)
 			m.mu.Lock()

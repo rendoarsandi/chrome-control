@@ -259,22 +259,6 @@ const CollectFrameMediaJS = `function(opts) {
   return items;
 }`
 
-// FindFrameMediaElementsJS returns matching <video>/<audio> elements in DOM/shadow order.
-const FindFrameMediaElementsJS = `function(opts) {
-  const mediaType = (opts && opts.mediaType) || 'any';
-  const selector = mediaType === 'video' ? 'video' : mediaType === 'audio' ? 'audio' : 'video, audio';
-  const roots = [document];
-  const candidates = [];
-  for (let i = 0; i < roots.length; i++) {
-    const root = roots[i];
-    candidates.push(...root.querySelectorAll(selector));
-    for (const element of root.querySelectorAll('*')) {
-      if (element.shadowRoot) roots.push(element.shadowRoot);
-    }
-  }
-  return Array.from(new Set(candidates));
-}`
-
 // CountFrameMediaElementsJS returns the count of matching <video>/<audio> elements in DOM/shadow order.
 const CountFrameMediaElementsJS = `function(opts) {
   const mediaType = (opts && opts.mediaType) || 'any';
