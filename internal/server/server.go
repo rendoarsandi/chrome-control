@@ -185,7 +185,12 @@ func errResult(value map[string]any) mcp.ToolResult {
 	}
 }
 
+func prefetchNonAnnotatedScreenshot(args map[string]any) bool {
+	return argBool(args, "include_screenshot", false) && !argBool(args, "annotate_screenshot", false)
+}
+
 func observedResult(ctx context.Context, br *browser.BrowserController, args map[string]any, value map[string]any) mcp.ToolResult {
+	prefetched, hasPrefetched := browser.TakeObservedScreenshot(value)
 	res := okResult(value)
 	includeShot := argBool(args, "include_screenshot", false)
 	if !includeShot {
@@ -200,24 +205,29 @@ func observedResult(ctx context.Context, br *browser.BrowserController, args map
 	if snap == nil && value["action"] != "exec" && (snapDisabled == nil || *snapDisabled) {
 		return res
 	}
-	tabID, _ := argString(args, "tab_id")
-	if snap != nil {
-		if sid, ok := snap["tab_id"].(string); ok && sid != "" {
-			tabID = sid
-		}
-	}
-	shotOpts := browser.ScreenshotOptions{
-		TabID:    tabID,
-		Annotate: argBool(args, "annotate_screenshot", false),
-	}
+	annotate := argBool(args, "annotate_screenshot", false)
 	var (
 		data string
 		err  error
 	)
-	if value["action"] == "exec" && snap == nil {
-		data, _, err = br.Screenshot(ctx, shotOpts)
+	if !annotate && hasPrefetched {
+		data, err = prefetched.Data, prefetched.Err
 	} else {
-		data, _, err = br.ScreenshotFromSynced(ctx, shotOpts)
+		tabID, _ := argString(args, "tab_id")
+		if snap != nil {
+			if sid, ok := snap["tab_id"].(string); ok && sid != "" {
+				tabID = sid
+			}
+		}
+		shotOpts := browser.ScreenshotOptions{
+			TabID:    tabID,
+			Annotate: annotate,
+		}
+		if value["action"] == "exec" && snap == nil {
+			data, _, err = br.Screenshot(ctx, shotOpts)
+		} else {
+			data, _, err = br.ScreenshotFromSynced(ctx, shotOpts)
+		}
 	}
 	if err != nil {
 		res.StructuredContent["screenshot_error"] = errs.Describe(err)
@@ -589,30 +599,31 @@ func (a *App) registerTools() {
 					return mcp.ToolResult{}, err
 				}
 				aa := browser.ActionArgs{
-					TabID:        strVal(args, "tab_id"),
-					Ref:          strVal(args, "ref"),
-					Selector:     strVal(args, "selector"),
-					FrameID:      strVal(args, "frame_id"),
-					SourceRef:    strVal(args, "source_ref"),
-					TargetRef:    strVal(args, "target_ref"),
-					Button:       strValDef(args, "button", "left"),
-					ClickCount:   argInt(args, "click_count", 1),
-					Modifiers:    argStringSlice(args, "modifiers"),
-					Text:         strVal(args, "text"),
-					PressEnter:   argBool(args, "press_enter", false),
-					Slowly:       argBool(args, "slowly", false),
-					Values:       argStringSlice(args, "values"),
-					Key:          strVal(args, "key"),
-					IntoView:     argBool(args, "into_view", false),
-					X:            argFloat(args, "x", 0),
-					Y:            argFloat(args, "y", 600),
-					DX:           argFloatPtr(args, "dx"),
-					DY:           argFloatPtr(args, "dy"),
-					Steps:        argInt(args, "steps", 8),
-					URL:          strVal(args, "url"),
-					Milliseconds: argInt(args, "milliseconds", 1000),
-					WaitFor:      wf,
-					Snapshot:     argBoolPtr(args, "snapshot"),
+					TabID:             strVal(args, "tab_id"),
+					Ref:               strVal(args, "ref"),
+					Selector:          strVal(args, "selector"),
+					FrameID:           strVal(args, "frame_id"),
+					SourceRef:         strVal(args, "source_ref"),
+					TargetRef:         strVal(args, "target_ref"),
+					Button:            strValDef(args, "button", "left"),
+					ClickCount:        argInt(args, "click_count", 1),
+					Modifiers:         argStringSlice(args, "modifiers"),
+					Text:              strVal(args, "text"),
+					PressEnter:        argBool(args, "press_enter", false),
+					Slowly:            argBool(args, "slowly", false),
+					Values:            argStringSlice(args, "values"),
+					Key:               strVal(args, "key"),
+					IntoView:          argBool(args, "into_view", false),
+					X:                 argFloat(args, "x", 0),
+					Y:                 argFloat(args, "y", 600),
+					DX:                argFloatPtr(args, "dx"),
+					DY:                argFloatPtr(args, "dy"),
+					Steps:             argInt(args, "steps", 8),
+					URL:               strVal(args, "url"),
+					Milliseconds:      argInt(args, "milliseconds", 1000),
+					WaitFor:           wf,
+					Snapshot:          argBoolPtr(args, "snapshot"),
+					IncludeScreenshot: prefetchNonAnnotatedScreenshot(args),
 				}
 				if actionName == "tap" {
 					aa.Y = argFloat(args, "y", 0)
@@ -809,7 +820,7 @@ func (a *App) registerTools() {
 					return mcp.ToolResult{}, errs.New("INVALID_ARGUMENTS", "Unsupported batch action: "+act.Action, "Use click, hover, fill, select, press, upload, wait, or evaluate.", nil)
 				}
 			}
-			val, err := br.Batch(ctx, strVal(args, "tab_id"), actions, wf, argBool(args, "snapshot", true))
+			val, err := br.Batch(ctx, strVal(args, "tab_id"), actions, wf, argBool(args, "snapshot", true), prefetchNonAnnotatedScreenshot(args))
 			if err != nil {
 				return mcp.ToolResult{}, err
 			}
@@ -872,13 +883,14 @@ func (a *App) registerTools() {
 				return mcp.ToolResult{}, errs.New("INVALID_ARGUMENTS", "paths must contain 1 to 10 file paths.", "Pass an array of absolute local paths.", nil)
 			}
 			val, err := br.Upload(ctx, browser.UploadOptions{
-				TabID:           strVal(args, "tab_id"),
-				Ref:             ref,
-				Selector:        selector,
-				FrameID:         frameID,
-				Paths:           paths,
-				WaitFor:         wf,
-				IncludeSnapshot: argBool(args, "snapshot", true),
+				TabID:             strVal(args, "tab_id"),
+				Ref:               ref,
+				Selector:          selector,
+				FrameID:           frameID,
+				Paths:             paths,
+				WaitFor:           wf,
+				IncludeSnapshot:   argBool(args, "snapshot", true),
+				IncludeScreenshot: prefetchNonAnnotatedScreenshot(args),
 			})
 			if err != nil {
 				return mcp.ToolResult{}, err
@@ -1297,14 +1309,20 @@ func posAt(pos []any, idx int) any {
 
 func buildExecAliases() map[string]aliasSpec {
 	return map[string]aliasSpec{
-		"list_tabs":        {tool: "browser_tabs", mapF: func(_ []any) map[string]any { return map[string]any{} }},
-		"select_tab":       {tool: "browser_select_tab", mapF: func(p []any) map[string]any { return map[string]any{"tab_id": posAt(p, 0)} }},
-		"new_tab":          {tool: "browser_new_tab", mapF: func(p []any) map[string]any { u := posAt(p, 0); if u == nil { u = "about:blank" }; return map[string]any{"url": u} }},
-		"close_tab":        {tool: "browser_close_tab", mapF: func(p []any) map[string]any { return map[string]any{"tab_id": posAt(p, 0)} }},
-		"goto_url":         {tool: "browser_navigate", mapF: func(p []any) map[string]any { m := mapArg(posAt(p, 1)); m["url"] = posAt(p, 0); return m }},
-		"forward":          {tool: "browser_forward", mapF: func(p []any) map[string]any { return mapArg(posAt(p, 0)) }},
-		"reload":           {tool: "browser_reload", mapF: func(p []any) map[string]any { return mapArg(posAt(p, 0)) }},
-		"page_info":        {tool: "browser_snapshot", mapF: func(p []any) map[string]any { return mapArg(posAt(p, 0)) }},
+		"list_tabs":  {tool: "browser_tabs", mapF: func(_ []any) map[string]any { return map[string]any{} }},
+		"select_tab": {tool: "browser_select_tab", mapF: func(p []any) map[string]any { return map[string]any{"tab_id": posAt(p, 0)} }},
+		"new_tab": {tool: "browser_new_tab", mapF: func(p []any) map[string]any {
+			u := posAt(p, 0)
+			if u == nil {
+				u = "about:blank"
+			}
+			return map[string]any{"url": u}
+		}},
+		"close_tab": {tool: "browser_close_tab", mapF: func(p []any) map[string]any { return map[string]any{"tab_id": posAt(p, 0)} }},
+		"goto_url":  {tool: "browser_navigate", mapF: func(p []any) map[string]any { m := mapArg(posAt(p, 1)); m["url"] = posAt(p, 0); return m }},
+		"forward":   {tool: "browser_forward", mapF: func(p []any) map[string]any { return mapArg(posAt(p, 0)) }},
+		"reload":    {tool: "browser_reload", mapF: func(p []any) map[string]any { return mapArg(posAt(p, 0)) }},
+		"page_info": {tool: "browser_snapshot", mapF: func(p []any) map[string]any { return mapArg(posAt(p, 0)) }},
 		"click": {tool: "browser_click", mapF: func(p []any) map[string]any {
 			if m, ok := posAt(p, 0).(map[string]any); ok {
 				return mapArg(m)
@@ -1323,9 +1341,21 @@ func buildExecAliases() map[string]aliasSpec {
 			m["text"] = posAt(p, 1)
 			return m
 		}},
-		"select":           {tool: "browser_select", mapF: func(p []any) map[string]any { m := mapArg(posAt(p, 2)); m["ref"] = posAt(p, 0); m["values"] = posAt(p, 1); return m }},
-		"press":            {tool: "browser_press", mapF: func(p []any) map[string]any { m := mapArg(posAt(p, 2)); m["key"] = posAt(p, 0); if r := posAt(p, 1); r != nil { m["ref"] = r }; return m }},
-		"scroll":           {tool: "browser_scroll", mapF: func(p []any) map[string]any { return mapArg(posAt(p, 0)) }},
+		"select": {tool: "browser_select", mapF: func(p []any) map[string]any {
+			m := mapArg(posAt(p, 2))
+			m["ref"] = posAt(p, 0)
+			m["values"] = posAt(p, 1)
+			return m
+		}},
+		"press": {tool: "browser_press", mapF: func(p []any) map[string]any {
+			m := mapArg(posAt(p, 2))
+			m["key"] = posAt(p, 0)
+			if r := posAt(p, 1); r != nil {
+				m["ref"] = r
+			}
+			return m
+		}},
+		"scroll": {tool: "browser_scroll", mapF: func(p []any) map[string]any { return mapArg(posAt(p, 0)) }},
 		"drag": {tool: "browser_drag", mapF: func(p []any) map[string]any {
 			if m, ok := posAt(p, 1).(map[string]any); ok {
 				cp := mapArg(m)
@@ -1339,10 +1369,19 @@ func buildExecAliases() map[string]aliasSpec {
 			}
 			return m
 		}},
-		"click_at_xy":      {tool: "browser_tap", mapF: func(p []any) map[string]any { m := mapArg(posAt(p, 2)); m["x"] = posAt(p, 0); m["y"] = posAt(p, 1); return m }},
-		"js":               {tool: "browser_evaluate", mapF: func(p []any) map[string]any { m := mapArg(posAt(p, 1)); m["expression"] = posAt(p, 0); return m }},
-		"wait_for":         {tool: "browser_wait", mapF: func(p []any) map[string]any { m := mapArg(posAt(p, 1)); m["wait_for"] = posAt(p, 0); return m }},
-		"wait_for_element": {tool: "browser_wait", mapF: func(p []any) map[string]any { wf := mapArg(posAt(p, 1)); wf["selector"] = posAt(p, 0); return map[string]any{"wait_for": wf, "milliseconds": 0} }},
+		"click_at_xy": {tool: "browser_tap", mapF: func(p []any) map[string]any {
+			m := mapArg(posAt(p, 2))
+			m["x"] = posAt(p, 0)
+			m["y"] = posAt(p, 1)
+			return m
+		}},
+		"js":       {tool: "browser_evaluate", mapF: func(p []any) map[string]any { m := mapArg(posAt(p, 1)); m["expression"] = posAt(p, 0); return m }},
+		"wait_for": {tool: "browser_wait", mapF: func(p []any) map[string]any { m := mapArg(posAt(p, 1)); m["wait_for"] = posAt(p, 0); return m }},
+		"wait_for_element": {tool: "browser_wait", mapF: func(p []any) map[string]any {
+			wf := mapArg(posAt(p, 1))
+			wf["selector"] = posAt(p, 0)
+			return map[string]any{"wait_for": wf, "milliseconds": 0}
+		}},
 		"upload": {tool: "browser_upload", mapF: func(p []any) map[string]any {
 			if m, ok := posAt(p, 0).(map[string]any); ok {
 				return mapArg(m)
@@ -1359,8 +1398,15 @@ func buildExecAliases() map[string]aliasSpec {
 			}
 			return m
 		}},
-		"batch":            {tool: "browser_batch", mapF: func(p []any) map[string]any { m := mapArg(posAt(p, 1)); m["actions"] = posAt(p, 0); return m }},
-		"handle_dialog":    {tool: "browser_handle_dialog", mapF: func(p []any) map[string]any { m := mapArg(posAt(p, 2)); m["accept"] = posAt(p, 0); if pt := posAt(p, 1); pt != nil { m["prompt_text"] = pt }; return m }},
+		"batch": {tool: "browser_batch", mapF: func(p []any) map[string]any { m := mapArg(posAt(p, 1)); m["actions"] = posAt(p, 0); return m }},
+		"handle_dialog": {tool: "browser_handle_dialog", mapF: func(p []any) map[string]any {
+			m := mapArg(posAt(p, 2))
+			m["accept"] = posAt(p, 0)
+			if pt := posAt(p, 1); pt != nil {
+				m["prompt_text"] = pt
+			}
+			return m
+		}},
 		"console_messages": {tool: "browser_console_messages", mapF: func(p []any) map[string]any { return mapArg(posAt(p, 0)) }},
 		"network_requests": {tool: "browser_network_requests", mapF: func(p []any) map[string]any { return mapArg(posAt(p, 0)) }},
 		"route": {tool: "browser_route", mapF: func(p []any) map[string]any {
@@ -1652,7 +1698,9 @@ func (a *App) runExec(ctx context.Context, br *browser.BrowserController, args m
 					finalSnapID, _ = cached["snapshot_id"].(string)
 					reused = true
 				} else {
-					obs, oerr := br.Observe(ctx, ps, id, map[string]any{}, wf, true, true, browser.ObserveMeta{})
+					obs, oerr := br.Observe(ctx, ps, id, map[string]any{}, wf, true, true, browser.ObserveMeta{
+						IncludeScreenshot: prefetchNonAnnotatedScreenshot(args),
+					})
 					if oerr == nil {
 						for k, v := range obs {
 							out[k] = v

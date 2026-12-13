@@ -26,29 +26,31 @@ import (
 type mockCDP struct {
 	server *httptest.Server
 
-	mu               sync.Mutex
-	targets          []map[string]any
-	attachedTargets  []string
-	cookies          []map[string]any
-	methodsCalled    []string
-	evalCalls        []map[string]any
-	uploadedPayloads []any
-	mouseEvents      []map[string]any
-	keyEvents        []map[string]any
-	insertedText     []string
-	annotatedMount   int
-	annotatedRemove  int
-	coveredTarget    bool
-	challengeMode    bool
-	spawnPopupOnClk  bool
-	multiFrame         bool
-	waitUnmatched      bool
-	waitMatchContextID int
-	dropGetTargets     int
+	mu                   sync.Mutex
+	targets              []map[string]any
+	attachedTargets      []string
+	cookies              []map[string]any
+	methodsCalled        []string
+	evalCalls            []map[string]any
+	uploadedPayloads     []any
+	mouseEvents          []map[string]any
+	keyEvents            []map[string]any
+	insertedText         []string
+	annotatedMount       int
+	annotatedRemove      int
+	coveredTarget        bool
+	challengeMode        bool
+	spawnPopupOnClk      bool
+	multiFrame           bool
+	waitUnmatched        bool
+	waitMatchContextID   int
+	dropGetTargets       int
 	navHistoryIdx        int
 	redirectToAboutBlank bool
+	failScreenshot       bool
+	eventTimeline        []string
 	downloadDir          string
-	wsConn           *websocket.Conn
+	wsConn               *websocket.Conn
 }
 
 func newMockCDP(t *testing.T) *mockCDP {
@@ -96,6 +98,21 @@ func newMockCDP(t *testing.T) *mockCDP {
 			}
 			if err := json.Unmarshal(raw, &req); err != nil {
 				return
+			}
+			m.mu.Lock()
+			failShot := m.failScreenshot
+			m.mu.Unlock()
+			if req.Method == "Page.captureScreenshot" && failShot {
+				m.mu.Lock()
+				m.methodsCalled = append(m.methodsCalled, req.Method)
+				m.eventTimeline = append(m.eventTimeline, "capture_screenshot")
+				m.mu.Unlock()
+				resp := map[string]any{"id": req.ID, "error": map[string]any{"code": -32000, "message": "Screenshot capture failed"}}
+				b, _ := json.Marshal(resp)
+				m.mu.Lock()
+				_ = conn.WriteMessage(websocket.TextMessage, b)
+				m.mu.Unlock()
+				continue
 			}
 			res, sendResp := m.handleCDP(conn, req.SessionID, req.Method, req.Params)
 			if !sendResp {
@@ -280,10 +297,14 @@ func (m *mockCDP) handleCDP(conn *websocket.Conn, sessionID, method string, para
 		if strings.Contains(expr, "data-chrome-control-som") {
 			if strings.Contains(expr, "badge.textContent") {
 				m.annotatedMount++
+				m.eventTimeline = append(m.eventTimeline, "mount_annotations")
 				return map[string]any{"result": map[string]any{"type": "number", "value": 2}}, true
 			}
 			m.annotatedRemove++
 			return map[string]any{"result": map[string]any{"type": "undefined"}}, true
+		}
+		if strings.Contains(expr, "chrome-control.observation") {
+			m.eventTimeline = append(m.eventTimeline, "snapshot")
 		}
 		if strings.Contains(expr, "INVALID_SELECTOR:") {
 			if strings.Contains(expr, `"input[bad"`) {
@@ -441,6 +462,7 @@ func (m *mockCDP) handleCDP(conn *websocket.Conn, sessionID, method string, para
 		}, true
 
 	case "Page.captureScreenshot":
+		m.eventTimeline = append(m.eventTimeline, "capture_screenshot")
 		return map[string]any{"data": base64.StdEncoding.EncodeToString([]byte("FAKEJPEG"))}, true
 
 	case "Page.printToPDF":
@@ -1721,4 +1743,184 @@ func TestDirectMCPCallsEmitTextContentBeforeImages(t *testing.T) {
 	}
 }
 
+func TestObservedResultPrefetchedScreenshotAndAnnotations(t *testing.T) {
+	mock := newMockCDP(t)
+	app := NewApp(config.Config{
+		Endpoint:       mock.server.URL,
+		ActionTimeout:  2000,
+		RequestTimeout: 5000,
+		SnapshotFormat: "compact",
+	}, Options{})
+	defer app.Close()
 
+	ctx := context.Background()
+	countMethod := func(method string) int {
+		mock.mu.Lock()
+		defer mock.mu.Unlock()
+		n := 0
+		for _, m := range mock.methodsCalled {
+			if m == method {
+				n++
+			}
+		}
+		return n
+	}
+
+	callTool := func(name string, args map[string]any) (map[string]any, string, int) {
+		t.Helper()
+		res, found := app.MCP.CallTool(ctx, name, args)
+		if !found {
+			t.Fatalf("tool not found: %s", name)
+		}
+		if res.IsError {
+			t.Fatalf("%s returned error: %#v", name, res.StructuredContent)
+		}
+		if _, leaked := res.StructuredContent[browser.ObservedScreenshotKey]; leaked {
+			t.Fatalf("%s leaked internal key %q into StructuredContent", name, browser.ObservedScreenshotKey)
+		}
+		text := ""
+		if len(res.Content) > 0 && res.Content[0].Type == "text" {
+			text = res.Content[0].Text
+			if strings.Contains(text, browser.ObservedScreenshotKey) {
+				t.Fatalf("%s leaked internal key %q into JSON text: %s", name, browser.ObservedScreenshotKey, text)
+			}
+		}
+		images := 0
+		for _, item := range res.Content {
+			if item.Type == "image" {
+				images++
+			}
+		}
+		return res.StructuredContent, text, images
+	}
+
+	// Select tab T1.
+	callTool("browser_select_tab", map[string]any{"tab_id": "tab_T1"})
+
+	// 1. Action (browser_press) with non-annotated include_screenshot: exactly 1 Page.captureScreenshot, 1 image, no internal key leak.
+	beforeShots := countMethod("Page.captureScreenshot")
+	_, _, imgs := callTool("browser_press", map[string]any{
+		"tab_id":             "tab_T1",
+		"key":                "Enter",
+		"include_screenshot": true,
+	})
+	if imgs != 1 {
+		t.Fatalf("browser_press expected 1 image, got %d", imgs)
+	}
+	if got := countMethod("Page.captureScreenshot") - beforeShots; got != 1 {
+		t.Fatalf("browser_press Page.captureScreenshot count = %d, want 1", got)
+	}
+
+	// 2. Batch (browser_batch) with non-annotated include_screenshot: exactly 1 Page.captureScreenshot.
+	beforeShots = countMethod("Page.captureScreenshot")
+	_, _, imgs = callTool("browser_batch", map[string]any{
+		"tab_id":             "tab_T1",
+		"include_screenshot": true,
+		"actions": []any{
+			map[string]any{"action": "press", "key": "Enter"},
+		},
+	})
+	if imgs != 1 {
+		t.Fatalf("browser_batch expected 1 image, got %d", imgs)
+	}
+	if got := countMethod("Page.captureScreenshot") - beforeShots; got != 1 {
+		t.Fatalf("browser_batch Page.captureScreenshot count = %d, want 1", got)
+	}
+
+	// 3. Upload (browser_upload) with non-annotated include_screenshot: exactly 1 Page.captureScreenshot.
+	tmpFile := filepath.Join(t.TempDir(), "sample.txt")
+	if err := os.WriteFile(tmpFile, []byte("hello"), 0o600); err != nil {
+		t.Fatalf("write temp file: %v", err)
+	}
+	beforeShots = countMethod("Page.captureScreenshot")
+	_, _, imgs = callTool("browser_upload", map[string]any{
+		"tab_id":             "tab_T1",
+		"selector":           "input[type=file]",
+		"paths":              []any{tmpFile},
+		"include_screenshot": true,
+	})
+	if imgs != 1 {
+		t.Fatalf("browser_upload expected 1 image, got %d", imgs)
+	}
+	if got := countMethod("Page.captureScreenshot") - beforeShots; got != 1 {
+		t.Fatalf("browser_upload Page.captureScreenshot count = %d, want 1", got)
+	}
+
+	// 4. browser_exec with non-annotated include_screenshot (when Observe runs): exactly 1 Page.captureScreenshot.
+	beforeShots = countMethod("Page.captureScreenshot")
+	_, _, imgs = callTool("browser_exec", map[string]any{
+		"tab_id":             "tab_T1",
+		"code":               `press("Enter", { snapshot: false });`,
+		"include_screenshot": true,
+	})
+	if imgs != 1 {
+		t.Fatalf("browser_exec expected 1 image, got %d", imgs)
+	}
+	if got := countMethod("Page.captureScreenshot") - beforeShots; got != 1 {
+		t.Fatalf("browser_exec Page.captureScreenshot count = %d, want 1", got)
+	}
+
+	// 5. screenshot_error propagation when Page.captureScreenshot fails during concurrent Observe.
+	mock.mu.Lock()
+	mock.failScreenshot = true
+	mock.mu.Unlock()
+	beforeShots = countMethod("Page.captureScreenshot")
+	sc, text, imgs := callTool("browser_press", map[string]any{
+		"tab_id":             "tab_T1",
+		"key":                "Enter",
+		"include_screenshot": true,
+	})
+	mock.mu.Lock()
+	mock.failScreenshot = false
+	mock.mu.Unlock()
+	if imgs != 0 {
+		t.Fatalf("expected 0 images on screenshot error, got %d", imgs)
+	}
+	if sc["screenshot_error"] == nil || !strings.Contains(text, `"screenshot_error"`) {
+		t.Fatalf("expected screenshot_error in StructuredContent and JSON text, got %s", text)
+	}
+	if got := countMethod("Page.captureScreenshot") - beforeShots; got != 1 {
+		t.Fatalf("expected 1 Page.captureScreenshot attempt on error (no duplicate retry), got %d", got)
+	}
+
+	// 6. Annotated screenshot (annotate_screenshot: true) runs snapshotPage BEFORE MountAnnotationsJS and Page.captureScreenshot.
+	mock.mu.Lock()
+	mock.eventTimeline = nil
+	mock.mu.Unlock()
+	beforeShots = countMethod("Page.captureScreenshot")
+	_, _, imgs = callTool("browser_press", map[string]any{
+		"tab_id":              "tab_T1",
+		"key":                 "Enter",
+		"include_screenshot":  true,
+		"annotate_screenshot": true,
+	})
+	if imgs != 1 {
+		t.Fatalf("annotated browser_press expected 1 image, got %d", imgs)
+	}
+	if got := countMethod("Page.captureScreenshot") - beforeShots; got != 1 {
+		t.Fatalf("annotated browser_press Page.captureScreenshot count = %d, want 1", got)
+	}
+	mock.mu.Lock()
+	timeline := append([]string(nil), mock.eventTimeline...)
+	mock.mu.Unlock()
+	snapIdx, mountIdx, shotIdx := -1, -1, -1
+	for i, ev := range timeline {
+		switch ev {
+		case "snapshot":
+			if snapIdx == -1 {
+				snapIdx = i
+			}
+		case "mount_annotations":
+			if mountIdx == -1 {
+				mountIdx = i
+			}
+		case "capture_screenshot":
+			if shotIdx == -1 {
+				shotIdx = i
+			}
+		}
+	}
+	if snapIdx == -1 || mountIdx == -1 || shotIdx == -1 || !(snapIdx < mountIdx && mountIdx < shotIdx) {
+		t.Fatalf("expected snapshot < mount_annotations < capture_screenshot, got timeline %v", timeline)
+	}
+}
