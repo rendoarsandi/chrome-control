@@ -1,13 +1,14 @@
 package media_test
 
 import (
+	"strconv"
 	"testing"
 
 	"github.com/dop251/goja"
 	"github.com/rendoarsandi/chrome-control/internal/media"
 )
 
-func TestCountAndFindMediaElementAtMatchFindFrameMediaElementsJS(t *testing.T) {
+func TestCountAndFindFrameMediaElementAt(t *testing.T) {
 	vm := goja.New()
 	setup := `
 		function makeNode(id, tag, shadowRoot) {
@@ -35,7 +36,6 @@ func TestCountAndFindMediaElementAtMatchFindFrameMediaElementsJS(t *testing.T) {
 			makeNode('a1', 'audio'),
 			makeNode('host', 'div', hostShadow),
 		]);
-		const findAll = ` + media.FindFrameMediaElementsJS + `;
 		const countAll = ` + media.CountFrameMediaElementsJS + `;
 		const findAt = ` + media.FindFrameMediaElementAtJS + `;
 	`
@@ -43,27 +43,27 @@ func TestCountAndFindMediaElementAtMatchFindFrameMediaElementsJS(t *testing.T) {
 		t.Fatalf("failed to compile media JS helpers: %v", err)
 	}
 
-	for _, mediaType := range []string{"any", "video", "audio"} {
-		t.Run("mediaType="+mediaType, func(t *testing.T) {
-			allVal, err := vm.RunString(`findAll({mediaType: '` + mediaType + `'}).map(e => e.id)`)
-			if err != nil {
-				t.Fatalf("findAll failed: %v", err)
-			}
-			allIDs, ok := allVal.Export().([]any)
-			if !ok {
-				t.Fatalf("unexpected findAll export: %T", allVal.Export())
-			}
+	cases := []struct {
+		mediaType string
+		wantIDs   []string
+	}{
+		{mediaType: "any", wantIDs: []string{"v1", "a1", "v2", "a2", "v3"}},
+		{mediaType: "video", wantIDs: []string{"v1", "v2", "v3"}},
+		{mediaType: "audio", wantIDs: []string{"a1", "a2"}},
+	}
 
-			cntVal, err := vm.RunString(`countAll({mediaType: '` + mediaType + `'})`)
+	for _, tc := range cases {
+		t.Run("mediaType="+tc.mediaType, func(t *testing.T) {
+			cntVal, err := vm.RunString(`countAll({mediaType: '` + tc.mediaType + `'})`)
 			if err != nil {
 				t.Fatalf("countAll failed: %v", err)
 			}
-			if got := cntVal.ToInteger(); got != int64(len(allIDs)) {
-				t.Fatalf("countAll = %d, want %d", got, len(allIDs))
+			if got := cntVal.ToInteger(); got != int64(len(tc.wantIDs)) {
+				t.Fatalf("countAll = %d, want %d", got, len(tc.wantIDs))
 			}
 
-			for i, wantID := range allIDs {
-				elVal, err := vm.RunString(`(() => { const el = findAt({mediaType: '` + mediaType + `', index: ` + string(rune('0'+i)) + `}); return el ? el.id : null; })()`)
+			for i, wantID := range tc.wantIDs {
+				elVal, err := vm.RunString(`(() => { const el = findAt({mediaType: '` + tc.mediaType + `', index: ` + strconv.Itoa(i) + `}); return el ? el.id : null; })()`)
 				if err != nil {
 					t.Fatalf("findAt(%d) failed: %v", i, err)
 				}
@@ -73,13 +73,11 @@ func TestCountAndFindMediaElementAtMatchFindFrameMediaElementsJS(t *testing.T) {
 			}
 
 			// Out-of-bounds and negative index return null.
-			oobVal, err := vm.RunString(`findAt({mediaType: '` + mediaType + `', index: 99}) === null`)
-			if err != nil || !oobVal.ToBoolean() {
-				t.Fatalf("expected findAt(99) === null, got %v err=%v", oobVal, err)
-			}
-			negVal, err := vm.RunString(`findAt({mediaType: '` + mediaType + `', index: -1}) === null`)
-			if err != nil || !negVal.ToBoolean() {
-				t.Fatalf("expected findAt(-1) === null, got %v err=%v", negVal, err)
+			for _, idx := range []int{len(tc.wantIDs), 99, -1} {
+				nullVal, err := vm.RunString(`findAt({mediaType: '` + tc.mediaType + `', index: ` + strconv.Itoa(idx) + `}) === null`)
+				if err != nil || !nullVal.ToBoolean() {
+					t.Fatalf("expected findAt(%d) === null, got %v err=%v", idx, nullVal, err)
+				}
 			}
 		})
 	}
