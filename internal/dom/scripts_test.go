@@ -759,3 +759,422 @@ func TestCollectDOMChromeBenchmark(t *testing.T) {
 		})
 	}
 }
+
+type instrumentedWaitResult struct {
+	Result bool `json:"result"`
+	Counts struct {
+		BodyInnerText         int `json:"bodyInnerText"`
+		ShadowInnerText       int `json:"shadowInnerText"`
+		GetBoundingClientRect int `json:"getBoundingClientRect"`
+		CheckVisibility       int `json:"checkVisibility"`
+		QuerySelectorAllStar  int `json:"querySelectorAllStar"`
+	} `json:"counts"`
+}
+
+func (p *chromeTestPage) runInstrumentedWait(t *testing.T, cond map[string]any) instrumentedWaitResult {
+	t.Helper()
+	condJSON, err := json.Marshal(cond)
+	if err != nil {
+		t.Fatalf("marshal cond: %v", err)
+	}
+	expr := fmt.Sprintf(`(() => {
+		const counts = {
+			bodyInnerText: 0,
+			shadowInnerText: 0,
+			getBoundingClientRect: 0,
+			checkVisibility: 0,
+			querySelectorAllStar: 0,
+		};
+		const origRect = Element.prototype.getBoundingClientRect;
+		const origVis = Element.prototype.checkVisibility;
+		const origDocQSA = Document.prototype.querySelectorAll;
+		const origShadowQSA = ShadowRoot.prototype.querySelectorAll;
+		const innerTextDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'innerText');
+
+		Element.prototype.getBoundingClientRect = function() {
+			counts.getBoundingClientRect++;
+			return origRect.apply(this, arguments);
+		};
+		if (origVis) {
+			Element.prototype.checkVisibility = function() {
+				counts.checkVisibility++;
+				return origVis.apply(this, arguments);
+			};
+		}
+		Document.prototype.querySelectorAll = function(sel) {
+			if (sel === '*') counts.querySelectorAllStar++;
+			return origDocQSA.apply(this, arguments);
+		};
+		ShadowRoot.prototype.querySelectorAll = function(sel) {
+			if (sel === '*') counts.querySelectorAllStar++;
+			return origShadowQSA.apply(this, arguments);
+		};
+		Object.defineProperty(HTMLElement.prototype, 'innerText', {
+			configurable: true,
+			get() {
+				if (this === document.body) counts.bodyInnerText++;
+				if (this.getRootNode() instanceof ShadowRoot) counts.shadowInnerText++;
+				return innerTextDesc.get.call(this);
+			},
+			set(v) { return innerTextDesc.set.call(this, v); }
+		});
+		try {
+			const result = (%s)(%s);
+			return { result, counts };
+		} finally {
+			Element.prototype.getBoundingClientRect = origRect;
+			if (origVis) Element.prototype.checkVisibility = origVis;
+			Document.prototype.querySelectorAll = origDocQSA;
+			ShadowRoot.prototype.querySelectorAll = origShadowQSA;
+			Object.defineProperty(HTMLElement.prototype, 'innerText', innerTextDesc);
+		}
+	})()`, dom.WaitForCheckJS, string(condJSON))
+
+	var out instrumentedWaitResult
+	p.eval(t, expr, &out)
+	return out
+}
+
+func TestWaitForCheckJSMarkers(t *testing.T) {
+	if strings.Contains(dom.WaitForCheckJS, "chrome-control.observation") {
+		t.Fatalf("WaitForCheckJS must not contain 'chrome-control.observation' (used by mock CDP handlers to identify CollectDOMJS)")
+	}
+	if !strings.Contains(dom.WaitForCheckJS, "chrome-control.wait") {
+		t.Fatalf("WaitForCheckJS must use 'chrome-control.wait' symbol key")
+	}
+	if !strings.Contains(dom.WaitForCheckJS, "queryShadow(selector)") {
+		t.Fatalf("WaitForCheckJS must retain 'queryShadow(selector)'")
+	}
+	if !strings.Contains(dom.WaitForCheckJS, "el.shadowRoot.querySelector(sel)") {
+		t.Fatalf("WaitForCheckJS must retain 'el.shadowRoot.querySelector(sel)'")
+	}
+}
+
+func TestWaitForCheckJSChromeBehaviorAndShortCircuit(t *testing.T) {
+	html := `<!doctype html><html><head><title>Wait Test</title><style>
+		.hidden { display: none; }
+		.zero { width: 0; height: 0; overflow: hidden; }
+		.upper { text-transform: uppercase; }
+	</style></head><body>
+		<main>
+			<p id="visible-text">Light DOM Ready</p>
+			<div class="upper">transformed banner</div>
+			<p id="ws-text">multi    
+    space</p>
+			<div id="hidden-text" class="hidden">Hidden Secret Text</div>
+			<button id="btn-ok">Submit</button>
+			<button id="btn-disabled" disabled>Disabled</button>
+			<button id="btn-aria-disabled" aria-disabled="true">Aria Disabled</button>
+			<div inert><button id="btn-inert">Inert</button></div>
+			<div id="box-hidden" class="hidden">Hidden Box</div>
+			<div id="box-zero" class="zero"></div>
+		</main>
+	</body></html>`
+
+	page := startHeadlessChromePage(t, html)
+
+	t.Run("url_short_circuits_before_text_and_selector", func(t *testing.T) {
+		res := page.runInstrumentedWait(t, map[string]any{
+			"url":      "/never-matches",
+			"text":     "Light DOM Ready",
+			"selector": "#btn-ok",
+		})
+		if res.Result {
+			t.Fatalf("expected false for mismatched URL")
+		}
+		if res.Counts.BodyInnerText != 0 {
+			t.Fatalf("expected 0 body.innerText reads on URL mismatch, got %d", res.Counts.BodyInnerText)
+		}
+		if res.Counts.GetBoundingClientRect != 0 {
+			t.Fatalf("expected 0 getBoundingClientRect calls on URL mismatch, got %d", res.Counts.GetBoundingClientRect)
+		}
+		if res.Counts.QuerySelectorAllStar != 0 {
+			t.Fatalf("expected 0 querySelectorAll('*') calls on URL mismatch, got %d", res.Counts.QuerySelectorAllStar)
+		}
+
+		okRes := page.runInstrumentedWait(t, map[string]any{
+			"url": "http://127.0.0.1",
+		})
+		if !okRes.Result {
+			t.Fatalf("expected true for matching URL")
+		}
+	})
+
+	t.Run("selector_states_and_attached_skips_layout", func(t *testing.T) {
+		// attached on hidden element: true and skips layout/visibility calls.
+		att := page.runInstrumentedWait(t, map[string]any{
+			"selector": "#box-hidden",
+			"state":    "attached",
+		})
+		if !att.Result {
+			t.Fatalf("expected attached=true for hidden DOM element")
+		}
+		if att.Counts.GetBoundingClientRect != 0 || att.Counts.CheckVisibility != 0 {
+			t.Fatalf("expected attached state to skip layout/visibility checks, got rect=%d vis=%d",
+				att.Counts.GetBoundingClientRect, att.Counts.CheckVisibility)
+		}
+
+		// selector mismatch short-circuits before text evaluation.
+		miss := page.runInstrumentedWait(t, map[string]any{
+			"selector": "#does-not-exist",
+			"text":     "Light DOM Ready",
+		})
+		if miss.Result {
+			t.Fatalf("expected false for missing selector")
+		}
+		if miss.Counts.BodyInnerText != 0 {
+			t.Fatalf("expected 0 body.innerText reads when selector fails, got %d", miss.Counts.BodyInnerText)
+		}
+
+		cases := []struct {
+			selector string
+			state    string
+			want     bool
+		}{
+			{"#btn-ok", "visible", true},
+			{"#btn-ok", "enabled", true},
+			{"#btn-ok", "hidden", false},
+			{"#btn-ok", "attached", true},
+			{"#box-hidden", "visible", false},
+			{"#box-hidden", "hidden", true},
+			{"#box-hidden", "enabled", false},
+			{"#box-zero", "visible", false},
+			{"#box-zero", "hidden", true},
+			{"#does-not-exist", "hidden", true},
+			{"#does-not-exist", "attached", false},
+			{"#btn-disabled", "visible", true},
+			{"#btn-disabled", "enabled", false},
+			{"#btn-aria-disabled", "enabled", false},
+			{"#btn-inert", "enabled", false},
+		}
+		for _, tc := range cases {
+			r := page.runInstrumentedWait(t, map[string]any{
+				"selector": tc.selector,
+				"state":    tc.state,
+			})
+			if r.Result != tc.want {
+				t.Errorf("selector=%q state=%q: got %v, want %v", tc.selector, tc.state, r.Result, tc.want)
+			}
+		}
+	})
+
+	t.Run("textContent_precheck_and_css_semantics", func(t *testing.T) {
+		// Absent text excluded by textContent pre-check -> 0 innerText reads.
+		absent := page.runInstrumentedWait(t, map[string]any{
+			"text": "Order Confirmation #99999",
+		})
+		if absent.Result {
+			t.Fatalf("expected false for absent text")
+		}
+		if absent.Counts.BodyInnerText != 0 {
+			t.Fatalf("expected 0 body.innerText reads when textContent pre-check excludes match, got %d", absent.Counts.BodyInnerText)
+		}
+
+		// text_absent excluded by textContent pre-check -> true with 0 innerText reads.
+		absentOK := page.runInstrumentedWait(t, map[string]any{
+			"text_absent": "Spinner Loading #99999",
+		})
+		if !absentOK.Result {
+			t.Fatalf("expected true for absent text_absent")
+		}
+		if absentOK.Counts.BodyInnerText != 0 {
+			t.Fatalf("expected 0 body.innerText reads when textContent pre-check excludes text_absent, got %d", absentOK.Counts.BodyInnerText)
+		}
+
+		// CSS text-transform: uppercase.
+		upper := page.runInstrumentedWait(t, map[string]any{
+			"text": "TRANSFORMED BANNER",
+		})
+		if !upper.Result {
+			t.Fatalf("expected true for CSS text-transform uppercase match")
+		}
+
+		// Collapsed whitespace.
+		ws := page.runInstrumentedWait(t, map[string]any{
+			"text": "multi space",
+		})
+		if !ws.Result {
+			t.Fatalf("expected true for collapsed whitespace match")
+		}
+
+		// display: none text is present in textContent but excluded from innerText.
+		hiddenText := page.runInstrumentedWait(t, map[string]any{
+			"text": "Hidden Secret Text",
+		})
+		if hiddenText.Result {
+			t.Fatalf("expected false for display:none text")
+		}
+		hiddenAbsent := page.runInstrumentedWait(t, map[string]any{
+			"text_absent": "Hidden Secret Text",
+		})
+		if !hiddenAbsent.Result {
+			t.Fatalf("expected true for text_absent on display:none text")
+		}
+
+		// Empty string edge cases.
+		if !page.runInstrumentedWait(t, map[string]any{"text": ""}).Result {
+			t.Fatalf("expected true for empty text")
+		}
+		if page.runInstrumentedWait(t, map[string]any{"text_absent": ""}).Result {
+			t.Fatalf("expected false for empty text_absent")
+		}
+
+		// In-place characterData mutation invalidates cached textContent immediately.
+		page.eval(t, `document.getElementById('visible-text').firstChild.data = 'Updated Via CharacterData'`, nil)
+		charDataRes := page.runInstrumentedWait(t, map[string]any{
+			"text": "Updated Via CharacterData",
+		})
+		if !charDataRes.Result {
+			t.Fatalf("expected true after in-place characterData mutation")
+		}
+		// Restore original text for subsequent subtests.
+		page.eval(t, `document.getElementById('visible-text').firstChild.data = 'Light DOM Ready'`, nil)
+
+		// Unhiding a display:none element via style attribute (no childList/characterData) still matches.
+		page.eval(t, `document.getElementById('hidden-text').style.display = 'block'`, nil)
+		unhidden := page.runInstrumentedWait(t, map[string]any{
+			"text": "Hidden Secret Text",
+		})
+		if !unhidden.Result {
+			t.Fatalf("expected true after unhiding previously display:none text via style change")
+		}
+		page.eval(t, `document.getElementById('hidden-text').style.display = ''`, nil)
+	})
+
+	t.Run("shadow_host_cache_and_dynamic_open_shadow_roots", func(t *testing.T) {
+		// Prime cache (may already be primed by earlier subtests).
+		_ = page.runInstrumentedWait(t, map[string]any{"selector": "#missing-shadow"})
+
+		// Dirty layout via style attribute change (no childList mutation) -> 0 querySelectorAll('*') scans.
+		page.eval(t, `document.getElementById('btn-ok').style.marginLeft = '4px'`, nil)
+		cached := page.runInstrumentedWait(t, map[string]any{"selector": "#missing-shadow"})
+		if cached.Result {
+			t.Fatalf("expected false for missing selector on no-shadow page")
+		}
+		if cached.Counts.QuerySelectorAllStar != 0 {
+			t.Fatalf("expected 0 querySelectorAll('*') scans when no childList mutations occurred, got %d", cached.Counts.QuerySelectorAllStar)
+		}
+
+		// Dynamically append an open shadow host with a nested open shadow root.
+		page.eval(t, `(() => {
+			const host = document.createElement('div');
+			host.id = 'dyn-host';
+			const sr = host.attachShadow({ mode: 'open' });
+			sr.innerHTML = '<div id="outer-shadow">Outer Shadow Text</div><div id="nested-host"></div>';
+			const nested = sr.getElementById('nested-host').attachShadow({ mode: 'open' });
+			nested.innerHTML = '<button id="nested-btn">Nested Shadow Button</button>';
+			document.body.appendChild(host);
+		})()`, nil)
+
+		// Cache invalidated by childList -> nested shadow selector & shadow text found.
+		nestedSel := page.runInstrumentedWait(t, map[string]any{
+			"selector": "#nested-btn",
+			"state":    "enabled",
+		})
+		if !nestedSel.Result {
+			t.Fatalf("expected true for dynamically attached nested open shadow selector")
+		}
+
+		shadowText := page.runInstrumentedWait(t, map[string]any{
+			"text": "Nested Shadow Button",
+		})
+		if !shadowText.Result {
+			t.Fatalf("expected true for text inside dynamically attached nested open shadow root")
+		}
+		if shadowText.Counts.ShadowInnerText == 0 {
+			t.Fatalf("expected shadow innerText scan for shadow-only text")
+		}
+
+		shadowAbsent := page.runInstrumentedWait(t, map[string]any{
+			"text_absent": "Outer Shadow Text",
+		})
+		if shadowAbsent.Result {
+			t.Fatalf("expected false for text_absent when text exists in shadow DOM")
+		}
+
+		// Light DOM match short-circuits shadow text scans for both text and text_absent.
+		lightText := page.runInstrumentedWait(t, map[string]any{
+			"text": "Light DOM Ready",
+		})
+		if !lightText.Result {
+			t.Fatalf("expected true for light DOM text")
+		}
+		if lightText.Counts.ShadowInnerText != 0 {
+			t.Fatalf("expected 0 shadow innerText reads when text matches in light DOM, got %d", lightText.Counts.ShadowInnerText)
+		}
+
+		lightAbsent := page.runInstrumentedWait(t, map[string]any{
+			"text_absent": "Light DOM Ready",
+		})
+		if lightAbsent.Result {
+			t.Fatalf("expected false for text_absent when text matches in light DOM")
+		}
+		if lightAbsent.Counts.ShadowInnerText != 0 {
+			t.Fatalf("expected 0 shadow innerText reads when text_absent matches in light DOM, got %d", lightAbsent.Counts.ShadowInnerText)
+		}
+	})
+}
+
+func TestWaitForCheckJSChromeBenchmark(t *testing.T) {
+	if os.Getenv("CHROME_DOM_BENCH") != "1" {
+		t.Skip("set CHROME_DOM_BENCH=1 to run headless Chrome WaitForCheckJS benchmark")
+	}
+
+	var sb strings.Builder
+	sb.WriteString(`<!doctype html><html><head><title>Wait Bench</title><style>.row{padding:2px;font-size:12px;}</style></head><body><div id="root">`)
+	// 4,992 rows + html, head, title, style, body, div#root = ~4,998 elements (~4,996 elements).
+	for i := 0; i < 4990; i++ {
+		fmt.Fprintf(&sb, `<div class="row" id="r%d">Item %d description text for DOM polling benchmark</div>`, i, i)
+	}
+	sb.WriteString(`</div></body></html>`)
+
+	page := startHeadlessChromePage(t, sb.String())
+
+	var elCount int
+	page.eval(t, `document.querySelectorAll('*').length`, &elCount)
+
+	runBench := func(name string, cond map[string]any) float64 {
+		condJSON, _ := json.Marshal(cond)
+		expr := fmt.Sprintf(`(() => {
+			const fn = %s;
+			const cond = %s;
+			const root = document.getElementById('root');
+			// Warm up 1 poll to initialize tracker if needed, then measure 50 polls with dirty layout.
+			let total = 0;
+			for (let i = 0; i < 50; i++) {
+				root.style.paddingLeft = (i %% 2) + 'px';
+				const t0 = performance.now();
+				fn(cond);
+				total += performance.now() - t0;
+			}
+			return total / 50;
+		})()`, dom.WaitForCheckJS, string(condJSON))
+		var avgMS float64
+		page.eval(t, expr, &avgMS)
+		t.Logf("elements=%d scenario=%s avg=%.4f ms/poll (50 polls=%.2f ms)", elCount, name, avgMS, avgMS*50)
+		return avgMS
+	}
+
+	urlTextMS := runBench("url_mismatch_plus_text", map[string]any{
+		"url":  "/checkout/complete",
+		"text": "Order Confirmed",
+	})
+	absentTextMS := runBench("absent_text_dirty_layout", map[string]any{
+		"text": "Order Confirmed",
+	})
+	unattachedSelMS := runBench("unattached_selector", map[string]any{
+		"selector": "#confirmation-banner",
+		"state":    "visible",
+	})
+
+	if urlTextMS >= 0.10 {
+		t.Errorf("url+text mismatch avg=%.4f ms/poll exceeds 0.10 ms/poll target", urlTextMS)
+	}
+	if absentTextMS >= 0.25 {
+		t.Errorf("absent text avg=%.4f ms/poll exceeds 0.25 ms/poll target", absentTextMS)
+	}
+	if unattachedSelMS >= 0.10 {
+		t.Errorf("unattached selector avg=%.4f ms/poll exceeds 0.10 ms/poll target", unattachedSelMS)
+	}
+}
+

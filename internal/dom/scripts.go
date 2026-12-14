@@ -551,22 +551,54 @@ const UploadFilesJS = `function(files) {
 // WaitForCheckJS checks a single poll of wait_for conditions (text, text_absent, url, selector/state).
 const WaitForCheckJS = `function(cond) {
   const { text, text_absent, url, selector, state = 'visible' } = cond || {};
-  const collectText = () => {
-    const parts = [document.body?.innerText || ''];
-    const roots = [document];
-    for (let i = 0; i < roots.length; i++) {
-      for (const el of roots[i].querySelectorAll('*')) {
-        if (el.shadowRoot) {
-          roots.push(el.shadowRoot);
-          parts.push(Array.from(el.shadowRoot.children).map(child => child.innerText || '').join('\n'));
+  if (url !== undefined && !location.href.includes(url)) return false;
+
+  const waitKey = Symbol.for('chrome-control.wait');
+  const getTracker = () => {
+    const tracker = globalThis[waitKey] ||= { shadowDirty: true, hasShadow: false, textDirty: true, textLower: null, missCache: new Set(), observer: null };
+    const applyRecords = (records) => {
+      for (let i = 0; i < records.length; i++) {
+        const type = records[i].type;
+        if (type === 'childList') {
+          tracker.shadowDirty = true;
+          tracker.textDirty = true;
+          tracker.textLower = null;
+          tracker.missCache.clear();
+        } else if (type === 'characterData') {
+          tracker.textDirty = true;
+          tracker.textLower = null;
+          tracker.missCache.clear();
         }
       }
+    };
+    if (!tracker.observer) {
+      tracker.observer = new MutationObserver(applyRecords);
+      tracker.observer.observe(document, { subtree: true, childList: true, characterData: true });
+    } else {
+      const pending = tracker.observer.takeRecords();
+      if (pending.length) applyRecords(pending);
     }
-    return parts.join('\n');
+    return tracker;
   };
+
+  const hasShadowRoots = () => {
+    const tracker = getTracker();
+    if (tracker.shadowDirty) {
+      tracker.hasShadow = false;
+      for (const el of document.querySelectorAll('*')) {
+        if (el.shadowRoot) {
+          tracker.hasShadow = true;
+          break;
+        }
+      }
+      tracker.shadowDirty = false;
+    }
+    return tracker.hasShadow;
+  };
+
   const queryShadow = (sel) => {
     let match = document.querySelector(sel);
-    if (!match) {
+    if (!match && hasShadowRoots()) {
       const roots = [document];
       for (let i = 0; i < roots.length && !match; i++) {
         for (const el of roots[i].querySelectorAll('*')) {
@@ -580,19 +612,85 @@ const WaitForCheckJS = `function(cond) {
     }
     return match || null;
   };
-  const body = (text !== undefined || text_absent !== undefined) ? collectText() : '';
-  let ready = true;
+
   if (selector) {
     const node = queryShadow(selector);
-    const box = node?.getBoundingClientRect();
-    const visible = !!(node && box.width && box.height &&
-      (node.checkVisibility ? node.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) : getComputedStyle(node).display !== 'none'));
-    ready = state === 'attached' ? !!node : state === 'hidden' ? !visible :
-      state === 'enabled' ? visible && !node.matches(':disabled') && !node.closest('[aria-disabled="true"],[inert]') : visible;
+    if (state === 'attached') {
+      if (!node) return false;
+    } else if (state === 'hidden') {
+      if (node) {
+        const box = node.getBoundingClientRect();
+        const visible = !!(box.width && box.height &&
+          (node.checkVisibility ? node.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) : getComputedStyle(node).display !== 'none'));
+        if (visible) return false;
+      }
+    } else {
+      if (!node) return false;
+      const box = node.getBoundingClientRect();
+      const visible = !!(box.width && box.height &&
+        (node.checkVisibility ? node.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) : getComputedStyle(node).display !== 'none'));
+      if (!visible) return false;
+      if (state === 'enabled' && (node.matches(':disabled') || node.closest('[aria-disabled="true"],[inert]'))) return false;
+    }
   }
-  return (text === undefined || body.includes(text)) &&
-    (text_absent === undefined || !body.includes(text_absent)) &&
-    (url === undefined || location.href.includes(url)) && ready;
+
+  if (text === undefined && text_absent === undefined) return true;
+
+  const lightMayContain = (target) => {
+    if (!target) return true;
+    const tracker = getTracker();
+    if (!tracker.textDirty && tracker.missCache.has(target)) return false;
+    const tokens = target.toLowerCase().trim().split(/\s+/).filter(Boolean);
+    if (tracker.textDirty || tracker.textLower === null) {
+      tracker.textLower = (document.body?.textContent || '').toLowerCase();
+      tracker.textDirty = false;
+    }
+    if (!tokens.length) return tracker.textLower.length > 0;
+    for (let i = 0; i < tokens.length; i++) {
+      if (!tracker.textLower.includes(tokens[i])) {
+        if (tracker.missCache.size < 64) tracker.missCache.add(target);
+        return false;
+      }
+    }
+    return true;
+  };
+
+  let lightInner;
+  const getLightInner = () => {
+    if (lightInner === undefined) lightInner = document.body?.innerText || '';
+    return lightInner;
+  };
+
+  let shadowText;
+  const getShadowText = () => {
+    if (shadowText !== undefined) return shadowText;
+    const parts = [];
+    const roots = [document];
+    for (let i = 0; i < roots.length; i++) {
+      for (const el of roots[i].querySelectorAll('*')) {
+        if (el.shadowRoot) {
+          roots.push(el.shadowRoot);
+          parts.push(Array.from(el.shadowRoot.children).map(child => child.innerText || '').join('\n'));
+        }
+      }
+    }
+    shadowText = parts.join('\n');
+    return shadowText;
+  };
+
+  const hasText = (target) => {
+    if (target === '') return true;
+    if (lightMayContain(target) && getLightInner().includes(target)) return true;
+    if (!hasShadowRoots()) return false;
+    const st = getShadowText();
+    if (st.includes(target)) return true;
+    if (target.includes('\n')) return (getLightInner() + '\n' + st).includes(target);
+    return false;
+  };
+
+  if (text !== undefined && !hasText(text)) return false;
+  if (text_absent !== undefined && hasText(text_absent)) return false;
+  return true;
 }`
 
 // QuerySelectorJS finds the first matching element in document or open shadow roots.
