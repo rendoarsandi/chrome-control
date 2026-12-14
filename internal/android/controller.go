@@ -823,12 +823,20 @@ func (c *Controller) matchesWait(opts WaitOptions, snap map[string]any) bool {
 	return true
 }
 
-func (c *Controller) observeAfterAction(ctx context.Context, payload map[string]any, waitFor *WaitOptions, includeSnapshot, includeScreenshot, annotateScreenshot bool) map[string]any {
-	if waitFor != nil {
-		wOpts := *waitFor
-		if includeScreenshot {
+// ObserveOptions configures post-action waiting, snapshot, and screenshot capture.
+type ObserveOptions struct {
+	WaitFor            *WaitOptions
+	IncludeSnapshot    bool
+	IncludeScreenshot  bool
+	AnnotateScreenshot bool
+}
+
+func (c *Controller) observeAfterAction(ctx context.Context, payload map[string]any, obs ObserveOptions) map[string]any {
+	if obs.WaitFor != nil {
+		wOpts := *obs.WaitFor
+		if obs.IncludeScreenshot {
 			wOpts.IncludeScreenshot = true
-			wOpts.AnnotateScreenshot = annotateScreenshot
+			wOpts.AnnotateScreenshot = obs.AnnotateScreenshot
 		}
 		wres, werr := c.Wait(ctx, wOpts)
 		if werr != nil {
@@ -838,23 +846,23 @@ func (c *Controller) observeAfterAction(ctx context.Context, payload map[string]
 			if hasShot {
 				attachObservedScreenshot(payload, cap)
 			}
-			if snap, ok := wres["snapshot"].(map[string]any); ok && includeSnapshot {
+			if snap, ok := wres["snapshot"].(map[string]any); ok && obs.IncludeSnapshot {
 				payload["snapshot"] = snap
 				delete(wres, "snapshot")
 				payload["wait"] = wres
-				if includeScreenshot && !hasShot {
-					b64, meta, serr := c.Screenshot(ctx, ScreenshotOptions{Annotate: annotateScreenshot})
+				if obs.IncludeScreenshot && !hasShot {
+					b64, meta, serr := c.Screenshot(ctx, ScreenshotOptions{Annotate: obs.AnnotateScreenshot})
 					attachObservedScreenshot(payload, ScreenshotCapture{Data: b64, Meta: meta, Err: serr})
 				}
 				return payload
 			}
 			payload["wait"] = wres
 			if hasShot {
-				includeScreenshot = false
+				obs.IncludeScreenshot = false
 			}
 		}
 	}
-	if includeSnapshot && includeScreenshot {
+	if obs.IncludeSnapshot && obs.IncludeScreenshot {
 		serial, err := c.ensureSerial(ctx, false)
 		if err != nil {
 			payload["observation_error"] = errs.Describe(err)
@@ -891,20 +899,20 @@ func (c *Controller) observeAfterAction(ctx context.Context, payload map[string]
 		if capErr != nil {
 			attachObservedScreenshot(payload, ScreenshotCapture{Err: capErr})
 		} else {
-			b64, meta, procErr := c.finalizeScreenshot(serial, pngBytes, ScreenshotOptions{Annotate: annotateScreenshot}, elems, snapID)
+			b64, meta, procErr := c.finalizeScreenshot(serial, pngBytes, ScreenshotOptions{Annotate: obs.AnnotateScreenshot}, elems, snapID)
 			attachObservedScreenshot(payload, ScreenshotCapture{Data: b64, Meta: meta, Err: procErr})
 		}
 		return payload
 	}
-	if includeSnapshot {
+	if obs.IncludeSnapshot {
 		snap, serr := c.Snapshot(ctx, SnapshotOptions{})
 		if serr != nil {
 			payload["observation_error"] = errs.Describe(serr)
 		} else {
 			payload["snapshot"] = snap
 		}
-	} else if includeScreenshot {
-		b64, meta, serr := c.Screenshot(ctx, ScreenshotOptions{Annotate: annotateScreenshot})
+	} else if obs.IncludeScreenshot {
+		b64, meta, serr := c.Screenshot(ctx, ScreenshotOptions{Annotate: obs.AnnotateScreenshot})
 		attachObservedScreenshot(payload, ScreenshotCapture{Data: b64, Meta: meta, Err: serr})
 	}
 	return payload
@@ -912,18 +920,15 @@ func (c *Controller) observeAfterAction(ctx context.Context, payload map[string]
 
 // TapOptions configures Controller.Tap.
 type TapOptions struct {
-	Ref                string
-	Text               string
-	ResourceID         string
-	X                  *int
-	Y                  *int
-	LongPress          bool
-	DurationMS         int
-	TapCount           int
-	WaitFor            *WaitOptions
-	IncludeSnapshot    bool
-	IncludeScreenshot  bool
-	AnnotateScreenshot bool
+	Ref        string
+	Text       string
+	ResourceID string
+	X          *int
+	Y          *int
+	LongPress  bool
+	DurationMS int
+	TapCount   int
+	ObserveOptions
 }
 
 // Tap taps or long-presses an element (by ref, text, resource_id) or explicit pixel coordinates.
@@ -992,20 +997,17 @@ func (c *Controller) Tap(ctx context.Context, opts TapOptions) (map[string]any, 
 	if targetMeta != nil {
 		out["target"] = targetMeta
 	}
-	return c.observeAfterAction(ctx, out, opts.WaitFor, opts.IncludeSnapshot, opts.IncludeScreenshot, opts.AnnotateScreenshot), nil
+	return c.observeAfterAction(ctx, out, opts.ObserveOptions), nil
 }
 
 // SwipeOptions configures Controller.Swipe.
 type SwipeOptions struct {
-	Direction          string // "up", "down", "left", "right"
-	Ref                string
-	Distance           float64 // 0.1..0.9 of box/screen
-	X1, Y1, X2, Y2     *int
-	DurationMS         int
-	WaitFor            *WaitOptions
-	IncludeSnapshot    bool
-	IncludeScreenshot  bool
-	AnnotateScreenshot bool
+	Direction      string // "up", "down", "left", "right"
+	Ref            string
+	Distance       float64 // 0.1..0.9 of box/screen
+	X1, Y1, X2, Y2 *int
+	DurationMS     int
+	ObserveOptions
 }
 
 // Swipe performs a directional scroll/swipe or an explicit coordinate swipe.
@@ -1090,19 +1092,16 @@ func (c *Controller) Swipe(ctx context.Context, opts SwipeOptions) (map[string]a
 	if opts.Direction != "" {
 		out["direction"] = opts.Direction
 	}
-	return c.observeAfterAction(ctx, out, opts.WaitFor, opts.IncludeSnapshot, opts.IncludeScreenshot, opts.AnnotateScreenshot), nil
+	return c.observeAfterAction(ctx, out, opts.ObserveOptions), nil
 }
 
 // TypeOptions configures Controller.Type.
 type TypeOptions struct {
-	Ref                string
-	Text               string
-	Clear              bool
-	PressEnter         bool
-	WaitFor            *WaitOptions
-	IncludeSnapshot    bool
-	IncludeScreenshot  bool
-	AnnotateScreenshot bool
+	Ref        string
+	Text       string
+	Clear      bool
+	PressEnter bool
+	ObserveOptions
 }
 
 // Type focuses an optional ref, optionally clears existing input, and types ASCII text via ADB.
@@ -1184,7 +1183,7 @@ func (c *Controller) Type(ctx context.Context, opts TypeOptions) (map[string]any
 	if opts.Ref != "" {
 		out["ref"] = opts.Ref
 	}
-	return c.observeAfterAction(ctx, out, opts.WaitFor, opts.IncludeSnapshot, opts.IncludeScreenshot, opts.AnnotateScreenshot), nil
+	return c.observeAfterAction(ctx, out, opts.ObserveOptions), nil
 }
 
 const maxTypeShellBytes = 4096
@@ -1295,12 +1294,9 @@ var namedKeys = map[string]string{
 
 // KeyOptions configures Controller.Key.
 type KeyOptions struct {
-	Key                string
-	LongPress          bool
-	WaitFor            *WaitOptions
-	IncludeSnapshot    bool
-	IncludeScreenshot  bool
-	AnnotateScreenshot bool
+	Key       string
+	LongPress bool
+	ObserveOptions
 }
 
 // Key sends an Android hardware/navigation keyevent (or statusbar shortcut).
@@ -1349,21 +1345,18 @@ func (c *Controller) Key(ctx context.Context, opts KeyOptions) (map[string]any, 
 		"key":      raw,
 		"keycode":  resolved,
 	}
-	return c.observeAfterAction(ctx, out, opts.WaitFor, opts.IncludeSnapshot, opts.IncludeScreenshot, opts.AnnotateScreenshot), nil
+	return c.observeAfterAction(ctx, out, opts.ObserveOptions), nil
 }
 
 // ManageOptions configures Controller.Manage.
 type ManageOptions struct {
-	Operation          string // "launch", "stop", "list", "current", "open_uri"
-	Package            string
-	Activity           string
-	URI                string
-	Filter             string
-	IncludeSystem      bool
-	WaitFor            *WaitOptions
-	IncludeSnapshot    bool
-	IncludeScreenshot  bool
-	AnnotateScreenshot bool
+	Operation     string // "launch", "stop", "list", "current", "open_uri"
+	Package       string
+	Activity      string
+	URI           string
+	Filter        string
+	IncludeSystem bool
+	ObserveOptions
 }
 
 // Manage launches, stops, lists, or inspects Android apps.
@@ -1465,7 +1458,7 @@ func (c *Controller) Manage(ctx context.Context, opts ManageOptions) (map[string
 		if act != "" {
 			res["activity"] = act
 		}
-		return c.observeAfterAction(ctx, res, opts.WaitFor, opts.IncludeSnapshot, opts.IncludeScreenshot, opts.AnnotateScreenshot), nil
+		return c.observeAfterAction(ctx, res, opts.ObserveOptions), nil
 
 	case "open_uri":
 		rawURI := strings.TrimSpace(opts.URI)
@@ -1490,7 +1483,7 @@ func (c *Controller) Manage(ctx context.Context, opts ManageOptions) (map[string
 			"executed":  true,
 			"uri":       rawURI,
 		}
-		return c.observeAfterAction(ctx, res, opts.WaitFor, opts.IncludeSnapshot, opts.IncludeScreenshot, opts.AnnotateScreenshot), nil
+		return c.observeAfterAction(ctx, res, opts.ObserveOptions), nil
 
 	case "stop":
 		pkg := strings.TrimSpace(opts.Package)
@@ -1507,7 +1500,7 @@ func (c *Controller) Manage(ctx context.Context, opts ManageOptions) (map[string
 			"executed":  true,
 			"package":   pkg,
 		}
-		return c.observeAfterAction(ctx, res, opts.WaitFor, opts.IncludeSnapshot, opts.IncludeScreenshot, opts.AnnotateScreenshot), nil
+		return c.observeAfterAction(ctx, res, opts.ObserveOptions), nil
 
 	default:
 		return nil, errs.New("INVALID_ARGUMENTS", fmt.Sprintf("Unsupported app_manage operation %q.", opts.Operation), "Use launch, stop, list, current, or open_uri.", nil)
@@ -1539,11 +1532,8 @@ type BatchStep struct {
 
 // BatchOptions configures Controller.Batch.
 type BatchOptions struct {
-	Actions            []BatchStep
-	WaitFor            *WaitOptions
-	IncludeSnapshot    bool
-	IncludeScreenshot  bool
-	AnnotateScreenshot bool
+	Actions []BatchStep
+	ObserveOptions
 }
 
 // Batch runs up to 10 sequential Android actions and takes a single UI snapshot at the end.
@@ -1575,14 +1565,13 @@ func (c *Controller) Batch(ctx context.Context, opts BatchOptions) (map[string]a
 		switch strings.ToLower(strings.TrimSpace(step.Action)) {
 		case "tap":
 			tOpts := TapOptions{
-				Text:            step.Text,
-				ResourceID:      step.ResourceID,
-				X:               step.X,
-				Y:               step.Y,
-				LongPress:       step.LongPress,
-				DurationMS:      step.DurationMS,
-				TapCount:        step.TapCount,
-				IncludeSnapshot: false,
+				Text:       step.Text,
+				ResourceID: step.ResourceID,
+				X:          step.X,
+				Y:          step.Y,
+				LongPress:  step.LongPress,
+				DurationMS: step.DurationMS,
+				TapCount:   step.TapCount,
 			}
 			if b := resolvedCoords[i]; b != nil {
 				cx, cy := b.CX, b.CY
@@ -1591,14 +1580,13 @@ func (c *Controller) Batch(ctx context.Context, opts BatchOptions) (map[string]a
 			stepRes, err = c.Tap(ctx, tOpts)
 		case "swipe":
 			sOpts := SwipeOptions{
-				Direction:       step.Direction,
-				Distance:        step.Distance,
-				X1:              step.X1,
-				Y1:              step.Y1,
-				X2:              step.X2,
-				Y2:              step.Y2,
-				DurationMS:      step.DurationMS,
-				IncludeSnapshot: false,
+				Direction:  step.Direction,
+				Distance:   step.Distance,
+				X1:         step.X1,
+				Y1:         step.Y1,
+				X2:         step.X2,
+				Y2:         step.Y2,
+				DurationMS: step.DurationMS,
 			}
 			if b := resolvedCoords[i]; b != nil && sOpts.Direction != "" && sOpts.X1 == nil {
 				// Compute coordinates from the pre-resolved ref container.
@@ -1636,43 +1624,38 @@ func (c *Controller) Batch(ctx context.Context, opts BatchOptions) (map[string]a
 		case "type":
 			if b := resolvedCoords[i]; b != nil {
 				cx, cy := b.CX, b.CY
-				if _, terr := c.Tap(ctx, TapOptions{X: &cx, Y: &cy, IncludeSnapshot: false}); terr != nil {
+				if _, terr := c.Tap(ctx, TapOptions{X: &cx, Y: &cy}); terr != nil {
 					err = terr
 					break
 				}
 				time.Sleep(150 * time.Millisecond)
 			}
 			stepRes, err = c.Type(ctx, TypeOptions{
-				Text:            step.Text,
-				Clear:           step.Clear,
-				PressEnter:      step.PressEnter,
-				IncludeSnapshot: false,
+				Text:       step.Text,
+				Clear:      step.Clear,
+				PressEnter: step.PressEnter,
 			})
 		case "key":
 			stepRes, err = c.Key(ctx, KeyOptions{
-				Key:             step.Key,
-				LongPress:       step.LongPress,
-				IncludeSnapshot: false,
+				Key:       step.Key,
+				LongPress: step.LongPress,
 			})
 		case "launch":
 			stepRes, err = c.Manage(ctx, ManageOptions{
-				Operation:       "launch",
-				Package:         step.Package,
-				Activity:        step.Activity,
-				IncludeSnapshot: false,
+				Operation: "launch",
+				Package:   step.Package,
+				Activity:  step.Activity,
 			})
 		case "open_uri":
 			stepRes, err = c.Manage(ctx, ManageOptions{
-				Operation:       "open_uri",
-				URI:             step.URI,
-				Package:         step.Package,
-				IncludeSnapshot: false,
+				Operation: "open_uri",
+				URI:       step.URI,
+				Package:   step.Package,
 			})
 		case "stop":
 			stepRes, err = c.Manage(ctx, ManageOptions{
-				Operation:       "stop",
-				Package:         step.Package,
-				IncludeSnapshot: false,
+				Operation: "stop",
+				Package:   step.Package,
 			})
 		case "wait":
 			wOpts := WaitOptions{MS: 500}
@@ -1719,7 +1702,7 @@ func (c *Controller) Batch(ctx context.Context, opts BatchOptions) (map[string]a
 	if stopped != nil {
 		out["stopped"] = stopped
 	}
-	return c.observeAfterAction(ctx, out, opts.WaitFor, opts.IncludeSnapshot, opts.IncludeScreenshot, opts.AnnotateScreenshot), nil
+	return c.observeAfterAction(ctx, out, opts.ObserveOptions), nil
 }
 
 func wrapInputErr(action, stderr string, err error) error {
