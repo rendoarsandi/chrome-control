@@ -61,6 +61,19 @@ func parseAppWaitFor(args map[string]any) (*android.WaitOptions, error) {
 	return w, nil
 }
 
+func parseAppObserveOptions(args map[string]any, defaultSnapshot bool) (android.ObserveOptions, error) {
+	wf, err := parseAppWaitFor(args)
+	if err != nil {
+		return android.ObserveOptions{}, err
+	}
+	return android.ObserveOptions{
+		WaitFor:            wf,
+		IncludeSnapshot:    argBool(args, "snapshot", defaultSnapshot),
+		IncludeScreenshot:  argBool(args, "include_screenshot", false),
+		AnnotateScreenshot: argBool(args, "annotate_screenshot", false),
+	}, nil
+}
+
 func argIntPtr(args map[string]any, key string) *int {
 	v, ok := args[key]
 	if !ok || v == nil {
@@ -229,23 +242,20 @@ func (a *App) registerAppTools() {
 		})),
 		false, true, false, true,
 		func(ctx context.Context, _ *browser.BrowserController, args map[string]any) (mcp.ToolResult, error) {
-			wf, err := parseAppWaitFor(args)
+			obs, err := parseAppObserveOptions(args, true)
 			if err != nil {
 				return mcp.ToolResult{}, err
 			}
 			val, err := a.android.Tap(ctx, android.TapOptions{
-				Ref:                strVal(args, "ref"),
-				Text:               strVal(args, "text"),
-				ResourceID:         strVal(args, "resource_id"),
-				X:                  argIntPtr(args, "x"),
-				Y:                  argIntPtr(args, "y"),
-				LongPress:          argBool(args, "long_press", false),
-				DurationMS:         argInt(args, "duration_ms", 700),
-				TapCount:           argInt(args, "tap_count", 1),
-				WaitFor:            wf,
-				IncludeSnapshot:    argBool(args, "snapshot", true),
-				IncludeScreenshot:  argBool(args, "include_screenshot", false),
-				AnnotateScreenshot: argBool(args, "annotate_screenshot", false),
+				Ref:            strVal(args, "ref"),
+				Text:           strVal(args, "text"),
+				ResourceID:     strVal(args, "resource_id"),
+				X:              argIntPtr(args, "x"),
+				Y:              argIntPtr(args, "y"),
+				LongPress:      argBool(args, "long_press", false),
+				DurationMS:     argInt(args, "duration_ms", 700),
+				TapCount:       argInt(args, "tap_count", 1),
+				ObserveOptions: obs,
 			})
 			if err != nil {
 				return mcp.ToolResult{}, err
@@ -269,23 +279,20 @@ func (a *App) registerAppTools() {
 		})),
 		false, true, false, false,
 		func(ctx context.Context, _ *browser.BrowserController, args map[string]any) (mcp.ToolResult, error) {
-			wf, err := parseAppWaitFor(args)
+			obs, err := parseAppObserveOptions(args, true)
 			if err != nil {
 				return mcp.ToolResult{}, err
 			}
 			val, err := a.android.Swipe(ctx, android.SwipeOptions{
-				Direction:          strVal(args, "direction"),
-				Ref:                strVal(args, "ref"),
-				Distance:           argFloat(args, "distance", 0.55),
-				X1:                 argIntPtr(args, "x1"),
-				Y1:                 argIntPtr(args, "y1"),
-				X2:                 argIntPtr(args, "x2"),
-				Y2:                 argIntPtr(args, "y2"),
-				DurationMS:         argInt(args, "duration_ms", 300),
-				WaitFor:            wf,
-				IncludeSnapshot:    argBool(args, "snapshot", true),
-				IncludeScreenshot:  argBool(args, "include_screenshot", false),
-				AnnotateScreenshot: argBool(args, "annotate_screenshot", false),
+				Direction:      strVal(args, "direction"),
+				Ref:            strVal(args, "ref"),
+				Distance:       argFloat(args, "distance", 0.55),
+				X1:             argIntPtr(args, "x1"),
+				Y1:             argIntPtr(args, "y1"),
+				X2:             argIntPtr(args, "x2"),
+				Y2:             argIntPtr(args, "y2"),
+				DurationMS:     argInt(args, "duration_ms", 300),
+				ObserveOptions: obs,
 			})
 			if err != nil {
 				return mcp.ToolResult{}, err
@@ -309,19 +316,16 @@ func (a *App) registerAppTools() {
 			if !ok {
 				return mcp.ToolResult{}, errs.New("INVALID_ARGUMENTS", "text is required.", "Provide text to type.", nil)
 			}
-			wf, err := parseAppWaitFor(args)
+			obs, err := parseAppObserveOptions(args, true)
 			if err != nil {
 				return mcp.ToolResult{}, err
 			}
 			val, err := a.android.Type(ctx, android.TypeOptions{
-				Ref:                strVal(args, "ref"),
-				Text:               txt,
-				Clear:              argBool(args, "clear", false),
-				PressEnter:         argBool(args, "press_enter", false),
-				WaitFor:            wf,
-				IncludeSnapshot:    argBool(args, "snapshot", true),
-				IncludeScreenshot:  argBool(args, "include_screenshot", false),
-				AnnotateScreenshot: argBool(args, "annotate_screenshot", false),
+				Ref:            strVal(args, "ref"),
+				Text:           txt,
+				Clear:          argBool(args, "clear", false),
+				PressEnter:     argBool(args, "press_enter", false),
+				ObserveOptions: obs,
 			})
 			if err != nil {
 				return mcp.ToolResult{}, err
@@ -339,17 +343,14 @@ func (a *App) registerAppTools() {
 		}), "key"),
 		false, true, false, true,
 		func(ctx context.Context, _ *browser.BrowserController, args map[string]any) (mcp.ToolResult, error) {
-			wf, err := parseAppWaitFor(args)
+			obs, err := parseAppObserveOptions(args, true)
 			if err != nil {
 				return mcp.ToolResult{}, err
 			}
 			val, err := a.android.Key(ctx, android.KeyOptions{
-				Key:                strVal(args, "key"),
-				LongPress:          argBool(args, "long_press", false),
-				WaitFor:            wf,
-				IncludeSnapshot:    argBool(args, "snapshot", true),
-				IncludeScreenshot:  argBool(args, "include_screenshot", false),
-				AnnotateScreenshot: argBool(args, "annotate_screenshot", false),
+				Key:            strVal(args, "key"),
+				LongPress:      argBool(args, "long_press", false),
+				ObserveOptions: obs,
 			})
 			if err != nil {
 				return mcp.ToolResult{}, err
@@ -372,23 +373,20 @@ func (a *App) registerAppTools() {
 		false, true, false, true,
 		func(ctx context.Context, _ *browser.BrowserController, args map[string]any) (mcp.ToolResult, error) {
 			op := strings.ToLower(strVal(args, "operation"))
-			wf, err := parseAppWaitFor(args)
+			// Default snapshot=true for launch/open_uri, false for stop/list/current unless explicitly requested.
+			defaultSnap := op == "launch" || op == "open_uri"
+			obs, err := parseAppObserveOptions(args, defaultSnap)
 			if err != nil {
 				return mcp.ToolResult{}, err
 			}
-			// Default snapshot=true for launch/open_uri, false for stop/list/current unless explicitly requested.
-			defaultSnap := op == "launch" || op == "open_uri"
 			val, err := a.android.Manage(ctx, android.ManageOptions{
-				Operation:          op,
-				Package:            strVal(args, "package"),
-				Activity:           strVal(args, "activity"),
-				URI:                strVal(args, "uri"),
-				Filter:             strVal(args, "filter"),
-				IncludeSystem:      argBool(args, "include_system", false),
-				WaitFor:            wf,
-				IncludeSnapshot:    argBool(args, "snapshot", defaultSnap),
-				IncludeScreenshot:  argBool(args, "include_screenshot", false),
-				AnnotateScreenshot: argBool(args, "annotate_screenshot", false),
+				Operation:      op,
+				Package:        strVal(args, "package"),
+				Activity:       strVal(args, "activity"),
+				URI:            strVal(args, "uri"),
+				Filter:         strVal(args, "filter"),
+				IncludeSystem:  argBool(args, "include_system", false),
+				ObserveOptions: obs,
 			})
 			if err != nil {
 				return mcp.ToolResult{}, err
@@ -523,16 +521,13 @@ func (a *App) registerAppTools() {
 				}
 				steps = append(steps, step)
 			}
-			wf, err := parseAppWaitFor(args)
+			obs, err := parseAppObserveOptions(args, true)
 			if err != nil {
 				return mcp.ToolResult{}, err
 			}
 			val, err := a.android.Batch(ctx, android.BatchOptions{
-				Actions:            steps,
-				WaitFor:            wf,
-				IncludeSnapshot:    argBool(args, "snapshot", true),
-				IncludeScreenshot:  argBool(args, "include_screenshot", false),
-				AnnotateScreenshot: argBool(args, "annotate_screenshot", false),
+				Actions:        steps,
+				ObserveOptions: obs,
 			})
 			if err != nil {
 				return mcp.ToolResult{}, err

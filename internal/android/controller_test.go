@@ -335,7 +335,7 @@ func TestControllerActionsAndBatch(t *testing.T) {
 			{Action: "tap", Ref: "a3"},
 			{Action: "key", Key: "back"},
 		},
-		IncludeSnapshot: true,
+		ObserveOptions: ObserveOptions{IncludeSnapshot: true},
 	})
 	if err != nil {
 		t.Fatalf("Batch error: %v", err)
@@ -365,7 +365,7 @@ func TestControllerActionsAndBatch(t *testing.T) {
 	}
 
 	// 4. Reject non-ASCII cleanly
-	if _, err := ctrl.Type(ctx, TypeOptions{Text: "halo 🚀", IncludeSnapshot: false}); err == nil {
+	if _, err := ctrl.Type(ctx, TypeOptions{Text: "halo 🚀"}); err == nil {
 		t.Fatalf("expected error on non-ASCII text")
 	}
 
@@ -1317,12 +1317,14 @@ func TestObserveAfterActionWaitForCompletesBeforeScreencap(t *testing.T) {
 	ctrl := NewController(cfg, Options{ADBRunner: runner, ADBBytesRunner: bytesRunner})
 	x, y := 100, 200
 	res, err := ctrl.Tap(ctx, TapOptions{
-		X:                  &x,
-		Y:                  &y,
-		WaitFor:            &WaitOptions{Text: "Send", TimeoutMS: 3000},
-		IncludeSnapshot:    true,
-		IncludeScreenshot:  true,
-		AnnotateScreenshot: true,
+		X: &x,
+		Y: &y,
+		ObserveOptions: ObserveOptions{
+			WaitFor:            &WaitOptions{Text: "Send", TimeoutMS: 3000},
+			IncludeSnapshot:    true,
+			IncludeScreenshot:  true,
+			AnnotateScreenshot: true,
+		},
 	})
 	if err != nil {
 		t.Fatalf("Tap with wait_for failed: %v", err)

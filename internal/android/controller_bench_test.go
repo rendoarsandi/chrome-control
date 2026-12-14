@@ -314,11 +314,13 @@ func BenchmarkControllerTapSnapshotAndScreenshot(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		ctrl := newVisualBenchController(b, pngBytes, false, &totalCalls)
 		res, err := ctrl.Tap(ctx, TapOptions{
-			X:                  &x,
-			Y:                  &y,
-			IncludeSnapshot:    true,
-			IncludeScreenshot:  true,
-			AnnotateScreenshot: true,
+			X: &x,
+			Y: &y,
+			ObserveOptions: ObserveOptions{
+				IncludeSnapshot:    true,
+				IncludeScreenshot:  true,
+				AnnotateScreenshot: true,
+			},
 		})
 		if err != nil {
 			b.Fatalf("Tap failed: %v", err)
