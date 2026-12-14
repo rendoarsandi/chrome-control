@@ -989,20 +989,25 @@ func (c *BrowserController) ListOrSaveDownloads(ctx context.Context, tabID, oper
 	if operation == "" {
 		operation = "list"
 	}
-	ps.mu.Lock()
-	records := append([]*DownloadRecord(nil), ps.downloads...)
-	ps.mu.Unlock()
-
 	if operation == "list" {
-		if records == nil {
-			records = []*DownloadRecord{}
+		c.mu.Lock()
+		ps.mu.Lock()
+		out := make([]*DownloadRecord, 0, len(ps.downloads))
+		for _, r := range ps.downloads {
+			cp := *r
+			out = append(out, &cp)
 		}
-		return map[string]any{"tab_id": id, "downloads": records}, nil
+		ps.mu.Unlock()
+		c.mu.Unlock()
+		return map[string]any{"tab_id": id, "downloads": out}, nil
 	}
 	if operation == "save" {
 		if destPath == "" || !filepath.IsAbs(destPath) {
 			return nil, errs.New("DOWNLOAD_PATH_INVALID", "Download output path must be an absolute local path.", "Use the full path on the machine running the MCP server.", nil)
 		}
+		ps.mu.Lock()
+		records := append([]*DownloadRecord(nil), ps.downloads...)
+		ps.mu.Unlock()
 		var rec *DownloadRecord
 		if downloadID != "" {
 			for _, r := range records {
@@ -1019,17 +1024,26 @@ func (c *BrowserController) ListOrSaveDownloads(ctx context.Context, tabID, oper
 		}
 		// Wait briefly if download is still completing.
 		deadline := time.Now().Add(time.Duration(c.Config.ActionTimeout) * time.Millisecond)
-		for rec.Status == "pending" && time.Now().Before(deadline) {
+		for time.Now().Before(deadline) {
+			c.mu.Lock()
+			status := rec.Status
+			c.mu.Unlock()
+			if status != "pending" {
+				break
+			}
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			case <-time.After(100 * time.Millisecond):
 			}
 		}
-		if rec.Path == "" {
+		c.mu.Lock()
+		srcPath := rec.Path
+		c.mu.Unlock()
+		if srcPath == "" {
 			return nil, errs.New("DOWNLOAD_UNAVAILABLE", "The downloaded file is not yet available on disk.", "Check browser_downloads({ operation: \"list\" }) or download from a desktop Chromium host.", nil)
 		}
-		src, err := os.Open(rec.Path)
+		src, err := os.Open(srcPath)
 		if err != nil {
 			return nil, err
 		}
@@ -1045,9 +1059,12 @@ func (c *BrowserController) ListOrSaveDownloads(ctx context.Context, tabID, oper
 		if err := dst.Close(); err != nil {
 			return nil, err
 		}
+		c.mu.Lock()
 		rec.SavedPath = destPath
 		rec.Status = "completed"
-		return map[string]any{"tab_id": id, "saved": true, "path": destPath, "download": rec}, nil
+		cp := *rec
+		c.mu.Unlock()
+		return map[string]any{"tab_id": id, "saved": true, "path": destPath, "download": &cp}, nil
 	}
 	return nil, errs.New("DOWNLOAD_OPERATION_INVALID", "Unknown download operation: "+operation, `Use "list" or "save".`, nil)
 }

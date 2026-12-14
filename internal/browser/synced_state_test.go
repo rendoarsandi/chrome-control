@@ -21,11 +21,15 @@ type syncedMockCDP struct {
 	server *httptest.Server
 	rtt    time.Duration
 
-	mu           sync.Mutex
-	targets      []map[string]any
-	nextTargetID int
-	nextCtxID    int
-	methodCounts map[string]int
+	mu                       sync.Mutex
+	conn                     *websocket.Conn
+	writeMu                  *sync.Mutex
+	targets                  []map[string]any
+	nextTargetID             int
+	nextCtxID                int
+	methodCounts             map[string]int
+	rejectSetDiscoverTargets bool
+	discoverTargets          bool
 }
 
 func newSyncedMockCDP(t *testing.T, rtt time.Duration) *syncedMockCDP {
@@ -57,6 +61,10 @@ func newSyncedMockCDP(t *testing.T, rtt time.Duration) *syncedMockCDP {
 		defer conn.Close()
 
 		var writeMu sync.Mutex
+		m.mu.Lock()
+		m.conn = conn
+		m.writeMu = &writeMu
+		m.mu.Unlock()
 		for {
 			_, msg, err := conn.ReadMessage()
 			if err != nil {
@@ -77,7 +85,7 @@ func newSyncedMockCDP(t *testing.T, rtt time.Duration) *syncedMockCDP {
 				m.methodCounts[req.Method]++
 				m.mu.Unlock()
 
-				resp := m.handle(req.ID, req.SessionID, req.Method, req.Params)
+				resp := m.handle(conn, &writeMu, req.ID, req.SessionID, req.Method, req.Params)
 
 				writeMu.Lock()
 				_ = conn.WriteJSON(resp)
@@ -103,7 +111,7 @@ func (m *syncedMockCDP) count(method string) int {
 	return m.methodCounts[method]
 }
 
-func (m *syncedMockCDP) handle(id int64, sessionID, method string, params map[string]any) map[string]any {
+func (m *syncedMockCDP) handle(conn *websocket.Conn, writeMu *sync.Mutex, id int64, sessionID, method string, params map[string]any) map[string]any {
 	if m.rtt > 0 {
 		time.Sleep(m.rtt)
 	}
@@ -113,6 +121,28 @@ func (m *syncedMockCDP) handle(id int64, sessionID, method string, params map[st
 	}
 
 	switch method {
+	case "Target.setDiscoverTargets":
+		m.mu.Lock()
+		reject := m.rejectSetDiscoverTargets
+		if !reject {
+			m.discoverTargets = true
+		}
+		infos := make([]map[string]any, len(m.targets))
+		copy(infos, m.targets)
+		m.mu.Unlock()
+		if reject {
+			resp["error"] = map[string]any{"code": -32601, "message": "'Target.setDiscoverTargets' wasn't found"}
+			return resp
+		}
+		for _, info := range infos {
+			writeMu.Lock()
+			_ = conn.WriteJSON(map[string]any{
+				"method": "Target.targetCreated",
+				"params": map[string]any{"targetInfo": info},
+			})
+			writeMu.Unlock()
+		}
+		resp["result"] = map[string]any{}
 	case "Target.getTargets":
 		m.mu.Lock()
 		infos := make([]map[string]any, len(m.targets))
@@ -127,13 +157,23 @@ func (m *syncedMockCDP) handle(id int64, sessionID, method string, params map[st
 		m.mu.Lock()
 		m.nextTargetID++
 		tid := fmt.Sprintf("T%d", m.nextTargetID)
-		m.targets = append(m.targets, map[string]any{
+		info := map[string]any{
 			"targetId": tid,
 			"type":     "page",
 			"title":    "NewTab",
 			"url":      targetURL,
-		})
+		}
+		m.targets = append(m.targets, info)
+		push := m.discoverTargets
 		m.mu.Unlock()
+		if push {
+			writeMu.Lock()
+			_ = conn.WriteJSON(map[string]any{
+				"method": "Target.targetCreated",
+				"params": map[string]any{"targetInfo": info},
+			})
+			writeMu.Unlock()
+		}
 		resp["result"] = map[string]any{"targetId": tid}
 	case "Target.attachToTarget":
 		tid, _ := params["targetId"].(string)
@@ -240,194 +280,214 @@ func newSyncedBenchController(t *testing.T, mock *syncedMockCDP) (*browser.Brows
 }
 
 // TestSyncedPageStateRPCCounts verifies exact Target.getTargets and Target.activateTarget
-// counts across all six audited browser flows so redundant re-resolution regressions fail immediately.
+// counts across all audited browser flows in both push-discovery mode (0 steady-state
+// Target.getTargets calls) and fallback polling mode.
 func TestSyncedPageStateRPCCounts(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("SelectTab", func(t *testing.T) {
-		mock := newSyncedMockCDP(t, 0)
-		ctrl, tabID := newSyncedBenchController(t, mock)
-		mock.resetCounts()
+	modes := []struct {
+		name           string
+		rejectDiscover bool
+		wantSingle     int
+		wantActionObs  int
+		wantNewTab     int
+	}{
+		{name: "push_discovery", rejectDiscover: false, wantSingle: 0, wantActionObs: 0, wantNewTab: 0},
+		{name: "fallback_polling", rejectDiscover: true, wantSingle: 1, wantActionObs: 2, wantNewTab: 1},
+	}
 
-		snap, err := ctrl.SelectTab(ctx, tabID)
-		if err != nil {
-			t.Fatalf("SelectTab: %v", err)
-		}
-		if snap["tab_id"] != tabID {
-			t.Fatalf("expected tab_id=%s, got %#v", tabID, snap["tab_id"])
-		}
-		if got := mock.count("Target.getTargets"); got != 1 {
-			t.Fatalf("SelectTab Target.getTargets = %d, want 1", got)
-		}
-		if got := mock.count("Target.activateTarget"); got != 1 {
-			t.Fatalf("SelectTab Target.activateTarget = %d, want 1", got)
-		}
-	})
+	for _, mode := range modes {
+		t.Run(mode.name, func(t *testing.T) {
+			newMock := func(t *testing.T) *syncedMockCDP {
+				m := newSyncedMockCDP(t, 0)
+				m.rejectSetDiscoverTargets = mode.rejectDiscover
+				return m
+			}
 
-	t.Run("NewTab", func(t *testing.T) {
-		mock := newSyncedMockCDP(t, 0)
-		ctrl, _ := newSyncedBenchController(t, mock)
-		mock.resetCounts()
+			t.Run("SelectTab", func(t *testing.T) {
+				mock := newMock(t)
+				ctrl, tabID := newSyncedBenchController(t, mock)
+				mock.resetCounts()
 
-		snap, err := ctrl.NewTab(ctx, "about:blank")
-		if err != nil {
-			t.Fatalf("NewTab: %v", err)
-		}
-		if snap["tab_id"] == "" {
-			t.Fatalf("expected non-empty tab_id in snapshot: %#v", snap)
-		}
-		if got := mock.count("Target.getTargets"); got != 1 {
-			t.Fatalf("NewTab Target.getTargets = %d, want 1", got)
-		}
-		if got := mock.count("Target.activateTarget"); got != 1 {
-			t.Fatalf("NewTab Target.activateTarget = %d, want 1", got)
-		}
-	})
+				snap, err := ctrl.SelectTab(ctx, tabID)
+				if err != nil {
+					t.Fatalf("SelectTab: %v", err)
+				}
+				if snap["tab_id"] != tabID {
+					t.Fatalf("expected tab_id=%s, got %#v", tabID, snap["tab_id"])
+				}
+				if got := mock.count("Target.getTargets"); got != mode.wantSingle {
+					t.Fatalf("SelectTab Target.getTargets = %d, want %d", got, mode.wantSingle)
+				}
+				if got := mock.count("Target.activateTarget"); got != 1 {
+					t.Fatalf("SelectTab Target.activateTarget = %d, want 1", got)
+				}
+			})
 
-	t.Run("EvaluateWithSnapshot", func(t *testing.T) {
-		mock := newSyncedMockCDP(t, 0)
-		ctrl, tabID := newSyncedBenchController(t, mock)
-		mock.resetCounts()
+			t.Run("NewTab", func(t *testing.T) {
+				mock := newMock(t)
+				ctrl, _ := newSyncedBenchController(t, mock)
+				mock.resetCounts()
 
-		out, err := ctrl.Evaluate(ctx, tabID, "", "42", true)
-		if err != nil {
-			t.Fatalf("Evaluate: %v", err)
-		}
-		if out["snapshot"] == nil {
-			t.Fatalf("expected snapshot in Evaluate output: %#v", out)
-		}
-		if got := mock.count("Target.getTargets"); got != 1 {
-			t.Fatalf("Evaluate Target.getTargets = %d, want 1", got)
-		}
-		if got := mock.count("Target.activateTarget"); got != 0 {
-			t.Fatalf("Evaluate Target.activateTarget = %d, want 0", got)
-		}
-	})
+				snap, err := ctrl.NewTab(ctx, "about:blank")
+				if err != nil {
+					t.Fatalf("NewTab: %v", err)
+				}
+				if snap["tab_id"] == "" {
+					t.Fatalf("expected non-empty tab_id in snapshot: %#v", snap)
+				}
+				if got := mock.count("Target.getTargets"); got != mode.wantNewTab {
+					t.Fatalf("NewTab Target.getTargets = %d, want %d", got, mode.wantNewTab)
+				}
+				if got := mock.count("Target.activateTarget"); got != 1 {
+					t.Fatalf("NewTab Target.activateTarget = %d, want 1", got)
+				}
+			})
 
-	t.Run("EventsForPageAndEnsureRuntimeEnabledForPage", func(t *testing.T) {
-		mock := newSyncedMockCDP(t, 0)
-		ctrl, tabID := newSyncedBenchController(t, mock)
-		mock.resetCounts()
+			t.Run("EvaluateWithSnapshot", func(t *testing.T) {
+				mock := newMock(t)
+				ctrl, tabID := newSyncedBenchController(t, mock)
+				mock.resetCounts()
 
-		ps, id, err := ctrl.Page(ctx, tabID, false)
-		if err != nil {
-			t.Fatalf("Page: %v", err)
-		}
-		eid, stream, newlyStarted, err := ctrl.EventsForPage(ctx, ps, id)
-		if err != nil {
-			t.Fatalf("EventsForPage: %v", err)
-		}
-		if eid != tabID || stream == nil || !newlyStarted {
-			t.Fatalf("unexpected EventsForPage result: id=%q stream=%v newlyStarted=%v", eid, stream != nil, newlyStarted)
-		}
-		if err := ctrl.EnsureRuntimeEnabledForPage(ctx, ps); err != nil {
-			t.Fatalf("EnsureRuntimeEnabledForPage: %v", err)
-		}
-		if got := mock.count("Target.getTargets"); got != 1 {
-			t.Fatalf("EventsForPage+EnsureRuntimeEnabledForPage Target.getTargets = %d, want 1", got)
-		}
-		if got := mock.count("Target.activateTarget"); got != 0 {
-			t.Fatalf("EventsForPage+EnsureRuntimeEnabledForPage Target.activateTarget = %d, want 0", got)
-		}
-		if got := mock.count("Runtime.enable"); got != 1 {
-			t.Fatalf("Runtime.enable = %d, want 1", got)
-		}
-	})
+				out, err := ctrl.Evaluate(ctx, tabID, "", "42", true)
+				if err != nil {
+					t.Fatalf("Evaluate: %v", err)
+				}
+				if out["snapshot"] == nil {
+					t.Fatalf("expected snapshot in Evaluate output: %#v", out)
+				}
+				if got := mock.count("Target.getTargets"); got != mode.wantSingle {
+					t.Fatalf("Evaluate Target.getTargets = %d, want %d", got, mode.wantSingle)
+				}
+				if got := mock.count("Target.activateTarget"); got != 0 {
+					t.Fatalf("Evaluate Target.activateTarget = %d, want 0", got)
+				}
+			})
 
-	t.Run("WaitForLoadStateNetworkIdle", func(t *testing.T) {
-		mock := newSyncedMockCDP(t, 0)
-		ctrl, tabID := newSyncedBenchController(t, mock)
-		mock.resetCounts()
+			t.Run("EventsForPageAndEnsureRuntimeEnabledForPage", func(t *testing.T) {
+				mock := newMock(t)
+				ctrl, tabID := newSyncedBenchController(t, mock)
+				mock.resetCounts()
 
-		res, err := ctrl.WaitForLoadState(ctx, tabID, "networkidle")
-		if err != nil {
-			t.Fatalf("WaitForLoadState: %v", err)
-		}
-		if res["loaded"] != true {
-			t.Fatalf("expected loaded=true, got %#v", res)
-		}
-		if got := mock.count("Target.getTargets"); got != 1 {
-			t.Fatalf("WaitForLoadState(networkidle) Target.getTargets = %d, want 1", got)
-		}
-		if got := mock.count("Target.activateTarget"); got != 0 {
-			t.Fatalf("WaitForLoadState(networkidle) Target.activateTarget = %d, want 0", got)
-		}
-	})
+				ps, id, err := ctrl.Page(ctx, tabID, false)
+				if err != nil {
+					t.Fatalf("Page: %v", err)
+				}
+				eid, stream, newlyStarted, err := ctrl.EventsForPage(ctx, ps, id)
+				if err != nil {
+					t.Fatalf("EventsForPage: %v", err)
+				}
+				if eid != tabID || stream == nil || !newlyStarted {
+					t.Fatalf("unexpected EventsForPage result: id=%q stream=%v newlyStarted=%v", eid, stream != nil, newlyStarted)
+				}
+				if err := ctrl.EnsureRuntimeEnabledForPage(ctx, ps); err != nil {
+					t.Fatalf("EnsureRuntimeEnabledForPage: %v", err)
+				}
+				if got := mock.count("Target.getTargets"); got != mode.wantSingle {
+					t.Fatalf("EventsForPage+EnsureRuntimeEnabledForPage Target.getTargets = %d, want %d", got, mode.wantSingle)
+				}
+				if got := mock.count("Target.activateTarget"); got != 0 {
+					t.Fatalf("EventsForPage+EnsureRuntimeEnabledForPage Target.activateTarget = %d, want 0", got)
+				}
+				if got := mock.count("Runtime.enable"); got != 1 {
+					t.Fatalf("Runtime.enable = %d, want 1", got)
+				}
+			})
 
-	t.Run("WaitForNetworkIdle", func(t *testing.T) {
-		mock := newSyncedMockCDP(t, 0)
-		ctrl, tabID := newSyncedBenchController(t, mock)
-		ps, id, err := ctrl.Page(ctx, tabID, false)
-		if err != nil {
-			t.Fatalf("Page: %v", err)
-		}
-		mock.resetCounts()
+			t.Run("WaitForLoadStateNetworkIdle", func(t *testing.T) {
+				mock := newMock(t)
+				ctrl, tabID := newSyncedBenchController(t, mock)
+				mock.resetCounts()
 
-		res, err := ctrl.WaitFor(ctx, ps, &browser.WaitCondition{
-			NetworkIdle: true,
-			IdleMS:      100,
-			TimeoutMS:   2000,
-		}, id)
-		if err != nil {
-			t.Fatalf("WaitFor: %v", err)
-		}
-		if res["matched"] != true {
-			t.Fatalf("expected matched=true, got %#v", res)
-		}
-		if got := mock.count("Target.getTargets"); got != 0 {
-			t.Fatalf("WaitFor(network_idle) Target.getTargets = %d, want 0", got)
-		}
-	})
+				res, err := ctrl.WaitForLoadState(ctx, tabID, "networkidle")
+				if err != nil {
+					t.Fatalf("WaitForLoadState: %v", err)
+				}
+				if res["loaded"] != true {
+					t.Fatalf("expected loaded=true, got %#v", res)
+				}
+				if got := mock.count("Target.getTargets"); got != mode.wantSingle {
+					t.Fatalf("WaitForLoadState(networkidle) Target.getTargets = %d, want %d", got, mode.wantSingle)
+				}
+				if got := mock.count("Target.activateTarget"); got != 0 {
+					t.Fatalf("WaitForLoadState(networkidle) Target.activateTarget = %d, want 0", got)
+				}
+			})
 
-	t.Run("ActionAndScreenshotFromSynced", func(t *testing.T) {
-		mock := newSyncedMockCDP(t, 0)
-		ctrl, tabID := newSyncedBenchController(t, mock)
-		mock.resetCounts()
+			t.Run("WaitForNetworkIdle", func(t *testing.T) {
+				mock := newMock(t)
+				ctrl, tabID := newSyncedBenchController(t, mock)
+				ps, id, err := ctrl.Page(ctx, tabID, false)
+				if err != nil {
+					t.Fatalf("Page: %v", err)
+				}
+				mock.resetCounts()
 
-		if _, err := ctrl.Action(ctx, "press", browser.ActionArgs{
-			TabID: tabID,
-			Key:   "Enter",
-		}); err != nil {
-			t.Fatalf("Action: %v", err)
-		}
-		data, _, err := ctrl.ScreenshotFromSynced(ctx, browser.ScreenshotOptions{TabID: tabID})
-		if err != nil {
-			t.Fatalf("ScreenshotFromSynced: %v", err)
-		}
-		if data == "" {
-			t.Fatalf("expected non-empty screenshot data")
-		}
-		// 1 for Action entry Page() + 1 for Observe popup detection SyncPages() + 0 for ScreenshotFromSynced().
-		if got := mock.count("Target.getTargets"); got != 2 {
-			t.Fatalf("Action+ScreenshotFromSynced Target.getTargets = %d, want 2", got)
-		}
-		if got := mock.count("Target.activateTarget"); got != 0 {
-			t.Fatalf("Action+ScreenshotFromSynced Target.activateTarget = %d, want 0", got)
-		}
-	})
+				res, err := ctrl.WaitFor(ctx, ps, &browser.WaitCondition{
+					NetworkIdle: true,
+					IdleMS:      100,
+					TimeoutMS:   2000,
+				}, id)
+				if err != nil {
+					t.Fatalf("WaitFor: %v", err)
+				}
+				if res["matched"] != true {
+					t.Fatalf("expected matched=true, got %#v", res)
+				}
+				if got := mock.count("Target.getTargets"); got != 0 {
+					t.Fatalf("WaitFor(network_idle) Target.getTargets = %d, want 0", got)
+				}
+			})
 
-	t.Run("BatchAndScreenshotFromSynced", func(t *testing.T) {
-		mock := newSyncedMockCDP(t, 0)
-		ctrl, tabID := newSyncedBenchController(t, mock)
-		mock.resetCounts()
+			t.Run("ActionAndScreenshotFromSynced", func(t *testing.T) {
+				mock := newMock(t)
+				ctrl, tabID := newSyncedBenchController(t, mock)
+				mock.resetCounts()
 
-		if _, err := ctrl.Batch(ctx, tabID, []browser.PlannedAction{
-			{Action: "press", Key: "Enter"},
-		}, nil, true); err != nil {
-			t.Fatalf("Batch: %v", err)
-		}
-		data, _, err := ctrl.ScreenshotFromSynced(ctx, browser.ScreenshotOptions{TabID: tabID})
-		if err != nil {
-			t.Fatalf("ScreenshotFromSynced: %v", err)
-		}
-		if data == "" {
-			t.Fatalf("expected non-empty screenshot data")
-		}
-		// 1 for Batch entry Page() + 1 for Observe popup detection SyncPages() + 0 for ScreenshotFromSynced().
-		if got := mock.count("Target.getTargets"); got != 2 {
-			t.Fatalf("Batch+ScreenshotFromSynced Target.getTargets = %d, want 2", got)
-		}
-	})
+				if _, err := ctrl.Action(ctx, "press", browser.ActionArgs{
+					TabID: tabID,
+					Key:   "Enter",
+				}); err != nil {
+					t.Fatalf("Action: %v", err)
+				}
+				data, _, err := ctrl.ScreenshotFromSynced(ctx, browser.ScreenshotOptions{TabID: tabID})
+				if err != nil {
+					t.Fatalf("ScreenshotFromSynced: %v", err)
+				}
+				if data == "" {
+					t.Fatalf("expected non-empty screenshot data")
+				}
+				if got := mock.count("Target.getTargets"); got != mode.wantActionObs {
+					t.Fatalf("Action+ScreenshotFromSynced Target.getTargets = %d, want %d", got, mode.wantActionObs)
+				}
+				if got := mock.count("Target.activateTarget"); got != 0 {
+					t.Fatalf("Action+ScreenshotFromSynced Target.activateTarget = %d, want 0", got)
+				}
+			})
+
+			t.Run("BatchAndScreenshotFromSynced", func(t *testing.T) {
+				mock := newMock(t)
+				ctrl, tabID := newSyncedBenchController(t, mock)
+				mock.resetCounts()
+
+				if _, err := ctrl.Batch(ctx, tabID, []browser.PlannedAction{
+					{Action: "press", Key: "Enter"},
+				}, nil, true); err != nil {
+					t.Fatalf("Batch: %v", err)
+				}
+				data, _, err := ctrl.ScreenshotFromSynced(ctx, browser.ScreenshotOptions{TabID: tabID})
+				if err != nil {
+					t.Fatalf("ScreenshotFromSynced: %v", err)
+				}
+				if data == "" {
+					t.Fatalf("expected non-empty screenshot data")
+				}
+				if got := mock.count("Target.getTargets"); got != mode.wantActionObs {
+					t.Fatalf("Batch+ScreenshotFromSynced Target.getTargets = %d, want %d", got, mode.wantActionObs)
+				}
+			})
+		})
+	}
 }
 
 func TestSyncedPageState20msRTTBenchmark(t *testing.T) {
@@ -442,146 +502,167 @@ func TestSyncedPageState20msRTTBenchmark(t *testing.T) {
 		wantActivate   int
 		elapsed        time.Duration
 	}
-	var results []flowResult
 
-	// 1. SelectTab
-	{
-		mock := newSyncedMockCDP(t, rtt)
-		ctrl, tabID := newSyncedBenchController(t, mock)
-		mock.resetCounts()
-		start := time.Now()
-		if _, err := ctrl.SelectTab(ctx, tabID); err != nil {
-			t.Fatalf("SelectTab: %v", err)
-		}
-		results = append(results, flowResult{
-			name:           "SelectTab",
-			getTargets:     mock.count("Target.getTargets"),
-			activateTarget: mock.count("Target.activateTarget"),
-			wantGetTargets: 1,
-			wantActivate:   1,
-			elapsed:        time.Since(start),
-		})
+	modes := []struct {
+		name           string
+		rejectDiscover bool
+		wantSingle     int
+		wantActionObs  int
+		wantNewTab     int
+	}{
+		{name: "push_discovery", rejectDiscover: false, wantSingle: 0, wantActionObs: 0, wantNewTab: 0},
+		{name: "fallback_polling", rejectDiscover: true, wantSingle: 1, wantActionObs: 2, wantNewTab: 1},
 	}
 
-	// 2. NewTab
-	{
-		mock := newSyncedMockCDP(t, rtt)
-		ctrl, _ := newSyncedBenchController(t, mock)
-		mock.resetCounts()
-		start := time.Now()
-		if _, err := ctrl.NewTab(ctx, "about:blank"); err != nil {
-			t.Fatalf("NewTab: %v", err)
-		}
-		results = append(results, flowResult{
-			name:           "NewTab",
-			getTargets:     mock.count("Target.getTargets"),
-			activateTarget: mock.count("Target.activateTarget"),
-			wantGetTargets: 1,
-			wantActivate:   1,
-			elapsed:        time.Since(start),
-		})
-	}
+	for _, mode := range modes {
+		t.Run(mode.name, func(t *testing.T) {
+			newMock := func(t *testing.T) *syncedMockCDP {
+				m := newSyncedMockCDP(t, rtt)
+				m.rejectSetDiscoverTargets = mode.rejectDiscover
+				return m
+			}
+			var results []flowResult
 
-	// 3. Evaluate with snapshot
-	{
-		mock := newSyncedMockCDP(t, rtt)
-		ctrl, tabID := newSyncedBenchController(t, mock)
-		mock.resetCounts()
-		start := time.Now()
-		if _, err := ctrl.Evaluate(ctx, tabID, "", "42", true); err != nil {
-			t.Fatalf("Evaluate: %v", err)
-		}
-		results = append(results, flowResult{
-			name:           "Evaluate(snapshot=true)",
-			getTargets:     mock.count("Target.getTargets"),
-			activateTarget: mock.count("Target.activateTarget"),
-			wantGetTargets: 1,
-			wantActivate:   0,
-			elapsed:        time.Since(start),
-		})
-	}
+			// 1. SelectTab
+			{
+				mock := newMock(t)
+				ctrl, tabID := newSyncedBenchController(t, mock)
+				mock.resetCounts()
+				start := time.Now()
+				if _, err := ctrl.SelectTab(ctx, tabID); err != nil {
+					t.Fatalf("SelectTab: %v", err)
+				}
+				results = append(results, flowResult{
+					name:           "SelectTab",
+					getTargets:     mock.count("Target.getTargets"),
+					activateTarget: mock.count("Target.activateTarget"),
+					wantGetTargets: mode.wantSingle,
+					wantActivate:   1,
+					elapsed:        time.Since(start),
+				})
+			}
 
-	// 4. Console messages (Page + EventsForPage + EnsureRuntimeEnabledForPage)
-	{
-		mock := newSyncedMockCDP(t, rtt)
-		ctrl, tabID := newSyncedBenchController(t, mock)
-		mock.resetCounts()
-		start := time.Now()
-		ps, id, err := ctrl.Page(ctx, tabID, false)
-		if err != nil {
-			t.Fatalf("Page: %v", err)
-		}
-		if _, _, _, err := ctrl.EventsForPage(ctx, ps, id); err != nil {
-			t.Fatalf("EventsForPage: %v", err)
-		}
-		if err := ctrl.EnsureRuntimeEnabledForPage(ctx, ps); err != nil {
-			t.Fatalf("EnsureRuntimeEnabledForPage: %v", err)
-		}
-		results = append(results, flowResult{
-			name:           "ConsoleMessages(Events+Runtime)",
-			getTargets:     mock.count("Target.getTargets"),
-			activateTarget: mock.count("Target.activateTarget"),
-			wantGetTargets: 1,
-			wantActivate:   0,
-			elapsed:        time.Since(start),
-		})
-	}
+			// 2. NewTab
+			{
+				mock := newMock(t)
+				ctrl, _ := newSyncedBenchController(t, mock)
+				mock.resetCounts()
+				start := time.Now()
+				if _, err := ctrl.NewTab(ctx, "about:blank"); err != nil {
+					t.Fatalf("NewTab: %v", err)
+				}
+				results = append(results, flowResult{
+					name:           "NewTab",
+					getTargets:     mock.count("Target.getTargets"),
+					activateTarget: mock.count("Target.activateTarget"),
+					wantGetTargets: mode.wantNewTab,
+					wantActivate:   1,
+					elapsed:        time.Since(start),
+				})
+			}
 
-	// 5. WaitForLoadState("networkidle")
-	{
-		mock := newSyncedMockCDP(t, rtt)
-		ctrl, tabID := newSyncedBenchController(t, mock)
-		if _, _, _, err := ctrl.Events(ctx, tabID); err != nil {
-			t.Fatalf("Events warmup: %v", err)
-		}
-		time.Sleep(550 * time.Millisecond)
-		mock.resetCounts()
-		start := time.Now()
-		if _, err := ctrl.WaitForLoadState(ctx, tabID, "networkidle"); err != nil {
-			t.Fatalf("WaitForLoadState: %v", err)
-		}
-		results = append(results, flowResult{
-			name:           "WaitForLoadState(networkidle)",
-			getTargets:     mock.count("Target.getTargets"),
-			activateTarget: mock.count("Target.activateTarget"),
-			wantGetTargets: 1,
-			wantActivate:   0,
-			elapsed:        time.Since(start),
-		})
-	}
+			// 3. Evaluate with snapshot
+			{
+				mock := newMock(t)
+				ctrl, tabID := newSyncedBenchController(t, mock)
+				mock.resetCounts()
+				start := time.Now()
+				if _, err := ctrl.Evaluate(ctx, tabID, "", "42", true); err != nil {
+					t.Fatalf("Evaluate: %v", err)
+				}
+				results = append(results, flowResult{
+					name:           "Evaluate(snapshot=true)",
+					getTargets:     mock.count("Target.getTargets"),
+					activateTarget: mock.count("Target.activateTarget"),
+					wantGetTargets: mode.wantSingle,
+					wantActivate:   0,
+					elapsed:        time.Since(start),
+				})
+			}
 
-	// 6. Action + ScreenshotFromSynced (observedResult pattern)
-	{
-		mock := newSyncedMockCDP(t, rtt)
-		ctrl, tabID := newSyncedBenchController(t, mock)
-		mock.resetCounts()
-		start := time.Now()
-		if _, err := ctrl.Action(ctx, "press", browser.ActionArgs{
-			TabID: tabID,
-			Key:   "Enter",
-		}); err != nil {
-			t.Fatalf("Action: %v", err)
-		}
-		if _, _, err := ctrl.ScreenshotFromSynced(ctx, browser.ScreenshotOptions{TabID: tabID}); err != nil {
-			t.Fatalf("ScreenshotFromSynced: %v", err)
-		}
-		results = append(results, flowResult{
-			name:           "Action+Screenshot",
-			getTargets:     mock.count("Target.getTargets"),
-			activateTarget: mock.count("Target.activateTarget"),
-			wantGetTargets: 2,
-			wantActivate:   0,
-			elapsed:        time.Since(start),
-		})
-	}
+			// 4. Console messages (Page + EventsForPage + EnsureRuntimeEnabledForPage)
+			{
+				mock := newMock(t)
+				ctrl, tabID := newSyncedBenchController(t, mock)
+				mock.resetCounts()
+				start := time.Now()
+				ps, id, err := ctrl.Page(ctx, tabID, false)
+				if err != nil {
+					t.Fatalf("Page: %v", err)
+				}
+				if _, _, _, err := ctrl.EventsForPage(ctx, ps, id); err != nil {
+					t.Fatalf("EventsForPage: %v", err)
+				}
+				if err := ctrl.EnsureRuntimeEnabledForPage(ctx, ps); err != nil {
+					t.Fatalf("EnsureRuntimeEnabledForPage: %v", err)
+				}
+				results = append(results, flowResult{
+					name:           "ConsoleMessages(Events+Runtime)",
+					getTargets:     mock.count("Target.getTargets"),
+					activateTarget: mock.count("Target.activateTarget"),
+					wantGetTargets: mode.wantSingle,
+					wantActivate:   0,
+					elapsed:        time.Since(start),
+				})
+			}
 
-	for _, r := range results {
-		t.Logf("%-34s getTargets=%d activateTarget=%d elapsed=%v", r.name, r.getTargets, r.activateTarget, r.elapsed.Round(time.Millisecond))
-		if r.getTargets != r.wantGetTargets {
-			t.Errorf("%s: Target.getTargets = %d, want %d", r.name, r.getTargets, r.wantGetTargets)
-		}
-		if r.activateTarget != r.wantActivate {
-			t.Errorf("%s: Target.activateTarget = %d, want %d", r.name, r.activateTarget, r.wantActivate)
-		}
+			// 5. WaitForLoadState("networkidle")
+			{
+				mock := newMock(t)
+				ctrl, tabID := newSyncedBenchController(t, mock)
+				if _, _, _, err := ctrl.Events(ctx, tabID); err != nil {
+					t.Fatalf("Events warmup: %v", err)
+				}
+				time.Sleep(550 * time.Millisecond)
+				mock.resetCounts()
+				start := time.Now()
+				if _, err := ctrl.WaitForLoadState(ctx, tabID, "networkidle"); err != nil {
+					t.Fatalf("WaitForLoadState: %v", err)
+				}
+				results = append(results, flowResult{
+					name:           "WaitForLoadState(networkidle)",
+					getTargets:     mock.count("Target.getTargets"),
+					activateTarget: mock.count("Target.activateTarget"),
+					wantGetTargets: mode.wantSingle,
+					wantActivate:   0,
+					elapsed:        time.Since(start),
+				})
+			}
+
+			// 6. Action + ScreenshotFromSynced (observedResult pattern)
+			{
+				mock := newMock(t)
+				ctrl, tabID := newSyncedBenchController(t, mock)
+				mock.resetCounts()
+				start := time.Now()
+				if _, err := ctrl.Action(ctx, "press", browser.ActionArgs{
+					TabID: tabID,
+					Key:   "Enter",
+				}); err != nil {
+					t.Fatalf("Action: %v", err)
+				}
+				if _, _, err := ctrl.ScreenshotFromSynced(ctx, browser.ScreenshotOptions{TabID: tabID}); err != nil {
+					t.Fatalf("ScreenshotFromSynced: %v", err)
+				}
+				results = append(results, flowResult{
+					name:           "Action+Screenshot",
+					getTargets:     mock.count("Target.getTargets"),
+					activateTarget: mock.count("Target.activateTarget"),
+					wantGetTargets: mode.wantActionObs,
+					wantActivate:   0,
+					elapsed:        time.Since(start),
+				})
+			}
+
+			for _, r := range results {
+				t.Logf("[%s] %-34s getTargets=%d activateTarget=%d elapsed=%v", mode.name, r.name, r.getTargets, r.activateTarget, r.elapsed.Round(time.Millisecond))
+				if r.getTargets != r.wantGetTargets {
+					t.Errorf("%s: Target.getTargets = %d, want %d", r.name, r.getTargets, r.wantGetTargets)
+				}
+				if r.activateTarget != r.wantActivate {
+					t.Errorf("%s: Target.activateTarget = %d, want %d", r.name, r.activateTarget, r.wantActivate)
+				}
+			}
+		})
 	}
 }

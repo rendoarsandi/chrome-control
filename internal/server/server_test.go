@@ -28,31 +28,35 @@ import (
 type mockCDP struct {
 	server *httptest.Server
 
-	mu                   sync.Mutex
-	targets              []map[string]any
-	attachedTargets      []string
-	cookies              []map[string]any
-	methodsCalled        []string
-	evalCalls            []map[string]any
-	uploadedPayloads     []any
-	mouseEvents          []map[string]any
-	keyEvents            []map[string]any
-	insertedText         []string
-	annotatedMount       int
-	annotatedRemove      int
-	coveredTarget        bool
-	challengeMode        bool
-	spawnPopupOnClk      bool
-	multiFrame           bool
-	waitUnmatched        bool
-	waitMatchContextID   int
-	dropGetTargets       int
-	navHistoryIdx        int
-	redirectToAboutBlank bool
-	failScreenshot       bool
-	eventTimeline        []string
-	downloadDir          string
-	wsConn               *websocket.Conn
+	mu                       sync.Mutex
+	targets                  []map[string]any
+	attachedTargets          []string
+	cookies                  []map[string]any
+	methodsCalled            []string
+	evalCalls                []map[string]any
+	uploadedPayloads         []any
+	mouseEvents              []map[string]any
+	keyEvents                []map[string]any
+	insertedText             []string
+	annotatedMount           int
+	annotatedRemove          int
+	coveredTarget            bool
+	challengeMode            bool
+	spawnPopupOnClk          bool
+	multiFrame               bool
+	waitUnmatched            bool
+	waitMatchContextID       int
+	dropGetTargets           int
+	dropActivateTarget       int
+	rejectSetDiscoverTargets bool
+	discoverTargets          bool
+	rtt                      time.Duration
+	navHistoryIdx            int
+	redirectToAboutBlank     bool
+	failScreenshot           bool
+	eventTimeline            []string
+	downloadDir              string
+	wsConn                   *websocket.Conn
 }
 
 func newMockCDP(t *testing.T) *mockCDP {
@@ -103,7 +107,23 @@ func newMockCDP(t *testing.T) *mockCDP {
 			}
 			m.mu.Lock()
 			failShot := m.failScreenshot
+			rejectDiscover := m.rejectSetDiscoverTargets
+			rtt := m.rtt
 			m.mu.Unlock()
+			if rtt > 0 {
+				time.Sleep(rtt)
+			}
+			if req.Method == "Target.setDiscoverTargets" && rejectDiscover {
+				m.mu.Lock()
+				m.methodsCalled = append(m.methodsCalled, req.Method)
+				m.mu.Unlock()
+				resp := map[string]any{"id": req.ID, "error": map[string]any{"code": -32601, "message": "'Target.setDiscoverTargets' wasn't found"}}
+				b, _ := json.Marshal(resp)
+				m.mu.Lock()
+				_ = conn.WriteMessage(websocket.TextMessage, b)
+				m.mu.Unlock()
+				continue
+			}
 			if req.Method == "Page.captureScreenshot" && failShot {
 				m.mu.Lock()
 				m.methodsCalled = append(m.methodsCalled, req.Method)
@@ -168,12 +188,26 @@ func (m *mockCDP) handleCDP(conn *websocket.Conn, sessionID, method string, para
 		m.downloadDir, _ = params["downloadPath"].(string)
 		return map[string]any{}, true
 
+	case "Target.setDiscoverTargets":
+		m.discoverTargets = true
+		for _, info := range m.targets {
+			emitSync("", "Target.targetCreated", map[string]any{"targetInfo": info})
+		}
+		return map[string]any{}, true
+
 	case "Target.getTargets":
 		if m.dropGetTargets > 0 {
 			m.dropGetTargets--
 			return nil, false
 		}
 		return map[string]any{"targetInfos": m.targets}, true
+
+	case "Target.activateTarget":
+		if m.dropActivateTarget > 0 {
+			m.dropActivateTarget--
+			return nil, false
+		}
+		return map[string]any{}, true
 
 	case "Runtime.enable":
 		if m.multiFrame && sessionID != "" {
@@ -192,7 +226,7 @@ func (m *mockCDP) handleCDP(conn *websocket.Conn, sessionID, method string, para
 		}
 		return map[string]any{}, true
 
-	case "Target.activateTarget", "Page.bringToFront", "Page.enable", "DOM.enable", "Network.enable", "Accessibility.enable", "Fetch.enable", "Fetch.disable", "Runtime.releaseObject", "Runtime.releaseObjectGroup", "Page.setInterceptFileChooserDialog":
+	case "Page.bringToFront", "Page.enable", "DOM.enable", "Network.enable", "Accessibility.enable", "Fetch.enable", "Fetch.disable", "Runtime.releaseObject", "Runtime.releaseObjectGroup", "Page.setInterceptFileChooserDialog":
 		return map[string]any{}, true
 
 	case "Target.attachToTarget":
@@ -442,7 +476,11 @@ func (m *mockCDP) handleCDP(conn *websocket.Conn, sessionID, method string, para
 		m.mouseEvents = append(m.mouseEvents, params)
 		if params["type"] == "mouseReleased" && m.spawnPopupOnClk {
 			m.spawnPopupOnClk = false
-			m.targets = append(m.targets, map[string]any{"targetId": "T_POPUP", "type": "page", "title": "Popup", "url": "https://example.com/popup"})
+			popup := map[string]any{"targetId": "T_POPUP", "type": "page", "title": "Popup", "url": "https://example.com/popup"}
+			m.targets = append(m.targets, popup)
+			if m.discoverTargets {
+				emitSync("", "Target.targetCreated", map[string]any{"targetInfo": popup})
+			}
 		}
 		return map[string]any{}, true
 
@@ -700,11 +738,12 @@ func TestMCPStdioAndEndToEndTools(t *testing.T) {
 		mock.sendEvent("S_T1", "Browser.downloadWillBegin", map[string]any{"guid": "G1", "url": "https://example.com/r.txt", "suggestedFilename": "r.txt"})
 		mock.sendEvent("S_T1", "Browser.downloadProgress", map[string]any{"guid": "G1", "state": "completed"})
 		// Wait briefly for event processing
-		for i := 0; i < 20; i++ {
+		for i := 0; i < 40; i++ {
 			dlList := call("browser_downloads", map[string]any{"operation": "list"})
 			if raw, _ := json.Marshal(dlList["downloads"]); strings.Contains(string(raw), "r.txt") {
 				break
 			}
+			time.Sleep(5 * time.Millisecond)
 		}
 		savePath := filepath.Join(t.TempDir(), "saved.txt")
 		saved := call("browser_downloads", map[string]any{"operation": "save", "path": savePath})
@@ -746,96 +785,120 @@ func TestMCPStdioAndEndToEndTools(t *testing.T) {
 }
 
 func TestStableTabIDAndSessionTimeoutAutoRecovery(t *testing.T) {
-	mock := newMockCDP(t)
-	cfg, err := config.ReadConfig(func(k string) (string, bool) {
-		switch k {
-		case "CHROME_CDP_URL":
-			return mock.server.URL, true
-		case "CHROME_AUTO_ADB":
-			return "1", true
-		}
-		return "", false
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var adbMu sync.Mutex
-	var adbCalls [][]string
-	adbRunner := func(_ context.Context, _ string, args []string) (string, string, error) {
-		adbMu.Lock()
-		adbCalls = append(adbCalls, append([]string(nil), args...))
-		adbMu.Unlock()
-		if len(args) > 0 && args[0] == "devices" {
-			return "List of devices attached\nSER_MOCK\tdevice\n", "", nil
-		}
-		return "", "", nil
-	}
-	app := NewApp(cfg, Options{ADBRunner: adbRunner})
-	defer app.Close()
+	for _, tc := range []struct {
+		name           string
+		rejectDiscover bool
+	}{
+		{name: "fallback_polling", rejectDiscover: true},
+		{name: "push_discovery", rejectDiscover: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := newMockCDP(t)
+			mock.rejectSetDiscoverTargets = tc.rejectDiscover
+			cfg, err := config.ReadConfig(func(k string) (string, bool) {
+				switch k {
+				case "CHROME_CDP_URL":
+					return mock.server.URL, true
+				case "CHROME_AUTO_ADB":
+					return "1", true
+				}
+				return "", false
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.ActionTimeout = 500
+			var adbMu sync.Mutex
+			var adbCalls [][]string
+			adbRunner := func(_ context.Context, _ string, args []string) (string, string, error) {
+				adbMu.Lock()
+				adbCalls = append(adbCalls, append([]string(nil), args...))
+				adbMu.Unlock()
+				if len(args) > 0 && args[0] == "devices" {
+					return "List of devices attached\nSER_MOCK\tdevice\n", "", nil
+				}
+				return "", "", nil
+			}
+			app := NewApp(cfg, Options{ADBRunner: adbRunner})
+			defer app.Close()
 
-	ctx := context.Background()
-	call := func(name string, args map[string]any) map[string]any {
-		t.Helper()
-		res, _ := app.MCP.CallTool(ctx, name, args)
-		return res.StructuredContent
-	}
+			ctx := context.Background()
+			call := func(name string, args map[string]any) map[string]any {
+				t.Helper()
+				res, _ := app.MCP.CallTool(ctx, name, args)
+				return res.StructuredContent
+			}
 
-	st := call("browser_status", nil)
-	if st["ok"] != true {
-		t.Fatalf("status failed: %#v", st)
-	}
-	tabs := st["tabs"].([]browser.TabSummary)
-	if len(tabs) == 0 || tabs[0].TabID != "tab_T1" {
-		t.Fatalf("expected deterministic tab_T1, got %#v", tabs)
-	}
+			st := call("browser_status", nil)
+			if st["ok"] != true {
+				t.Fatalf("status failed: %#v", st)
+			}
+			tabs := st["tabs"].([]browser.TabSummary)
+			if len(tabs) == 0 || tabs[0].TabID != "tab_T1" {
+				t.Fatalf("expected deterministic tab_T1, got %#v", tabs)
+			}
 
-	sel := call("browser_select_tab", map[string]any{"tab_id": "tab_T1"})
-	if sel["ok"] != true {
-		t.Fatalf("select failed: %#v", sel)
-	}
+			sel := call("browser_select_tab", map[string]any{"tab_id": "tab_T1"})
+			if sel["ok"] != true {
+				t.Fatalf("select failed: %#v", sel)
+			}
 
-	// Reconnect preserves tab_id and selected state.
-	st2 := call("browser_status", map[string]any{"reconnect": true})
-	if st2["ok"] != true {
-		t.Fatalf("reconnect status failed: %#v", st2)
-	}
-	tabs2 := st2["tabs"].([]browser.TabSummary)
-	if len(tabs2) == 0 || tabs2[0].TabID != "tab_T1" || !tabs2[0].Selected {
-		t.Fatalf("expected tab_T1 to remain stable and selected across reconnect, got %#v", tabs2)
-	}
+			// Reconnect preserves tab_id and selected state.
+			st2 := call("browser_status", map[string]any{"reconnect": true})
+			if st2["ok"] != true {
+				t.Fatalf("reconnect status failed: %#v", st2)
+			}
+			tabs2 := st2["tabs"].([]browser.TabSummary)
+			if len(tabs2) == 0 || tabs2[0].TabID != "tab_T1" || !tabs2[0].Selected {
+				t.Fatalf("expected tab_T1 to remain stable and selected across reconnect, got %#v", tabs2)
+			}
 
-	// Simulate SESSION_TIMEOUT on Target.getTargets: browser_evaluate should auto-reconnect (and foreground Chrome via ADB) and succeed once.
-	adbMu.Lock()
-	adbCalls = nil
-	adbMu.Unlock()
-	mock.mu.Lock()
-	mock.dropGetTargets = 1
-	mock.mu.Unlock()
+			// Simulate SESSION_TIMEOUT: browser_evaluate should auto-reconnect (and foreground Chrome via ADB) and succeed once.
+			adbMu.Lock()
+			adbCalls = nil
+			adbMu.Unlock()
+			mock.mu.Lock()
+			if tc.rejectDiscover {
+				mock.dropGetTargets = 1
+			} else {
+				mock.dropActivateTarget = 1
+			}
+			mock.mu.Unlock()
 
-	ev := call("browser_evaluate", map[string]any{"expression": "window.uploadDone", "snapshot": false})
-	if ev["ok"] != true || ev["result"] != "parsed-ok" || ev["tab_id"] != "tab_T1" {
-		t.Fatalf("expected SESSION_TIMEOUT auto-recovery on evaluate, got %#v", ev)
-	}
-	adbMu.Lock()
-	sawForeground := false
-	for _, c := range adbCalls {
-		if len(c) >= 4 && c[2] == "shell" && c[3] == "am" {
-			sawForeground = true
-			break
-		}
-	}
-	adbMu.Unlock()
-	if !sawForeground {
-		t.Fatalf("expected ADB am start foregrounding during SESSION_TIMEOUT recovery, got %v", adbCalls)
-	}
+			ev := call("browser_evaluate", map[string]any{"expression": "window.uploadDone", "snapshot": false})
+			if ev["ok"] != true || ev["result"] != "parsed-ok" || ev["tab_id"] != "tab_T1" {
+				t.Fatalf("expected SESSION_TIMEOUT auto-recovery on evaluate, got %#v", ev)
+			}
+			adbMu.Lock()
+			sawForeground := false
+			for _, c := range adbCalls {
+				if len(c) >= 4 && c[2] == "shell" && c[3] == "am" {
+					sawForeground = true
+					break
+				}
+			}
+			adbMu.Unlock()
+			if !sawForeground {
+				t.Fatalf("expected ADB am start foregrounding during SESSION_TIMEOUT recovery, got %v", adbCalls)
+			}
 
-	// Ref-based calls must NOT blindly retry on SESSION_TIMEOUT (refs belong to the dead session).
-	mock.mu.Lock()
-	mock.dropGetTargets = 1
-	mock.mu.Unlock()
-	refFail := call("browser_click", map[string]any{"ref": "s1:e1"})
-	if refFail["ok"] != false {
-		t.Fatalf("expected ref-based click not to retry on SESSION_TIMEOUT, got %#v", refFail)
+			// Ref-based calls must NOT blindly retry on SESSION_TIMEOUT (refs belong to the dead session).
+			if tc.rejectDiscover {
+				mock.mu.Lock()
+				mock.dropGetTargets = 1
+				mock.mu.Unlock()
+			} else {
+				// Reconnect leaves tab_T1 unattached so Target.activateTarget will time out.
+				_ = call("browser_status", map[string]any{"reconnect": true})
+				mock.mu.Lock()
+				mock.dropActivateTarget = 1
+				mock.mu.Unlock()
+			}
+			refFail := call("browser_click", map[string]any{"ref": "s1:e1"})
+			if refFail["ok"] != false {
+				t.Fatalf("expected ref-based click not to retry on SESSION_TIMEOUT, got %#v", refFail)
+			}
+		})
 	}
 }
 
@@ -1460,178 +1523,299 @@ func TestAndroidAppControlToolsAndExecWithoutChrome(t *testing.T) {
 }
 
 func TestPostScriptObservationReusesResolvedPageState(t *testing.T) {
-	mock := newMockCDP(t)
-	cfg := config.Config{
-		Endpoint:       mock.server.URL,
-		ToolMode:       "full",
-		SnapshotFormat: "json",
-		ActionTimeout:  3000,
-		RequestTimeout: 8000,
-	}
-	app := NewApp(cfg, Options{})
-	defer app.Close()
-
-	ctx := context.Background()
-	call := func(name string, args map[string]any) map[string]any {
-		t.Helper()
-		res, ok := app.MCP.CallTool(ctx, name, args)
-		if !ok || res.StructuredContent == nil {
-			t.Fatalf("%s returned ok=%v structured=%v", name, ok, res.StructuredContent)
-		}
-		return res.StructuredContent
-	}
-
-	tabsRes := call("browser_tabs", map[string]any{})
-	tabs, _ := tabsRes["tabs"].([]browser.TabSummary)
-	if len(tabs) == 0 {
-		t.Fatalf("expected tabs, got %#v", tabsRes)
-	}
-	tabID := tabs[0].TabID
-	sel := call("browser_select_tab", map[string]any{"tab_id": tabID})
-	if sel["ok"] != true {
-		t.Fatalf("select_tab failed: %#v", sel)
-	}
-
-	// Ensure a cached default snapshot exists (format=json).
-	if snap := call("browser_snapshot", map[string]any{"tab_id": tabID, "format": "json"}); snap["ok"] != true {
-		t.Fatalf("snapshot failed: %#v", snap)
-	}
-
-	countGetTargets := func() int {
-		mock.mu.Lock()
-		defer mock.mu.Unlock()
-		n := 0
-		for _, m := range mock.methodsCalled {
-			if m == "Target.getTargets" {
-				n++
+	for _, mode := range []struct {
+		name           string
+		rejectDiscover bool
+		wantGetTargets int
+	}{
+		{name: "push_discovery", rejectDiscover: false, wantGetTargets: 0},
+		{name: "fallback_polling", rejectDiscover: true, wantGetTargets: 1},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			mock := newMockCDP(t)
+			mock.rejectSetDiscoverTargets = mode.rejectDiscover
+			cfg := config.Config{
+				Endpoint:       mock.server.URL,
+				ToolMode:       "full",
+				ActionTimeout:  5000,
+				RequestTimeout: 10000,
+				SnapshotFormat: "json",
 			}
-		}
-		return n
-	}
+			app := NewApp(cfg, Options{})
+			t.Cleanup(app.Close)
 
-	// Case 1: script does not mutate DOM -> post-script observation reuses cached snapshot with only 1 Target.getTargets.
-	before := countGetTargets()
-	execHit := call("browser_exec", map[string]any{
-		"tab_id": tabID,
-		"code":   `1 + 1`,
-	})
-	if execHit["ok"] != true {
-		t.Fatalf("browser_exec cache hit failed: %#v", execHit)
-	}
-	stats, _ := execHit["stats"].(map[string]any)
-	if stats["reused_snapshot"] != true {
-		t.Fatalf("expected reused_snapshot=true, got %#v", stats)
-	}
-	if got := countGetTargets() - before; got != 1 {
-		t.Fatalf("expected 1 Target.getTargets call on post-script cache hit, got %d", got)
-	}
+			ctx := context.Background()
+			call := func(name string, args map[string]any) map[string]any {
+				t.Helper()
+				res, ok := app.MCP.CallTool(ctx, name, args)
+				if !ok || res.StructuredContent == nil {
+					t.Fatalf("%s returned ok=%v structured=%v", name, ok, res.StructuredContent)
+				}
+				return res.StructuredContent
+			}
 
-	// Case 2: ClearRefs forces cache miss -> post-script observation falls back to Observe+Snapshot with only 1 Target.getTargets.
-	app.controller.ClearRefs()
-	before = countGetTargets()
-	execMiss := call("browser_exec", map[string]any{
-		"tab_id": tabID,
-		"code":   `2 + 2`,
-	})
-	if execMiss["ok"] != true || execMiss["snapshot"] == nil {
-		t.Fatalf("browser_exec cache miss failed: %#v", execMiss)
-	}
-	if got := countGetTargets() - before; got != 1 {
-		t.Fatalf("expected 1 Target.getTargets call on post-script cache miss, got %d", got)
+			tabsRes := call("browser_tabs", map[string]any{})
+			tabs, _ := tabsRes["tabs"].([]browser.TabSummary)
+			if len(tabs) == 0 {
+				t.Fatalf("expected tabs, got %#v", tabsRes)
+			}
+			tabID := tabs[0].TabID
+			sel := call("browser_select_tab", map[string]any{"tab_id": tabID})
+			if sel["ok"] != true {
+				t.Fatalf("select_tab failed: %#v", sel)
+			}
+
+			// Ensure a cached default snapshot exists (format=json).
+			if snap := call("browser_snapshot", map[string]any{"tab_id": tabID, "format": "json"}); snap["ok"] != true {
+				t.Fatalf("snapshot failed: %#v", snap)
+			}
+
+			countGetTargets := func() int {
+				mock.mu.Lock()
+				defer mock.mu.Unlock()
+				n := 0
+				for _, m := range mock.methodsCalled {
+					if m == "Target.getTargets" {
+						n++
+					}
+				}
+				return n
+			}
+
+			// Case 1: script does not mutate DOM -> post-script observation reuses cached snapshot.
+			before := countGetTargets()
+			execHit := call("browser_exec", map[string]any{
+				"tab_id": tabID,
+				"code":   `1 + 1`,
+			})
+			if execHit["ok"] != true {
+				t.Fatalf("browser_exec cache hit failed: %#v", execHit)
+			}
+			stats, _ := execHit["stats"].(map[string]any)
+			if stats["reused_snapshot"] != true {
+				t.Fatalf("expected reused_snapshot=true, got %#v", stats)
+			}
+			if got := countGetTargets() - before; got != mode.wantGetTargets {
+				t.Fatalf("expected %d Target.getTargets call on post-script cache hit, got %d", mode.wantGetTargets, got)
+			}
+
+			// Case 2: ClearRefs forces cache miss -> post-script observation falls back to Observe+Snapshot.
+			app.controller.ClearRefs()
+			before = countGetTargets()
+			execMiss := call("browser_exec", map[string]any{
+				"tab_id": tabID,
+				"code":   `2 + 2`,
+			})
+			if execMiss["ok"] != true || execMiss["snapshot"] == nil {
+				t.Fatalf("browser_exec cache miss failed: %#v", execMiss)
+			}
+			if got := countGetTargets() - before; got != mode.wantGetTargets {
+				t.Fatalf("expected %d Target.getTargets call on post-script cache miss, got %d", mode.wantGetTargets, got)
+			}
+		})
 	}
 }
 
 func TestSyncedPageStateServerRPCCounts(t *testing.T) {
-	mock := newMockCDP(t)
-	cfg := config.Config{
-		Endpoint:       mock.server.URL,
-		ToolMode:       "full",
-		ActionTimeout:  5000,
-		RequestTimeout: 10000,
-		SnapshotFormat: "json",
-	}
-	app := NewApp(cfg, Options{})
-	t.Cleanup(app.Close)
-
-	ctx := context.Background()
-	call := func(name string, args map[string]any) (map[string]any, int) {
-		t.Helper()
-		res, ok := app.MCP.CallTool(ctx, name, args)
-		if !ok || res.StructuredContent == nil {
-			t.Fatalf("%s returned ok=%v structured=%v", name, ok, res.StructuredContent)
-		}
-		return res.StructuredContent, len(res.Content)
-	}
-
-	tabsRes, _ := call("browser_tabs", map[string]any{})
-	tabs, _ := tabsRes["tabs"].([]browser.TabSummary)
-	if len(tabs) == 0 {
-		t.Fatalf("expected tabs, got %#v", tabsRes)
-	}
-	tabID := tabs[0].TabID
-	if sel, _ := call("browser_select_tab", map[string]any{"tab_id": tabID}); sel["ok"] != true {
-		t.Fatalf("select_tab failed: %#v", sel)
-	}
-
-	countMethod := func(method string) int {
-		mock.mu.Lock()
-		defer mock.mu.Unlock()
-		n := 0
-		for _, m := range mock.methodsCalled {
-			if m == method {
-				n++
+	for _, mode := range []struct {
+		name           string
+		rejectDiscover bool
+		wantSingle     int
+		wantActionObs  int
+	}{
+		{name: "push_discovery", rejectDiscover: false, wantSingle: 0, wantActionObs: 0},
+		{name: "fallback_polling", rejectDiscover: true, wantSingle: 1, wantActionObs: 2},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			mock := newMockCDP(t)
+			mock.rejectSetDiscoverTargets = mode.rejectDiscover
+			cfg := config.Config{
+				Endpoint:       mock.server.URL,
+				ToolMode:       "full",
+				ActionTimeout:  5000,
+				RequestTimeout: 10000,
+				SnapshotFormat: "json",
 			}
+			app := NewApp(cfg, Options{})
+			t.Cleanup(app.Close)
+
+			ctx := context.Background()
+			call := func(name string, args map[string]any) (map[string]any, int) {
+				t.Helper()
+				res, ok := app.MCP.CallTool(ctx, name, args)
+				if !ok || res.StructuredContent == nil {
+					t.Fatalf("%s returned ok=%v structured=%v", name, ok, res.StructuredContent)
+				}
+				return res.StructuredContent, len(res.Content)
+			}
+
+			tabsRes, _ := call("browser_tabs", map[string]any{})
+			tabs, _ := tabsRes["tabs"].([]browser.TabSummary)
+			if len(tabs) == 0 {
+				t.Fatalf("expected tabs, got %#v", tabsRes)
+			}
+			tabID := tabs[0].TabID
+			if sel, _ := call("browser_select_tab", map[string]any{"tab_id": tabID}); sel["ok"] != true {
+				t.Fatalf("select_tab failed: %#v", sel)
+			}
+
+			countMethod := func(method string) int {
+				mock.mu.Lock()
+				defer mock.mu.Unlock()
+				n := 0
+				for _, m := range mock.methodsCalled {
+					if m == method {
+						n++
+					}
+				}
+				return n
+			}
+
+			// 1. browser_console_messages.
+			before := countMethod("Target.getTargets")
+			consoleRes, _ := call("browser_console_messages", map[string]any{
+				"tab_id": tabID,
+				"action": "drain",
+			})
+			if consoleRes["ok"] != true {
+				t.Fatalf("browser_console_messages failed: %#v", consoleRes)
+			}
+			if got := countMethod("Target.getTargets") - before; got != mode.wantSingle {
+				t.Fatalf("browser_console_messages Target.getTargets = %d, want %d", got, mode.wantSingle)
+			}
+
+			// 2. Action (browser_press) with include_screenshot: true.
+			before = countMethod("Target.getTargets")
+			pressRes, contentLen := call("browser_press", map[string]any{
+				"tab_id":             tabID,
+				"key":                "Enter",
+				"include_screenshot": true,
+			})
+			if pressRes["ok"] != true {
+				t.Fatalf("browser_press failed: %#v", pressRes)
+			}
+			if contentLen < 2 {
+				t.Fatalf("expected image content item when include_screenshot=true, got %d items", contentLen)
+			}
+			if got := countMethod("Target.getTargets") - before; got != mode.wantActionObs {
+				t.Fatalf("browser_press(include_screenshot=true) Target.getTargets = %d, want %d", got, mode.wantActionObs)
+			}
+
+			// 3. Batch (browser_batch) with include_screenshot: true.
+			before = countMethod("Target.getTargets")
+			batchRes, contentLen := call("browser_batch", map[string]any{
+				"tab_id":             tabID,
+				"include_screenshot": true,
+				"actions": []any{
+					map[string]any{"action": "press", "key": "Enter"},
+				},
+			})
+			if batchRes["ok"] != true {
+				t.Fatalf("browser_batch failed: %#v", batchRes)
+			}
+			if contentLen < 2 {
+				t.Fatalf("expected image content item when include_screenshot=true, got %d items", contentLen)
+			}
+			if got := countMethod("Target.getTargets") - before; got != mode.wantActionObs {
+				t.Fatalf("browser_batch(include_screenshot=true) Target.getTargets = %d, want %d", got, mode.wantActionObs)
+			}
+
+			// 4. Standalone browser_evaluate and browser_snapshot.
+			before = countMethod("Target.getTargets")
+			if evRes, _ := call("browser_evaluate", map[string]any{"tab_id": tabID, "expression": "window.uploadDone", "snapshot": false}); evRes["ok"] != true {
+				t.Fatalf("browser_evaluate failed: %#v", evRes)
+			}
+			if got := countMethod("Target.getTargets") - before; got != mode.wantSingle {
+				t.Fatalf("browser_evaluate Target.getTargets = %d, want %d", got, mode.wantSingle)
+			}
+			before = countMethod("Target.getTargets")
+			if snapRes, _ := call("browser_snapshot", map[string]any{"tab_id": tabID, "format": "json"}); snapRes["ok"] != true {
+				t.Fatalf("browser_snapshot failed: %#v", snapRes)
+			}
+			if got := countMethod("Target.getTargets") - before; got != mode.wantSingle {
+				t.Fatalf("browser_snapshot Target.getTargets = %d, want %d", got, mode.wantSingle)
+			}
+		})
+	}
+}
+
+func TestExec10StepPushDiscovery20msRTT(t *testing.T) {
+	run := func(t *testing.T, rejectDiscover bool) (getTargets int, elapsed time.Duration) {
+		t.Helper()
+		mock := newMockCDP(t)
+		mock.rejectSetDiscoverTargets = rejectDiscover
+		mock.rtt = 20 * time.Millisecond
+		cfg := config.Config{
+			Endpoint:       mock.server.URL,
+			ToolMode:       "full",
+			ActionTimeout:  5000,
+			RequestTimeout: 10000,
+			SnapshotFormat: "json",
 		}
-		return n
+		app := NewApp(cfg, Options{})
+		t.Cleanup(app.Close)
+
+		ctx := context.Background()
+		call := func(name string, args map[string]any) map[string]any {
+			t.Helper()
+			res, ok := app.MCP.CallTool(ctx, name, args)
+			if !ok || res.StructuredContent == nil {
+				t.Fatalf("%s returned ok=%v structured=%v", name, ok, res.StructuredContent)
+			}
+			return res.StructuredContent
+		}
+
+		tabsRes := call("browser_tabs", map[string]any{})
+		tabs := tabsRes["tabs"].([]browser.TabSummary)
+		tabID := tabs[0].TabID
+		if sel := call("browser_select_tab", map[string]any{"tab_id": tabID}); sel["ok"] != true {
+			t.Fatalf("select_tab failed: %#v", sel)
+		}
+
+		countGetTargets := func() int {
+			mock.mu.Lock()
+			defer mock.mu.Unlock()
+			n := 0
+			for _, m := range mock.methodsCalled {
+				if m == "Target.getTargets" {
+					n++
+				}
+			}
+			return n
+		}
+
+		before := countGetTargets()
+		start := time.Now()
+		res := call("browser_exec", map[string]any{
+			"tab_id":      tabID,
+			"observation": "manual",
+			"code": `
+				for (let i = 0; i < 10; i++) {
+					press("Enter", { snapshot: false });
+				}
+				"done";
+			`,
+		})
+		elapsed = time.Since(start)
+		if res["ok"] != true || res["result"] != "done" || res["snapshot"] == nil {
+			t.Fatalf("10-step browser_exec failed: %#v", res)
+		}
+		return countGetTargets() - before, elapsed
 	}
 
-	// 1. browser_console_messages resolves the page once (1 Target.getTargets).
-	before := countMethod("Target.getTargets")
-	consoleRes, _ := call("browser_console_messages", map[string]any{
-		"tab_id": tabID,
-		"action": "drain",
-	})
-	if consoleRes["ok"] != true {
-		t.Fatalf("browser_console_messages failed: %#v", consoleRes)
-	}
-	if got := countMethod("Target.getTargets") - before; got != 1 {
-		t.Fatalf("browser_console_messages Target.getTargets = %d, want 1", got)
-	}
+	pushTargets, pushElapsed := run(t, false)
+	fallbackTargets, fallbackElapsed := run(t, true)
+	t.Logf("10-step browser_exec @ 20ms RTT: push_discovery getTargets=%d elapsed=%v | fallback_polling getTargets=%d elapsed=%v",
+		pushTargets, pushElapsed.Round(time.Millisecond), fallbackTargets, fallbackElapsed.Round(time.Millisecond))
 
-	// 2. Action (browser_press) with include_screenshot: true issues 2 Target.getTargets (entry + Observe popup check, 0 in observedResult screenshot).
-	before = countMethod("Target.getTargets")
-	pressRes, contentLen := call("browser_press", map[string]any{
-		"tab_id":             tabID,
-		"key":                "Enter",
-		"include_screenshot": true,
-	})
-	if pressRes["ok"] != true {
-		t.Fatalf("browser_press failed: %#v", pressRes)
+	if pushTargets != 0 {
+		t.Fatalf("push_discovery 10-step browser_exec Target.getTargets = %d, want 0", pushTargets)
 	}
-	if contentLen < 2 {
-		t.Fatalf("expected image content item when include_screenshot=true, got %d items", contentLen)
+	if fallbackTargets != 21 {
+		t.Fatalf("fallback_polling 10-step browser_exec Target.getTargets = %d, want 21", fallbackTargets)
 	}
-	if got := countMethod("Target.getTargets") - before; got != 2 {
-		t.Fatalf("browser_press(include_screenshot=true) Target.getTargets = %d, want 2", got)
-	}
-
-	// 3. Batch (browser_batch) with include_screenshot: true issues 2 Target.getTargets (entry + Observe popup check, 0 in observedResult screenshot).
-	before = countMethod("Target.getTargets")
-	batchRes, contentLen := call("browser_batch", map[string]any{
-		"tab_id":             tabID,
-		"include_screenshot": true,
-		"actions": []any{
-			map[string]any{"action": "press", "key": "Enter"},
-		},
-	})
-	if batchRes["ok"] != true {
-		t.Fatalf("browser_batch failed: %#v", batchRes)
-	}
-	if contentLen < 2 {
-		t.Fatalf("expected image content item when include_screenshot=true, got %d items", contentLen)
-	}
-	if got := countMethod("Target.getTargets") - before; got != 2 {
-		t.Fatalf("browser_batch(include_screenshot=true) Target.getTargets = %d, want 2", got)
+	if pushElapsed >= fallbackElapsed {
+		t.Fatalf("expected push_discovery (%v) to be faster than fallback_polling (%v)", pushElapsed, fallbackElapsed)
 	}
 }
 
@@ -1764,12 +1948,12 @@ func TestAndroidMCPToolsOverlappedScreenshotAndErrors(t *testing.T) {
 </hierarchy>`
 
 	var (
-		mu              sync.Mutex
-		barrierEnabled  bool
-		arrived         atomic.Int32
-		bothStarted     chan struct{}
-		failDump        bool
-		failScreencap   bool
+		mu             sync.Mutex
+		barrierEnabled bool
+		arrived        atomic.Int32
+		bothStarted    chan struct{}
+		failDump       bool
+		failScreencap  bool
 	)
 	resetBarrier := func(enable bool) {
 		mu.Lock()

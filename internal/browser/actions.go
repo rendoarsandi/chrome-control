@@ -1034,7 +1034,8 @@ func (c *BrowserController) Observe(ctx context.Context, ps *PageState, id strin
 		}
 	}
 
-	runSync := meta.BeforeTabIDs != nil
+	checkTabs := meta.BeforeTabIDs != nil
+	runSync := checkTabs && !c.isTargetDiscoveryActive()
 	runSnap := includeSnapshot
 	runShot := meta.IncludeScreenshot && !ps.hasDialog()
 
@@ -1069,7 +1070,7 @@ func (c *BrowserController) Observe(ctx context.Context, ps *PageState, id strin
 	}
 	wg.Wait()
 
-	if runSync && syncErr == nil {
+	if checkTabs && syncErr == nil {
 		c.mu.Lock()
 		var opened []map[string]any
 		for _, tid := range c.tabOrder {
@@ -1096,12 +1097,17 @@ func (c *BrowserController) Observe(ctx context.Context, ps *PageState, id strin
 	}
 
 	if meta.HasDownloads {
+		c.mu.Lock()
 		ps.mu.Lock()
 		var recent []*DownloadRecord
 		if meta.BeforeDownloads < len(ps.downloads) {
-			recent = append(recent, ps.downloads[meta.BeforeDownloads:]...)
+			for _, r := range ps.downloads[meta.BeforeDownloads:] {
+				cp := *r
+				recent = append(recent, &cp)
+			}
 		}
 		ps.mu.Unlock()
+		c.mu.Unlock()
 		if len(recent) > 0 {
 			output["downloads"] = recent
 			output["downloads_hint"] = "A file download started. Call browser_downloads to inspect or save it to a specific local path."

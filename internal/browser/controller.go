@@ -91,28 +91,28 @@ type PageState struct {
 	TargetID  string
 	SessionID string
 
-	mu               sync.Mutex
-	mainFrameID      string
-	frames           map[string]*FrameInfo
-	frameOrder       []string
-	frameContexts    map[string]int // frameID -> default (main) world executionContextId
-	isolatedContexts map[string]int // frameID -> isolated world executionContextId
+	mu                   sync.Mutex
+	mainFrameID          string
+	frames               map[string]*FrameInfo
+	frameOrder           []string
+	frameContexts        map[string]int // frameID -> default (main) world executionContextId
+	isolatedContexts     map[string]int // frameID -> isolated world executionContextId
 	runtimeEnabled       bool
 	domEnabled           bool
 	accessibilityEnabled bool
 	crashed              bool
-	url              string
-	title         string
-	dialog        *DialogInfo
-	dialogWaiters []chan struct{}
-	fileChooser   *FileChooserInfo
-	navListeners  []func(frameID string)
-	downloads     []*DownloadRecord
-	routeMu       sync.Mutex
-	routes        []RouteEntry
-	fetchEnabled  bool
-	unsubs        []func()
-	closed        bool
+	url                  string
+	title                string
+	dialog               *DialogInfo
+	dialogWaiters        []chan struct{}
+	fileChooser          *FileChooserInfo
+	navListeners         []func(frameID string)
+	downloads            []*DownloadRecord
+	routeMu              sync.Mutex
+	routes               []RouteEntry
+	fetchEnabled         bool
+	unsubs               []func()
+	closed               bool
 }
 
 func (p *PageState) currentURL() string {
@@ -277,25 +277,26 @@ type BrowserController struct {
 	prefix   string
 	sequence atomic.Int64
 
-	mu                sync.Mutex
-	client            *cdp.Client
-	stopped           bool
-	selected          string
-	pages             map[string]*PageState // tabID -> attached PageState
-	tabInfo           map[string]TargetInfo // tabID -> latest TargetInfo
-	tabOrder          []string              // deterministic tab ordering
-	targetTabs        map[string]string     // targetID -> tabID
-	refs              map[string]refEntry
-	snapshotFrames    []snapshotFrameEntry
-	lastSnapshot      map[string]any
-	lastSnapshotByTab map[string]map[string]any
-	snapshotFilterKey string
-	snapshotCount     int
-	eventStreams      map[string]*events.PageEvents // tabID -> stream
-	flowCaptures      map[string]*flow.FlowCapture  // tabID -> capture
-	downloadDir       string
-	downloadsByGUID   map[string]*DownloadRecord
-	globalUnsubs      []func()
+	mu                    sync.Mutex
+	client                *cdp.Client
+	stopped               bool
+	targetDiscoveryActive bool
+	selected              string
+	pages                 map[string]*PageState // tabID -> attached PageState
+	tabInfo               map[string]TargetInfo // tabID -> latest TargetInfo
+	tabOrder              []string              // deterministic tab ordering
+	targetTabs            map[string]string     // targetID -> tabID
+	refs                  map[string]refEntry
+	snapshotFrames        []snapshotFrameEntry
+	lastSnapshot          map[string]any
+	lastSnapshotByTab     map[string]map[string]any
+	snapshotFilterKey     string
+	snapshotCount         int
+	eventStreams          map[string]*events.PageEvents // tabID -> stream
+	flowCaptures          map[string]*flow.FlowCapture  // tabID -> capture
+	downloadDir           string
+	downloadsByGUID       map[string]*DownloadRecord
+	globalUnsubs          []func()
 
 	// Outcome tracks partial execution metadata for structured error reporting.
 	Outcome map[string]any
@@ -370,6 +371,26 @@ func (c *BrowserController) IsConnected() bool {
 	cl := c.client
 	c.mu.Unlock()
 	return cl != nil && cl.IsConnected()
+}
+
+func (c *BrowserController) isTargetDiscoveryActive() bool {
+	c.mu.Lock()
+	active := c.targetDiscoveryActive
+	cl := c.client
+	c.mu.Unlock()
+	return active && cl != nil && cl.IsConnected()
+}
+
+// TargetDiscoveryActive reports whether push-based CDP target discovery is active on the current connection.
+func (c *BrowserController) TargetDiscoveryActive() bool {
+	return c.isTargetDiscoveryActive()
+}
+
+// HasKnownTabs reports whether the controller currently knows of at least one usable page tab.
+func (c *BrowserController) HasKnownTabs() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.tabOrder) > 0
 }
 
 func (c *BrowserController) assertActive() error {
@@ -555,11 +576,186 @@ func (c *BrowserController) Connect(ctx context.Context) (*cdp.Client, error) {
 	unsubProg := cl.Subscribe("*", "Browser.downloadProgress", c.onDownloadProgress)
 	unsubPageBegin := cl.Subscribe("*", "Page.downloadWillBegin", c.onDownloadWillBegin)
 	unsubPageProg := cl.Subscribe("*", "Page.downloadProgress", c.onDownloadProgress)
+	unsubTargetCreated := cl.Subscribe("", "Target.targetCreated", c.onTargetCreated)
+	unsubTargetInfoChanged := cl.Subscribe("", "Target.targetInfoChanged", c.onTargetInfoChanged)
+	unsubTargetDestroyed := cl.Subscribe("", "Target.targetDestroyed", c.onTargetDestroyed)
 	c.mu.Lock()
-	c.globalUnsubs = append(c.globalUnsubs, unsubBegin, unsubProg, unsubPageBegin, unsubPageProg)
+	c.globalUnsubs = append(
+		c.globalUnsubs,
+		unsubBegin,
+		unsubProg,
+		unsubPageBegin,
+		unsubPageProg,
+		unsubTargetCreated,
+		unsubTargetInfoChanged,
+		unsubTargetDestroyed,
+	)
 	c.mu.Unlock()
 
+	dctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	discoverErr := cl.Call(dctx, "", "Target.setDiscoverTargets", map[string]any{"discover": true}, nil)
+	cancel()
+	if discoverErr == nil {
+		c.mu.Lock()
+		if c.client == cl {
+			c.targetDiscoveryActive = true
+		}
+		c.mu.Unlock()
+	}
+
 	return cl, nil
+}
+
+func isUsablePageTarget(info TargetInfo) bool {
+	return info.Type == "page" && info.URL != "" && info.URL != ":"
+}
+
+func (c *BrowserController) upsertTargetLocked(info TargetInfo) *PageState {
+	tabID, ok := c.targetTabs[info.TargetID]
+	if !ok {
+		if info.TargetID != "" {
+			tabID = "tab_" + info.TargetID
+		} else {
+			tabID = fmt.Sprintf("tab_%s_%d", c.prefix, c.sequence.Add(1))
+		}
+		c.targetTabs[info.TargetID] = tabID
+	}
+	c.tabInfo[tabID] = info
+	foundInOrder := false
+	for _, existing := range c.tabOrder {
+		if existing == tabID {
+			foundInOrder = true
+			break
+		}
+	}
+	if !foundInOrder {
+		c.tabOrder = append(c.tabOrder, tabID)
+	}
+	if _, ok := c.tabInfo[c.selected]; !ok {
+		c.selected = ""
+	}
+	if len(c.tabInfo) == 1 && c.selected == "" && len(c.tabOrder) == 1 {
+		c.selected = c.tabOrder[0]
+	}
+	return c.pages[tabID]
+}
+
+func (c *BrowserController) removeTargetLocked(targetID string) (*PageState, *events.PageEvents, *flow.FlowCapture) {
+	tabID, ok := c.targetTabs[targetID]
+	if !ok {
+		return nil, nil, nil
+	}
+	delete(c.targetTabs, targetID)
+	delete(c.tabInfo, tabID)
+	if len(c.tabOrder) > 0 {
+		nextOrder := make([]string, 0, len(c.tabOrder))
+		for _, existing := range c.tabOrder {
+			if existing != tabID {
+				nextOrder = append(nextOrder, existing)
+			}
+		}
+		c.tabOrder = nextOrder
+	}
+	ps := c.pages[tabID]
+	delete(c.pages, tabID)
+	delete(c.lastSnapshotByTab, tabID)
+	if c.lastSnapshot != nil && c.lastSnapshot["tab_id"] == tabID {
+		c.lastSnapshot = nil
+	}
+	st := c.eventStreams[tabID]
+	delete(c.eventStreams, tabID)
+	fc := c.flowCaptures[tabID]
+	delete(c.flowCaptures, tabID)
+	if _, ok := c.tabInfo[c.selected]; !ok {
+		c.selected = ""
+	}
+	if len(c.tabInfo) == 1 && c.selected == "" && len(c.tabOrder) == 1 {
+		c.selected = c.tabOrder[0]
+	}
+	return ps, st, fc
+}
+
+func (c *BrowserController) onTargetCreated(ev cdp.Event) {
+	var p struct {
+		TargetInfo TargetInfo `json:"targetInfo"`
+	}
+	if err := json.Unmarshal(ev.Params, &p); err != nil || !isUsablePageTarget(p.TargetInfo) {
+		return
+	}
+	c.mu.Lock()
+	ps := c.upsertTargetLocked(p.TargetInfo)
+	c.mu.Unlock()
+	if ps != nil {
+		ps.mu.Lock()
+		if p.TargetInfo.URL != "" {
+			ps.url = p.TargetInfo.URL
+		}
+		if p.TargetInfo.Title != "" {
+			ps.title = p.TargetInfo.Title
+		}
+		ps.mu.Unlock()
+	}
+}
+
+func (c *BrowserController) onTargetInfoChanged(ev cdp.Event) {
+	var p struct {
+		TargetInfo TargetInfo `json:"targetInfo"`
+	}
+	if err := json.Unmarshal(ev.Params, &p); err != nil {
+		return
+	}
+	if !isUsablePageTarget(p.TargetInfo) {
+		if p.TargetInfo.TargetID == "" {
+			return
+		}
+		c.mu.Lock()
+		ps, st, fc := c.removeTargetLocked(p.TargetInfo.TargetID)
+		c.mu.Unlock()
+		if ps != nil {
+			ps.close()
+		}
+		if st != nil {
+			st.Close()
+		}
+		if fc != nil {
+			fc.Close()
+		}
+		return
+	}
+	c.mu.Lock()
+	ps := c.upsertTargetLocked(p.TargetInfo)
+	c.mu.Unlock()
+	if ps != nil {
+		ps.mu.Lock()
+		if p.TargetInfo.URL != "" {
+			ps.url = p.TargetInfo.URL
+		}
+		if p.TargetInfo.Title != "" {
+			ps.title = p.TargetInfo.Title
+		}
+		ps.mu.Unlock()
+	}
+}
+
+func (c *BrowserController) onTargetDestroyed(ev cdp.Event) {
+	var p struct {
+		TargetID string `json:"targetId"`
+	}
+	if err := json.Unmarshal(ev.Params, &p); err != nil || p.TargetID == "" {
+		return
+	}
+	c.mu.Lock()
+	ps, st, fc := c.removeTargetLocked(p.TargetID)
+	c.mu.Unlock()
+	if ps != nil {
+		ps.close()
+	}
+	if st != nil {
+		st.Close()
+	}
+	if fc != nil {
+		fc.Close()
+	}
 }
 
 func (c *BrowserController) onDownloadWillBegin(ev cdp.Event) {
@@ -630,14 +826,20 @@ func (c *BrowserController) onDownloadProgress(ev cdp.Event) {
 	if rec == nil {
 		return
 	}
+	var resolvedPath string
+	if p.State == "completed" && dlDir != "" {
+		candidate := filepath.Join(dlDir, p.GUID)
+		if _, err := os.Stat(candidate); err == nil {
+			resolvedPath = candidate
+		}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	switch p.State {
 	case "completed":
 		rec.Status = "completed"
-		if dlDir != "" {
-			candidate := filepath.Join(dlDir, p.GUID)
-			if _, err := os.Stat(candidate); err == nil {
-				rec.Path = candidate
-			}
+		if resolvedPath != "" {
+			rec.Path = resolvedPath
 		}
 	case "canceled":
 		rec.Status = "failed"
@@ -694,6 +896,7 @@ func (c *BrowserController) clearStateLocked(markStopped bool) {
 	}
 	cl := c.client
 	c.client = nil
+	c.targetDiscoveryActive = false
 	unsubs := c.globalUnsubs
 	c.globalUnsubs = nil
 	pages := c.pages
@@ -769,7 +972,7 @@ func (c *BrowserController) SyncPages(ctx context.Context) ([]TargetInfo, error)
 	available := make([]TargetInfo, 0, len(res.TargetInfos))
 	liveTargets := make(map[string]bool)
 	for _, info := range res.TargetInfos {
-		if info.Type == "page" && info.URL != "" && info.URL != ":" {
+		if isUsablePageTarget(info) {
 			available = append(available, info)
 			liveTargets[info.TargetID] = true
 		}
@@ -864,6 +1067,10 @@ func (c *BrowserController) Tabs(ctx context.Context) ([]TabSummary, error) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.tabsFromStateLocked(), nil
+}
+
+func (c *BrowserController) tabsFromStateLocked() []TabSummary {
 	tabs := make([]TabSummary, 0, len(c.tabOrder))
 	for _, id := range c.tabOrder {
 		info := c.tabInfo[id]
@@ -880,11 +1087,28 @@ func (c *BrowserController) Tabs(ctx context.Context) ([]TabSummary, error) {
 			Selected: c.selected == id,
 		})
 	}
-	return tabs, nil
+	return tabs
 }
 
 // Page resolves and lazily attaches to the requested tab (or the selected tab).
 func (c *BrowserController) Page(ctx context.Context, tabID string, activate bool) (*PageState, string, error) {
+	if _, err := c.Connect(ctx); err != nil {
+		return nil, "", err
+	}
+	c.mu.Lock()
+	discoveryActive := c.targetDiscoveryActive && c.client != nil && c.client.IsConnected()
+	id := tabID
+	if id == "" {
+		id = c.selected
+	}
+	_, exists := c.tabInfo[id]
+	hasLive := len(c.tabOrder) > 0
+	c.mu.Unlock()
+
+	if discoveryActive && id != "" && exists {
+		return c.pageFromSynced(ctx, id, activate, hasLive)
+	}
+
 	live, err := c.SyncPages(ctx)
 	if err != nil {
 		return nil, "", err
@@ -910,13 +1134,13 @@ func (c *BrowserController) pageFromSynced(ctx context.Context, tabID string, ac
 	info, exists := c.tabInfo[id]
 	ps := c.pages[id]
 	cl := c.client
+	var tabs []TabSummary
+	if (id == "" || !exists) && hasLive {
+		tabs = c.tabsFromStateLocked()
+	}
 	c.mu.Unlock()
 
 	if id == "" || !exists {
-		var tabs []TabSummary
-		if hasLive {
-			tabs, _ = c.Tabs(ctx)
-		}
 		if len(tabs) > 0 {
 			return nil, "", errs.New(
 				"TAB_SELECTION_REQUIRED",
@@ -938,6 +1162,9 @@ func (c *BrowserController) pageFromSynced(ctx context.Context, tabID string, ac
 		err := cl.Call(actx, "", "Target.activateTarget", map[string]any{"targetId": info.TargetID}, nil)
 		cancel()
 		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				return nil, "", errs.New("SESSION_TIMEOUT", "The selected tab did not respond before the deadline.", "Keep Chrome foregrounded and the screen unlocked, then reconnect and select the intended tab. Other tabs have not been closed.", map[string]any{"tab_id": id})
+			}
 			return nil, "", err
 		}
 		if err := c.assertActive(); err != nil {
@@ -1241,6 +1468,14 @@ func (c *BrowserController) NewTab(ctx context.Context, targetURL string) (map[s
 	deadline := time.Now().Add(time.Duration(c.Config.ActionTimeout) * time.Millisecond)
 	var tabID string
 	for time.Now().Before(deadline) {
+		if c.isTargetDiscoveryActive() {
+			c.mu.Lock()
+			tabID = c.targetTabs[createRes.TargetID]
+			c.mu.Unlock()
+			if tabID != "" {
+				break
+			}
+		}
 		if _, err := c.SyncPages(ctx); err != nil {
 			return nil, err
 		}
