@@ -610,16 +610,82 @@ func isUsablePageTarget(info TargetInfo) bool {
 	return info.Type == "page" && info.URL != "" && info.URL != ":"
 }
 
-func (c *BrowserController) upsertTargetLocked(info TargetInfo) *PageState {
-	tabID, ok := c.targetTabs[info.TargetID]
+type removedTargetResources struct {
+	ps *PageState
+	st *events.PageEvents
+	fc *flow.FlowCapture
+}
+
+func (r removedTargetResources) close() {
+	if r.ps != nil {
+		r.ps.close()
+	}
+	if r.st != nil {
+		r.st.Close()
+	}
+	if r.fc != nil {
+		r.fc.Close()
+	}
+}
+
+func syncPageMetadata(ps *PageState, info TargetInfo) {
+	if ps == nil {
+		return
+	}
+	ps.mu.Lock()
+	if info.URL != "" {
+		ps.url = info.URL
+	}
+	if info.Title != "" {
+		ps.title = info.Title
+	}
+	ps.mu.Unlock()
+}
+
+func (c *BrowserController) assignTabIDLocked(targetID string) string {
+	tabID, ok := c.targetTabs[targetID]
 	if !ok {
-		if info.TargetID != "" {
-			tabID = "tab_" + info.TargetID
+		if targetID != "" {
+			tabID = "tab_" + targetID
 		} else {
 			tabID = fmt.Sprintf("tab_%s_%d", c.prefix, c.sequence.Add(1))
 		}
-		c.targetTabs[info.TargetID] = tabID
+		c.targetTabs[targetID] = tabID
 	}
+	return tabID
+}
+
+func (c *BrowserController) reconcileSelectionLocked() {
+	if _, ok := c.tabInfo[c.selected]; !ok {
+		c.selected = ""
+	}
+	if len(c.tabInfo) == 1 && c.selected == "" && len(c.tabOrder) == 1 {
+		c.selected = c.tabOrder[0]
+	}
+}
+
+func (c *BrowserController) detachTargetLocked(targetID string) (string, removedTargetResources, bool) {
+	tabID, ok := c.targetTabs[targetID]
+	if !ok {
+		return "", removedTargetResources{}, false
+	}
+	delete(c.targetTabs, targetID)
+	delete(c.tabInfo, tabID)
+	ps := c.pages[tabID]
+	delete(c.pages, tabID)
+	delete(c.lastSnapshotByTab, tabID)
+	if c.lastSnapshot != nil && c.lastSnapshot["tab_id"] == tabID {
+		c.lastSnapshot = nil
+	}
+	st := c.eventStreams[tabID]
+	delete(c.eventStreams, tabID)
+	fc := c.flowCaptures[tabID]
+	delete(c.flowCaptures, tabID)
+	return tabID, removedTargetResources{ps: ps, st: st, fc: fc}, true
+}
+
+func (c *BrowserController) upsertTargetLocked(info TargetInfo) *PageState {
+	tabID := c.assignTabIDLocked(info.TargetID)
 	c.tabInfo[tabID] = info
 	foundInOrder := false
 	for _, existing := range c.tabOrder {
@@ -631,22 +697,15 @@ func (c *BrowserController) upsertTargetLocked(info TargetInfo) *PageState {
 	if !foundInOrder {
 		c.tabOrder = append(c.tabOrder, tabID)
 	}
-	if _, ok := c.tabInfo[c.selected]; !ok {
-		c.selected = ""
-	}
-	if len(c.tabInfo) == 1 && c.selected == "" && len(c.tabOrder) == 1 {
-		c.selected = c.tabOrder[0]
-	}
+	c.reconcileSelectionLocked()
 	return c.pages[tabID]
 }
 
-func (c *BrowserController) removeTargetLocked(targetID string) (*PageState, *events.PageEvents, *flow.FlowCapture) {
-	tabID, ok := c.targetTabs[targetID]
+func (c *BrowserController) removeTargetLocked(targetID string) removedTargetResources {
+	tabID, res, ok := c.detachTargetLocked(targetID)
 	if !ok {
-		return nil, nil, nil
+		return removedTargetResources{}
 	}
-	delete(c.targetTabs, targetID)
-	delete(c.tabInfo, tabID)
 	if len(c.tabOrder) > 0 {
 		nextOrder := make([]string, 0, len(c.tabOrder))
 		for _, existing := range c.tabOrder {
@@ -656,23 +715,22 @@ func (c *BrowserController) removeTargetLocked(targetID string) (*PageState, *ev
 		}
 		c.tabOrder = nextOrder
 	}
-	ps := c.pages[tabID]
-	delete(c.pages, tabID)
-	delete(c.lastSnapshotByTab, tabID)
-	if c.lastSnapshot != nil && c.lastSnapshot["tab_id"] == tabID {
-		c.lastSnapshot = nil
-	}
-	st := c.eventStreams[tabID]
-	delete(c.eventStreams, tabID)
-	fc := c.flowCaptures[tabID]
-	delete(c.flowCaptures, tabID)
-	if _, ok := c.tabInfo[c.selected]; !ok {
-		c.selected = ""
-	}
-	if len(c.tabInfo) == 1 && c.selected == "" && len(c.tabOrder) == 1 {
-		c.selected = c.tabOrder[0]
-	}
-	return ps, st, fc
+	c.reconcileSelectionLocked()
+	return res
+}
+
+func (c *BrowserController) upsertTarget(info TargetInfo) {
+	c.mu.Lock()
+	ps := c.upsertTargetLocked(info)
+	c.mu.Unlock()
+	syncPageMetadata(ps, info)
+}
+
+func (c *BrowserController) removeTarget(targetID string) {
+	c.mu.Lock()
+	res := c.removeTargetLocked(targetID)
+	c.mu.Unlock()
+	res.close()
 }
 
 func (c *BrowserController) onTargetCreated(ev cdp.Event) {
@@ -682,19 +740,7 @@ func (c *BrowserController) onTargetCreated(ev cdp.Event) {
 	if err := json.Unmarshal(ev.Params, &p); err != nil || !isUsablePageTarget(p.TargetInfo) {
 		return
 	}
-	c.mu.Lock()
-	ps := c.upsertTargetLocked(p.TargetInfo)
-	c.mu.Unlock()
-	if ps != nil {
-		ps.mu.Lock()
-		if p.TargetInfo.URL != "" {
-			ps.url = p.TargetInfo.URL
-		}
-		if p.TargetInfo.Title != "" {
-			ps.title = p.TargetInfo.Title
-		}
-		ps.mu.Unlock()
-	}
+	c.upsertTarget(p.TargetInfo)
 }
 
 func (c *BrowserController) onTargetInfoChanged(ev cdp.Event) {
@@ -708,33 +754,10 @@ func (c *BrowserController) onTargetInfoChanged(ev cdp.Event) {
 		if p.TargetInfo.TargetID == "" {
 			return
 		}
-		c.mu.Lock()
-		ps, st, fc := c.removeTargetLocked(p.TargetInfo.TargetID)
-		c.mu.Unlock()
-		if ps != nil {
-			ps.close()
-		}
-		if st != nil {
-			st.Close()
-		}
-		if fc != nil {
-			fc.Close()
-		}
+		c.removeTarget(p.TargetInfo.TargetID)
 		return
 	}
-	c.mu.Lock()
-	ps := c.upsertTargetLocked(p.TargetInfo)
-	c.mu.Unlock()
-	if ps != nil {
-		ps.mu.Lock()
-		if p.TargetInfo.URL != "" {
-			ps.url = p.TargetInfo.URL
-		}
-		if p.TargetInfo.Title != "" {
-			ps.title = p.TargetInfo.Title
-		}
-		ps.mu.Unlock()
-	}
+	c.upsertTarget(p.TargetInfo)
 }
 
 func (c *BrowserController) onTargetDestroyed(ev cdp.Event) {
@@ -744,18 +767,7 @@ func (c *BrowserController) onTargetDestroyed(ev cdp.Event) {
 	if err := json.Unmarshal(ev.Params, &p); err != nil || p.TargetID == "" {
 		return
 	}
-	c.mu.Lock()
-	ps, st, fc := c.removeTargetLocked(p.TargetID)
-	c.mu.Unlock()
-	if ps != nil {
-		ps.close()
-	}
-	if st != nil {
-		st.Close()
-	}
-	if fc != nil {
-		fc.Close()
-	}
+	c.removeTarget(p.TargetID)
 }
 
 func (c *BrowserController) onDownloadWillBegin(ev cdp.Event) {
@@ -978,25 +990,20 @@ func (c *BrowserController) SyncPages(ctx context.Context) ([]TargetInfo, error)
 		}
 	}
 
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	type pageMetadataSync struct {
+		ps   *PageState
+		info TargetInfo
+	}
 
-	for targetID, tabID := range c.targetTabs {
+	var detached []removedTargetResources
+	var metadataUpdates []pageMetadataSync
+
+	c.mu.Lock()
+
+	for targetID := range c.targetTabs {
 		if !liveTargets[targetID] {
-			delete(c.targetTabs, targetID)
-			delete(c.tabInfo, tabID)
-			if ps, ok := c.pages[tabID]; ok {
-				ps.close()
-				delete(c.pages, tabID)
-			}
-			delete(c.lastSnapshotByTab, tabID)
-			if st, ok := c.eventStreams[tabID]; ok {
-				st.Close()
-				delete(c.eventStreams, tabID)
-			}
-			if fc, ok := c.flowCaptures[tabID]; ok {
-				fc.Close()
-				delete(c.flowCaptures, tabID)
+			if _, res, ok := c.detachTargetLocked(targetID); ok {
+				detached = append(detached, res)
 			}
 		}
 	}
@@ -1011,43 +1018,31 @@ func (c *BrowserController) SyncPages(ctx context.Context) ([]TargetInfo, error)
 	}
 
 	for _, info := range available {
-		tabID, ok := c.targetTabs[info.TargetID]
-		if !ok {
-			if info.TargetID != "" {
-				tabID = "tab_" + info.TargetID
-			} else {
-				tabID = fmt.Sprintf("tab_%s_%d", c.prefix, c.sequence.Add(1))
-			}
-			c.targetTabs[info.TargetID] = tabID
-		}
+		tabID := c.assignTabIDLocked(info.TargetID)
 		c.tabInfo[tabID] = info
 		if !seenTab[tabID] {
 			newOrder = append(newOrder, tabID)
 			seenTab[tabID] = true
 		}
 		if ps, ok := c.pages[tabID]; ok {
-			ps.mu.Lock()
-			if info.URL != "" {
-				ps.url = info.URL
-			}
-			if info.Title != "" {
-				ps.title = info.Title
-			}
-			ps.mu.Unlock()
+			metadataUpdates = append(metadataUpdates, pageMetadataSync{ps: ps, info: info})
 		}
 	}
 	c.tabOrder = newOrder
 
-	if _, ok := c.tabInfo[c.selected]; !ok {
-		c.selected = ""
-	}
-	if len(c.tabInfo) == 1 && c.selected == "" {
-		c.selected = c.tabOrder[0]
-	}
+	c.reconcileSelectionLocked()
 
 	out := make([]TargetInfo, 0, len(c.tabOrder))
 	for _, id := range c.tabOrder {
 		out = append(out, c.tabInfo[id])
+	}
+	c.mu.Unlock()
+
+	for _, res := range detached {
+		res.close()
+	}
+	for _, upd := range metadataUpdates {
+		syncPageMetadata(upd.ps, upd.info)
 	}
 	return out, nil
 }
