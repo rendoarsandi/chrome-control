@@ -465,23 +465,13 @@ func (c *BrowserController) WaitForLoadState(ctx context.Context, tabID, state s
 			return nil, err
 		}
 	case "load":
-		deadline := time.Now().Add(timeout)
-		for time.Now().Before(deadline) {
-			raw, _, err := c.evalInFrame(ctx, ps, ps.mainFrameID, `document.readyState`, true, false, "")
-			if err == nil {
-				var rs string
-				if json.Unmarshal(raw, &rs) == nil && rs == "complete" {
-					break
-				}
-			}
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			case <-time.After(100 * time.Millisecond):
-			}
+		if err := c.waitForDocumentLoadState(ctx, ps, "load", timeout); err != nil {
+			return nil, err
 		}
 	default:
-		_ = c.waitForDocumentReady(ctx, ps, timeout)
+		if err := c.waitForDocumentReady(ctx, ps, timeout); err != nil {
+			return nil, err
+		}
 	}
 	return map[string]any{"loaded": true, "state": state}, nil
 }
