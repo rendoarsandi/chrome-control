@@ -193,9 +193,8 @@ func FetchMediaHTTP(ctx context.Context, mediaURL, pageURL string, timeout time.
 	return data, mimeType, nil
 }
 
-// CollectFrameMediaJS collects all <video>/<audio> descriptors and cues in a frame.
-const CollectFrameMediaJS = `function(opts) {
-  const mediaType = (opts && opts.mediaType) || 'any';
+// collectMediaCandidatesJS resolves the media selector and performs breadth-first Shadow DOM traversal into candidates.
+const collectMediaCandidatesJS = `  const mediaType = (opts && opts.mediaType) || 'any';
   const selector = mediaType === 'video' ? 'video' : mediaType === 'audio' ? 'audio' : 'video, audio';
   const roots = [document];
   const candidates = [];
@@ -205,10 +204,10 @@ const CollectFrameMediaJS = `function(opts) {
     for (const element of root.querySelectorAll('*')) {
       if (element.shadowRoot) roots.push(element.shadowRoot);
     }
-  }
-  const items = [];
-  for (const element of new Set(candidates)) {
-    const tag = element.tagName.toLowerCase();
+  }`
+
+// extractElementMediaMetaJS defines a helper extracting shared metadata for a <video>/<audio> element.
+const extractElementMediaMetaJS = `  const extractMeta = element => {
     const sources = Array.from(element.querySelectorAll('source'))
       .map(source => ({ src: source.src || source.getAttribute('src') || '', type: source.type || '' }))
       .filter(source => source.src);
@@ -219,6 +218,26 @@ const CollectFrameMediaJS = `function(opts) {
       srclang: track.srclang || '',
       src: track.src || '',
     }));
+    return {
+      tag: element.tagName.toLowerCase(),
+      src,
+      sources,
+      tracks,
+      duration: Number.isFinite(element.duration) ? Math.round(element.duration * 1000) / 1000 : null,
+      current_time: Number.isFinite(element.currentTime) ? Math.round(element.currentTime * 1000) / 1000 : 0,
+      paused: Boolean(element.paused),
+      muted: Boolean(element.muted),
+      ended: Boolean(element.ended),
+    };
+  };`
+
+// CollectFrameMediaJS collects all <video>/<audio> descriptors and cues in a frame.
+const CollectFrameMediaJS = `function(opts) {
+` + collectMediaCandidatesJS + `
+` + extractElementMediaMetaJS + `
+  const items = [];
+  for (const element of new Set(candidates)) {
+    const meta = extractMeta(element);
     const cues = [];
     if (element.textTracks) {
       for (const track of Array.from(element.textTracks)) {
@@ -238,21 +257,13 @@ const CollectFrameMediaJS = `function(opts) {
     }
     items.push({
       index: items.length,
-      tag,
-      src,
-      sources,
-      poster: tag === 'video' ? (element.poster || '') : '',
-      duration: Number.isFinite(element.duration) ? Math.round(element.duration * 1000) / 1000 : null,
-      current_time: Number.isFinite(element.currentTime) ? Math.round(element.currentTime * 1000) / 1000 : 0,
-      paused: Boolean(element.paused),
-      muted: Boolean(element.muted),
-      ended: Boolean(element.ended),
+      ...meta,
+      poster: meta.tag === 'video' ? (element.poster || '') : '',
       playback_rate: element.playbackRate,
       ready_state: element.readyState,
-      width: tag === 'video' ? (element.videoWidth || 0) : 0,
-      height: tag === 'video' ? (element.videoHeight || 0) : 0,
-      is_blob: src.startsWith('blob:'),
-      tracks,
+      width: meta.tag === 'video' ? (element.videoWidth || 0) : 0,
+      height: meta.tag === 'video' ? (element.videoHeight || 0) : 0,
+      is_blob: meta.src.startsWith('blob:'),
       ...(cues.length ? { cues } : {}),
     });
   }
@@ -261,62 +272,22 @@ const CollectFrameMediaJS = `function(opts) {
 
 // CountFrameMediaElementsJS returns the count of matching <video>/<audio> elements in DOM/shadow order.
 const CountFrameMediaElementsJS = `function(opts) {
-  const mediaType = (opts && opts.mediaType) || 'any';
-  const selector = mediaType === 'video' ? 'video' : mediaType === 'audio' ? 'audio' : 'video, audio';
-  const roots = [document];
-  const candidates = [];
-  for (let i = 0; i < roots.length; i++) {
-    const root = roots[i];
-    candidates.push(...root.querySelectorAll(selector));
-    for (const element of root.querySelectorAll('*')) {
-      if (element.shadowRoot) roots.push(element.shadowRoot);
-    }
-  }
+` + collectMediaCandidatesJS + `
   return new Set(candidates).size;
 }`
 
 // FindFrameMediaElementAtJS returns the matching <video>/<audio> element at opts.index in DOM/shadow order, or null.
 const FindFrameMediaElementAtJS = `function(opts) {
-  const mediaType = (opts && opts.mediaType) || 'any';
+` + collectMediaCandidatesJS + `
   const index = opts && typeof opts.index === 'number' ? opts.index : 0;
-  const selector = mediaType === 'video' ? 'video' : mediaType === 'audio' ? 'audio' : 'video, audio';
-  const roots = [document];
-  const candidates = [];
-  for (let i = 0; i < roots.length; i++) {
-    const root = roots[i];
-    candidates.push(...root.querySelectorAll(selector));
-    for (const element of root.querySelectorAll('*')) {
-      if (element.shadowRoot) roots.push(element.shadowRoot);
-    }
-  }
   const list = Array.from(new Set(candidates));
   return index >= 0 && index < list.length ? list[index] : null;
 }`
 
 // InspectElementMediaJS reads metadata for a single <video>/<audio> element.
 const InspectElementMediaJS = `function() {
-  const element = this;
-  const sources = Array.from(element.querySelectorAll('source'))
-    .map(source => ({ src: source.src || source.getAttribute('src') || '', type: source.type || '' }))
-    .filter(source => source.src);
-  const src = element.currentSrc || element.getAttribute('src') || sources[0]?.src || '';
-  const tracks = Array.from(element.querySelectorAll('track')).map(track => ({
-    kind: track.kind || '',
-    label: track.label || '',
-    srclang: track.srclang || '',
-    src: track.src || '',
-  }));
-  return {
-    tag: element.tagName.toLowerCase(),
-    src,
-    sources,
-    tracks,
-    duration: Number.isFinite(element.duration) ? Math.round(element.duration * 1000) / 1000 : null,
-    current_time: Number.isFinite(element.currentTime) ? Math.round(element.currentTime * 1000) / 1000 : 0,
-    paused: Boolean(element.paused),
-    muted: Boolean(element.muted),
-    ended: Boolean(element.ended),
-  };
+` + extractElementMediaMetaJS + `
+  return extractMeta(this);
 }`
 
 // FetchMediaInPageJS fetches a media or blob URL inside the page context.
