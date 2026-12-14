@@ -1952,25 +1952,113 @@ func (c *BrowserController) callOnObject(ctx context.Context, sessionID, objectI
 	return res.Result.Value, res.Result.ObjectID, nil
 }
 
-func (c *BrowserController) waitForDocumentReady(ctx context.Context, ps *PageState, timeout time.Duration) error {
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		tctx, cancel := context.WithTimeout(ctx, 1000*time.Millisecond)
-		raw, _, err := c.evalInFrame(tctx, ps, ps.mainFrameID, `document.readyState`, true, false, "")
-		cancel()
-		if err == nil {
-			var state string
-			if json.Unmarshal(raw, &state) == nil && (state == "interactive" || state == "complete") {
-				return nil
-			}
-		}
+var documentReadyFallbackInterval = 1000 * time.Millisecond
+
+func isReadyStateSatisfied(targetState, readyState string) bool {
+	if targetState == "load" {
+		return readyState == "complete"
+	}
+	return readyState == "interactive" || readyState == "complete"
+}
+
+func (c *BrowserController) checkDocumentReadyState(ctx context.Context, ps *PageState, targetState string, evalTimeout time.Duration) bool {
+	if ps.isCrashed() || evalTimeout <= 0 {
+		return false
+	}
+	tctx, cancel := context.WithTimeout(ctx, evalTimeout)
+	raw, _, err := c.evalWithContext(tctx, ps, 0, `document.readyState`, true, false, "")
+	cancel()
+	if err != nil {
+		return false
+	}
+	var state string
+	return json.Unmarshal(raw, &state) == nil && isReadyStateSatisfied(targetState, state)
+}
+
+func (c *BrowserController) waitForDocumentLoadState(ctx context.Context, ps *PageState, state string, timeout time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if timeout <= 0 {
+		return nil
+	}
+	c.mu.Lock()
+	cl := c.client
+	c.mu.Unlock()
+	if cl == nil {
+		return nil
+	}
+
+	readyCh := make(chan struct{}, 1)
+	notify := func(cdp.Event) {
 		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(100 * time.Millisecond):
+		case readyCh <- struct{}{}:
+		default:
 		}
 	}
-	return nil
+
+	// Register temporary CDP listeners before checking document.readyState so
+	// lifecycle events firing during the initial check cannot be missed.
+	unsubLoad := cl.Subscribe(ps.SessionID, "Page.loadEventFired", notify)
+	defer unsubLoad()
+	if state != "load" {
+		unsubDOM := cl.Subscribe(ps.SessionID, "Page.domContentEventFired", notify)
+		defer unsubDOM()
+	}
+
+	deadline := time.Now().Add(timeout)
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return nil
+	}
+
+	if c.checkDocumentReadyState(ctx, ps, state, min(1000*time.Millisecond, remaining)) {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	remaining = time.Until(deadline)
+	if remaining <= 0 {
+		return nil
+	}
+
+	timer := time.NewTimer(remaining)
+	defer timer.Stop()
+
+	fallbackInterval := documentReadyFallbackInterval
+	if fallbackInterval <= 0 {
+		fallbackInterval = 1000 * time.Millisecond
+	}
+	fallbackTicker := time.NewTicker(fallbackInterval)
+	defer fallbackTicker.Stop()
+
+	for {
+		select {
+		case <-readyCh:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+			return nil
+		case <-fallbackTicker.C:
+			rem := time.Until(deadline)
+			if rem <= 0 {
+				return nil
+			}
+			if c.checkDocumentReadyState(ctx, ps, state, min(1000*time.Millisecond, rem)) {
+				return nil
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+func (c *BrowserController) waitForDocumentReady(ctx context.Context, ps *PageState, timeout time.Duration) error {
+	return c.waitForDocumentLoadState(ctx, ps, "domcontentloaded", timeout)
 }
 
 func (c *BrowserController) untilDialog(ctx context.Context, ps *PageState, fn func() error) error {
