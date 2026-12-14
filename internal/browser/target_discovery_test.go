@@ -202,6 +202,10 @@ func (m *pushDiscoveryMockCDP) handle(conn *websocket.Conn, writeMu *sync.Mutex,
 			resp["result"] = map[string]any{"result": map[string]any{"type": "undefined"}}
 			return resp
 		}
+		if strings.Contains(expr, "tracker.stamp(tracker.nodes)") {
+			resp["result"] = map[string]any{"result": map[string]any{"type": "string", "value": "stamp_0"}}
+			return resp
+		}
 		if strings.Contains(expr, "chrome-control.observation") {
 			data := map[string]any{
 				"stamp":              "stamp_0",
@@ -480,3 +484,58 @@ func TestPushTargetDiscoveryConcurrentEventsNoRace(t *testing.T) {
 	}()
 	wg.Wait()
 }
+
+func TestSyncPagesClearsLastSnapshotAndPreservesSingleTabSelection(t *testing.T) {
+	mock := newPushDiscoveryMockCDP(t, true)
+	mock.mu.Lock()
+	mock.targets = []map[string]any{
+		{"targetId": "T1", "type": "page", "title": "Main", "url": "https://example.test/main"},
+		{"targetId": "T2", "type": "page", "title": "Secondary", "url": "https://example.test/secondary"},
+	}
+	mock.mu.Unlock()
+
+	ctrl := newPushTestController(t, mock)
+	ctx := context.Background()
+
+	ps, tabID, err := ctrl.Page(ctx, "tab_T1", false)
+	if err != nil {
+		t.Fatalf("Page(tab_T1): %v", err)
+	}
+	if tabID != "tab_T1" {
+		t.Fatalf("tabID = %q, want tab_T1", tabID)
+	}
+	if _, _, _, err := ctrl.EventsForPage(ctx, ps, tabID); err != nil {
+		t.Fatalf("EventsForPage: %v", err)
+	}
+	if _, err := ctrl.Flow(ctx, browser.FlowArgs{TabID: tabID, Operation: "capture"}); err != nil {
+		t.Fatalf("Flow capture: %v", err)
+	}
+	if _, err := ctrl.Snapshot(ctx, browser.SnapshotOptions{TabID: tabID}); err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	if cached, err := ctrl.CurrentSnapshotForPage(ctx, ps, tabID); err != nil || cached == nil {
+		t.Fatalf("expected cached snapshot before SyncPages, got cached=%v err=%v", cached, err)
+	}
+
+	// Remove T1 on the browser side without push events, then reconcile via SyncPages.
+	mock.mu.Lock()
+	mock.targets = []map[string]any{
+		{"targetId": "T2", "type": "page", "title": "Secondary Updated", "url": "https://example.test/secondary-updated"},
+	}
+	mock.mu.Unlock()
+
+	targets, err := ctrl.SyncPages(ctx)
+	if err != nil {
+		t.Fatalf("SyncPages: %v", err)
+	}
+	if len(targets) != 1 || targets[0].TargetID != "T2" {
+		t.Fatalf("expected only T2 after SyncPages, got %#v", targets)
+	}
+	if cached, err := ctrl.CurrentSnapshotForPage(ctx, ps, tabID); err != nil || cached != nil {
+		t.Fatalf("expected stale snapshot for removed tab_T1 to be cleared by SyncPages, got cached=%#v err=%v", cached, err)
+	}
+	if got := ctrl.SelectedTab(); got != "tab_T2" {
+		t.Fatalf("expected single remaining tab tab_T2 auto-selected, got %q", got)
+	}
+}
+
