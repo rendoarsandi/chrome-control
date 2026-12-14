@@ -15,10 +15,6 @@ const CollectDOMJS = `function(opts) {
   } = opts || {};
   const nodes = [];
   const shadowText = [];
-  const interactiveCandidates = [];
-  const labelCandidates = [];
-  const scrollCandidates = [];
-  const imageCandidates = [];
   const interactive = [
     'a',
     'button',
@@ -50,6 +46,13 @@ const CollectDOMJS = `function(opts) {
     'video',
     'audio',
   ].join(',');
+
+  const skipScrollTags = new Set([
+    'SCRIPT', 'STYLE', 'META', 'LINK', 'HEAD', 'TITLE', 'NOSCRIPT', 'TEMPLATE',
+    'BR', 'HR', 'IMG', 'INPUT', 'OPTION', 'OPTGROUP', 'SOURCE', 'TRACK', 'WBR',
+  ]);
+
+  const nonEmptyInnerText = el => (el.textContent && el.textContent.trim() ? el.innerText : '');
 
   const visible = (element, box = element.getBoundingClientRect()) => {
     if (!box.width || !box.height) return false;
@@ -124,24 +127,13 @@ const CollectDOMJS = `function(opts) {
 
   const roots = scopedRoot ? [scopedRoot] : [];
   for (let i = 0; i < roots.length; i++) {
-    const root = roots[i];
-    if (root.matches?.(interactive)) interactiveCandidates.push(root);
-    interactiveCandidates.push(...root.querySelectorAll(interactive));
-    if (root.matches?.('img[alt]')) imageCandidates.push(root);
-    imageCandidates.push(...root.querySelectorAll('img[alt]'));
-    for (const element of root.querySelectorAll('*')) {
-      if (element.tagName === 'LABEL' && element.control && ['checkbox', 'radio'].includes(element.control.type) && !visible(element.control)) {
-        labelCandidates.push(element);
-      }
-      if (scrollable(element)) scrollCandidates.push(element);
+    for (const element of roots[i].querySelectorAll('*')) {
       if (element.shadowRoot) {
         roots.push(element.shadowRoot);
         shadowText.push(Array.from(element.shadowRoot.children).map(child => child.innerText || '').join('\n'));
       }
     }
   }
-
-  const candidates = [...interactiveCandidates, ...labelCandidates, ...scrollCandidates, ...imageCandidates];
 
   const key = Symbol.for('chrome-control.observation');
   const tracker = globalThis[key] ||= { revision: 0 };
@@ -186,20 +178,24 @@ const CollectDOMJS = `function(opts) {
   const roleSet = Array.isArray(roles) && roles.length ? new Set(roles.map(r => String(r).toLowerCase())) : null;
   const elements = [];
   const keptBoxes = [];
+  const seen = new Set();
   let elementsTruncated = false;
 
-  for (const element of new Set(candidates)) {
+  const consider = element => {
+    if (seen.has(element)) return false;
+    seen.add(element);
+
     const role = inferRole(element);
-    if (roleSet && !roleSet.has(role.toLowerCase())) continue;
+    if (roleSet && !roleSet.has(role.toLowerCase())) return false;
 
     const isMedia = element.tagName === 'VIDEO' || element.tagName === 'AUDIO';
     const mediaSrc = isMedia ? (element.currentSrc || element.getAttribute('src') || element.querySelector('source[src]')?.src || '') : '';
     const box = element.getBoundingClientRect();
-    if (element.type !== 'file' && !(isMedia && (mediaSrc || element.controls)) && !visible(element, box)) continue;
-    if (element.tagName === 'A' && !element.hasAttribute('href') && !element.hasAttribute('onclick') && getComputedStyle(element).cursor !== 'pointer') continue;
+    if (element.type !== 'file' && !(isMedia && (mediaSrc || element.controls)) && !visible(element, box)) return false;
+    if (element.tagName === 'A' && !element.hasAttribute('href') && !element.hasAttribute('onclick') && getComputedStyle(element).cursor !== 'pointer') return false;
 
     const inViewport = box.bottom > 0 && box.right > 0 && box.top < innerHeight && box.left < innerWidth;
-    if (viewportOnly && !inViewport && element.type !== 'file') continue;
+    if (viewportOnly && !inViewport && element.type !== 'file') return false;
 
     const root = element.getRootNode();
     const labelledBy = (element.getAttribute('aria-labelledby') || '').split(/\s+/)
@@ -208,7 +204,7 @@ const CollectDOMJS = `function(opts) {
       ? ((mediaSrc && !mediaSrc.startsWith('data:') && !mediaSrc.startsWith('blob:') ? mediaSrc.split('/').pop()?.split('?')[0] : '') || element.tagName.toLowerCase())
       : '';
     const label = element.getAttribute('aria-label') || labelledBy ||
-      Array.from(element.labels || []).map(item => item.innerText).join(' ') || element.innerText ||
+      Array.from(element.labels || []).map(item => nonEmptyInnerText(item)).join(' ') || nonEmptyInnerText(element) ||
       element.getAttribute('placeholder') || element.getAttribute('title') ||
       element.getAttribute('alt') || element.querySelector('img[alt]')?.getAttribute('alt') ||
       (['submit', 'button'].includes(element.type) ? element.value : '') ||
@@ -220,12 +216,12 @@ const CollectDOMJS = `function(opts) {
 
     if (filterNeedle) {
       const hay = [trimmedLabel, placeholder, value || '', href || '', role, element.tagName.toLowerCase()].join(' ').toLowerCase();
-      if (!hay.includes(filterNeedle)) continue;
+      if (!hay.includes(filterNeedle)) return false;
     }
 
     if (elements.length >= maxElements) {
       elementsTruncated = true;
-      break;
+      return true;
     }
 
     const options = element.tagName === 'SELECT' ? Array.from(element.options) : undefined;
@@ -280,6 +276,53 @@ const CollectDOMJS = `function(opts) {
     });
     nodes.push(element);
     keptBoxes.push(box);
+    return false;
+  };
+
+  // Stage 1: interactive candidates.
+  for (const root of roots) {
+    if (elementsTruncated) break;
+    if (root.matches?.(interactive) && consider(root)) break;
+    for (const element of root.querySelectorAll(interactive)) {
+      if (consider(element)) break;
+    }
+  }
+
+  // Stage 2: hidden checkbox/radio labels.
+  if (!elementsTruncated && (!roleSet || roleSet.has('checkbox') || roleSet.has('radio'))) {
+    for (const root of roots) {
+      if (elementsTruncated) break;
+      for (const element of root.querySelectorAll('label')) {
+        if (seen.has(element)) continue;
+        if (element.control && ['checkbox', 'radio'].includes(element.control.type) && !visible(element.control)) {
+          if (consider(element)) break;
+        }
+      }
+    }
+  }
+
+  // Stage 3: scrollable containers.
+  if (!elementsTruncated) {
+    for (const root of roots) {
+      if (elementsTruncated) break;
+      for (const element of root.querySelectorAll('*')) {
+        if (seen.has(element)) continue;
+        if (skipScrollTags.has(element.tagName) || element.namespaceURI === 'http://www.w3.org/2000/svg') continue;
+        if (roleSet && !roleSet.has(inferRole(element).toLowerCase())) continue;
+        if (scrollable(element) && consider(element)) break;
+      }
+    }
+  }
+
+  // Stage 4: images with alt text.
+  if (!elementsTruncated && (!roleSet || roleSet.has('img'))) {
+    for (const root of roots) {
+      if (elementsTruncated) break;
+      if (root.matches?.('img[alt]') && consider(root)) break;
+      for (const element of root.querySelectorAll('img[alt]')) {
+        if (consider(element)) break;
+      }
+    }
   }
 
   const hasDocBody = scopedRoot === document;

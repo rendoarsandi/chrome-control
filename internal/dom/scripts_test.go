@@ -219,12 +219,15 @@ type instrumentedCollectResult struct {
 	} `json:"result"`
 	ObsStamp string `json:"obsStamp"`
 	Counts struct {
-		GetBoundingClientRect   int `json:"getBoundingClientRect"`
-		GetComputedStyle        int `json:"getComputedStyle"`
-		MaxRectCallsPerElement  int `json:"maxRectCallsPerElement"`
-		MaxStyleCallsPerElement int `json:"maxStyleCallsPerElement"`
-		BodyInnerText           int `json:"bodyInnerText"`
-		ShadowInnerText         int `json:"shadowInnerText"`
+		GetBoundingClientRect   int            `json:"getBoundingClientRect"`
+		GetComputedStyle        int            `json:"getComputedStyle"`
+		MaxRectCallsPerElement  int            `json:"maxRectCallsPerElement"`
+		MaxStyleCallsPerElement int            `json:"maxStyleCallsPerElement"`
+		BodyInnerText           int            `json:"bodyInnerText"`
+		ShadowInnerText         int            `json:"shadowInnerText"`
+		EmptyInnerText          int            `json:"emptyInnerText"`
+		ScrollReadsByID         map[string]int `json:"scrollReadsById"`
+		StyleCallsByID          map[string]int `json:"styleCallsById"`
 	} `json:"counts"`
 }
 
@@ -235,12 +238,24 @@ func (p *chromeTestPage) runInstrumentedCollect(t *testing.T, opts map[string]an
 		t.Fatalf("marshal opts: %v", err)
 	}
 	expr := fmt.Sprintf(`(() => {
-		const counts = { getBoundingClientRect: 0, getComputedStyle: 0, maxRectCallsPerElement: 0, maxStyleCallsPerElement: 0, bodyInnerText: 0, shadowInnerText: 0 };
+		const counts = {
+			getBoundingClientRect: 0,
+			getComputedStyle: 0,
+			maxRectCallsPerElement: 0,
+			maxStyleCallsPerElement: 0,
+			bodyInnerText: 0,
+			shadowInnerText: 0,
+			emptyInnerText: 0,
+			scrollReadsById: {},
+			styleCallsById: {},
+		};
 		const rectByEl = new Map();
 		const styleByEl = new Map();
 		const origRect = Element.prototype.getBoundingClientRect;
 		const origStyle = window.getComputedStyle;
 		const bodyDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'innerText');
+		const scrollProps = ['scrollHeight', 'clientHeight', 'scrollWidth', 'clientWidth'];
+		const origScrollDescs = Object.fromEntries(scrollProps.map(prop => [prop, Object.getOwnPropertyDescriptor(Element.prototype, prop)]));
 		Element.prototype.getBoundingClientRect = function() {
 			counts.getBoundingClientRect++;
 			const n = (rectByEl.get(this) || 0) + 1;
@@ -253,25 +268,46 @@ func (p *chromeTestPage) runInstrumentedCollect(t *testing.T, opts map[string]an
 			const n = (styleByEl.get(el) || 0) + 1;
 			styleByEl.set(el, n);
 			if (n > counts.maxStyleCallsPerElement) counts.maxStyleCallsPerElement = n;
+			if (el && el.id) counts.styleCallsById[el.id] = (counts.styleCallsById[el.id] || 0) + 1;
 			return origStyle.apply(this, arguments);
 		};
+		for (const prop of scrollProps) {
+			const desc = origScrollDescs[prop];
+			Object.defineProperty(Element.prototype, prop, {
+				configurable: true,
+				get() {
+					if (this.id) counts.scrollReadsById[this.id] = (counts.scrollReadsById[this.id] || 0) + 1;
+					return desc.get.call(this);
+				},
+			});
+		}
 		Object.defineProperty(HTMLElement.prototype, 'innerText', {
 			configurable: true,
 			get() {
 				if (this === document.body) counts.bodyInnerText++;
 				if (this.getRootNode() instanceof ShadowRoot) counts.shadowInnerText++;
+				if (this !== document.body && !(this.parentNode instanceof ShadowRoot) && !(this.textContent && this.textContent.trim())) {
+					counts.emptyInnerText++;
+				}
 				return bodyDesc.get.call(this);
 			},
 			set(v) { return bodyDesc.set.call(this, v); }
 		});
 		try {
 			const result = (%s)(%s);
-			const collectCounts = { ...counts };
+			const collectCounts = {
+				...counts,
+				scrollReadsById: { ...counts.scrollReadsById },
+				styleCallsById: { ...counts.styleCallsById },
+			};
 			const obsStamp = (%s)();
 			return { result, obsStamp, counts: collectCounts };
 		} finally {
 			Element.prototype.getBoundingClientRect = origRect;
 			window.getComputedStyle = origStyle;
+			for (const prop of scrollProps) {
+				Object.defineProperty(Element.prototype, prop, origScrollDescs[prop]);
+			}
 			Object.defineProperty(HTMLElement.prototype, 'innerText', bodyDesc);
 		}
 	})()`, dom.CollectDOMJS, string(optsJSON), dom.ObservationStampJS)
@@ -337,8 +373,11 @@ func TestCollectDOMChromeParityAndReuse(t *testing.T) {
 		if capped.Counts.MaxRectCallsPerElement != 1 {
 			t.Fatalf("expected getBoundingClientRect called at most once per element, got max=%d", capped.Counts.MaxRectCallsPerElement)
 		}
-		if capped.Counts.MaxStyleCallsPerElement != 1 {
-			t.Fatalf("expected getComputedStyle called at most once per element, got max=%d", capped.Counts.MaxStyleCallsPerElement)
+		if capped.Counts.GetComputedStyle != 0 {
+			t.Fatalf("expected zero getComputedStyle calls when interactive elements fill cap, got %d", capped.Counts.GetComputedStyle)
+		}
+		if capped.Counts.ScrollReadsByID["sc1"] != 0 {
+			t.Fatalf("expected zero scrollable layout reads on excluded scrollbox #sc1 when capped, got %d", capped.Counts.ScrollReadsByID["sc1"])
 		}
 		if capped.Result.Elements[0]["bbox"] == nil {
 			t.Fatalf("expected bbox populated when includeBbox=true")
@@ -533,6 +572,132 @@ func TestCollectDOMChromeParityAndReuse(t *testing.T) {
 		}
 		if res.Result.Stamp != res.ObsStamp {
 			t.Fatalf("null-body stamp mismatch: CollectDOMJS=%q ObservationStampJS=%q", res.Result.Stamp, res.ObsStamp)
+		}
+	})
+
+	t.Run("roles_button_skips_scroll_layout_reads_and_excluded_stages", func(t *testing.T) {
+		html := `<!doctype html><html><head><style>
+			.scrollbox { width: 120px; height: 24px; overflow-y: auto; }
+			.scrollinner { height: 80px; }
+			.hidden-cb { display: none; }
+		</style></head><body>
+			<button id="btn1">Save</button>
+			<button id="btn2">Cancel</button>
+			<input id="cb1" type="checkbox" class="hidden-cb" />
+			<label for="cb1">Hidden Checkbox Label</label>
+			<div id="sc1" class="scrollbox"><div class="scrollinner">Panel 1</div></div>
+			<section id="sc2" class="scrollbox"><div class="scrollinner">Panel 2</div></section>
+			<img id="img1" alt="Banner" src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" width="10" height="10" />
+		</body></html>`
+
+		page := startHeadlessChromePage(t, html)
+		res := page.runInstrumentedCollect(t, map[string]any{
+			"maxElements": 50,
+			"roles":       []string{"button"},
+		})
+		if len(res.Result.Elements) != 2 {
+			t.Fatalf("expected 2 button elements, got %d (%#v)", len(res.Result.Elements), res.Result.Elements)
+		}
+		if res.Result.ElementsTruncated {
+			t.Fatalf("expected elements_truncated=false")
+		}
+		if res.Result.Stamp != res.ObsStamp {
+			t.Fatalf("roles button stamp mismatch: CollectDOMJS=%q ObservationStampJS=%q", res.Result.Stamp, res.ObsStamp)
+		}
+		for _, id := range []string{"sc1", "sc2"} {
+			if res.Counts.ScrollReadsByID[id] != 0 {
+				t.Fatalf("expected zero scroll layout reads on excluded container #%s, got %d", id, res.Counts.ScrollReadsByID[id])
+			}
+			if res.Counts.StyleCallsByID[id] != 0 {
+				t.Fatalf("expected zero getComputedStyle calls on excluded container #%s, got %d", id, res.Counts.StyleCallsByID[id])
+			}
+		}
+		if res.Counts.GetComputedStyle != 0 {
+			t.Fatalf("expected zero getComputedStyle calls for roles=[button], got %d", res.Counts.GetComputedStyle)
+		}
+	})
+
+	t.Run("icon_only_and_empty_candidates_skip_inner_text", func(t *testing.T) {
+		html := `<!doctype html><html><body>
+			<button id="empty-btn" style="width:24px;height:24px;"></button>
+			<button id="svg-btn" title="Settings"><svg width="16" height="16"><path d="M0 0h16v16H0z"/></svg></button>
+			<button id="img-btn"><img alt="Close" src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" width="16" height="16" /></button>
+			<label for="icon-input"><svg width="12" height="12"><circle cx="6" cy="6" r="5"/></svg></label>
+			<input id="icon-input" type="text" placeholder="Search" />
+			<button id="text-btn">Submit</button>
+		</body></html>`
+
+		page := startHeadlessChromePage(t, html)
+		res := page.runInstrumentedCollect(t, map[string]any{"maxElements": 20})
+		if res.Counts.EmptyInnerText != 0 {
+			t.Fatalf("expected zero innerText reads on empty/icon-only candidates, got %d", res.Counts.EmptyInnerText)
+		}
+		if res.Result.Stamp != res.ObsStamp {
+			t.Fatalf("icon-only stamp mismatch: CollectDOMJS=%q ObservationStampJS=%q", res.Result.Stamp, res.ObsStamp)
+		}
+		wantNames := []string{"", "Settings", "Close", "Search", "Submit", "Close"}
+		if len(res.Result.Elements) != len(wantNames) {
+			t.Fatalf("expected %d elements, got %d (%#v)", len(wantNames), len(res.Result.Elements), res.Result.Elements)
+		}
+		for i, want := range wantNames {
+			if got := res.Result.Elements[i]["name"]; got != want {
+				t.Fatalf("element[%d] name = %q, want %q", i, got, want)
+			}
+		}
+	})
+
+	t.Run("staged_priority_order_and_truncation_across_stages", func(t *testing.T) {
+		html := `<!doctype html><html><head><style>
+			.scrollbox { width: 120px; height: 24px; overflow-y: auto; }
+			.scrollinner { height: 80px; }
+			.hidden-cb { display: none; }
+		</style></head><body>
+			<button id="btn1">First Interactive</button>
+			<input id="cb1" type="checkbox" class="hidden-cb" />
+			<label id="lbl1" for="cb1">Toggle Option</label>
+			<div id="sc1" class="scrollbox"><div class="scrollinner">Scrollable Panel</div></div>
+			<svg id="svg1" width="20" height="20"><rect width="20" height="20"/></svg>
+			<img id="img1" alt="Hero Image" src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" width="20" height="20" />
+		</body></html>`
+
+		page := startHeadlessChromePage(t, html)
+		full := page.runInstrumentedCollect(t, map[string]any{"maxElements": 10})
+		if len(full.Result.Elements) != 4 {
+			t.Fatalf("expected 4 elements across all stages, got %d (%#v)", len(full.Result.Elements), full.Result.Elements)
+		}
+		if full.Result.ElementsTruncated {
+			t.Fatalf("expected elements_truncated=false")
+		}
+		wantOrder := []struct {
+			tag  string
+			role string
+			name string
+		}{
+			{"button", "button", "First Interactive"},
+			{"label", "checkbox", "Toggle Option"},
+			{"div", "div", "Scrollable Panel"},
+			{"img", "img", "Hero Image"},
+		}
+		for i, want := range wantOrder {
+			el := full.Result.Elements[i]
+			if el["tag"] != want.tag || el["role"] != want.role || el["name"] != want.name {
+				t.Fatalf("element[%d] = (%v, %v, %v), want (%s, %s, %s)", i, el["tag"], el["role"], el["name"], want.tag, want.role, want.name)
+			}
+		}
+		if full.Counts.ScrollReadsByID["svg1"] != 0 {
+			t.Fatalf("expected zero scroll layout reads on SVG element #svg1, got %d", full.Counts.ScrollReadsByID["svg1"])
+		}
+		if full.Result.Stamp != full.ObsStamp {
+			t.Fatalf("staged order stamp mismatch: CollectDOMJS=%q ObservationStampJS=%q", full.Result.Stamp, full.ObsStamp)
+		}
+
+		// Capping at 2 should keep interactive + label and confirm truncation on scroll stage without reading img stage.
+		cap2 := page.runInstrumentedCollect(t, map[string]any{"maxElements": 2})
+		if len(cap2.Result.Elements) != 2 || !cap2.Result.ElementsTruncated {
+			t.Fatalf("expected 2 elements with elements_truncated=true, got %d truncated=%v", len(cap2.Result.Elements), cap2.Result.ElementsTruncated)
+		}
+		if cap2.Result.Stamp != cap2.ObsStamp {
+			t.Fatalf("cap2 stamp mismatch: CollectDOMJS=%q ObservationStampJS=%q", cap2.Result.Stamp, cap2.ObsStamp)
 		}
 	})
 }
