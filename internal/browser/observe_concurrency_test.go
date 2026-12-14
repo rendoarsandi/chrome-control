@@ -24,18 +24,19 @@ type observeMockCDP struct {
 	inFlight    atomic.Int64
 	maxInFlight atomic.Int64
 
-	mu             sync.Mutex
-	conn           *websocket.Conn
-	writeMu        *sync.Mutex
-	targets        []map[string]any
-	nextCtxID      int
-	methodCounts   map[string]int
-	callOrder      []string
-	failSnapshot   bool
-	failScreenshot bool
-	snapshotTitle  string
-	snapshotText   string
-	snapshotElName string
+	mu                       sync.Mutex
+	conn                     *websocket.Conn
+	writeMu                  *sync.Mutex
+	targets                  []map[string]any
+	nextCtxID                int
+	methodCounts             map[string]int
+	callOrder                []string
+	failSnapshot             bool
+	failScreenshot           bool
+	rejectSetDiscoverTargets bool
+	snapshotTitle            string
+	snapshotText             string
+	snapshotElName           string
 }
 
 func newObserveMockCDP(tb testing.TB, rtt time.Duration) *observeMockCDP {
@@ -45,11 +46,12 @@ func newObserveMockCDP(tb testing.TB, rtt time.Duration) *observeMockCDP {
 		targets: []map[string]any{
 			{"targetId": "T1", "type": "page", "title": "Main", "url": "https://example.test/page"},
 		},
-		nextCtxID:      100,
-		methodCounts:   make(map[string]int),
-		snapshotTitle:  "Main",
-		snapshotText:   "Body text.",
-		snapshotElName: "Submit",
+		nextCtxID:                100,
+		methodCounts:             make(map[string]int),
+		rejectSetDiscoverTargets: true,
+		snapshotTitle:            "Main",
+		snapshotText:             "Body text.",
+		snapshotElName:           "Submit",
 	}
 
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
@@ -159,6 +161,15 @@ func (m *observeMockCDP) handle(id int64, sessionID, method string, params map[s
 	}
 
 	switch method {
+	case "Target.setDiscoverTargets":
+		m.mu.Lock()
+		reject := m.rejectSetDiscoverTargets
+		m.mu.Unlock()
+		if reject {
+			resp["error"] = map[string]any{"code": -32601, "message": "'Target.setDiscoverTargets' wasn't found"}
+			return resp
+		}
+		resp["result"] = map[string]any{}
 	case "Target.getTargets":
 		m.mu.Lock()
 		infos := make([]map[string]any, len(m.targets))

@@ -1682,8 +1682,18 @@ func (a *App) runExec(ctx context.Context, br *browser.BrowserController, args m
 	reused := false
 	var finalSnapID string
 	if includeSnap && (br.IsConnected() || usedBrowser || executionTab != "") {
-		tabs, serr := br.SyncPages(ctx)
-		if serr == nil && len(tabs) > 0 && (br.HasSelectedTab() || executionTab != "") {
+		var (
+			hasTabs bool
+			serr    error
+		)
+		if br.TargetDiscoveryActive() {
+			hasTabs = br.HasKnownTabs()
+		} else {
+			var tabs []browser.TargetInfo
+			tabs, serr = br.SyncPages(ctx)
+			hasTabs = len(tabs) > 0
+		}
+		if serr == nil && hasTabs && (br.HasSelectedTab() || executionTab != "") {
 			ps, id, perr := br.PageFromSynced(ctx, executionTab, false)
 			if perr == nil {
 				var cached map[string]any
