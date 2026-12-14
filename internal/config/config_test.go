@@ -14,7 +14,7 @@ func TestReadConfigDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if cfg.Endpoint != "http://127.0.0.1:9222" || !cfg.AutoADB || cfg.ToolMode != "full" || cfg.SnapshotFormat != "compact" || cfg.ActionTimeout != 8000 || cfg.RequestTimeout != 30000 {
+	if cfg.Endpoint != "http://127.0.0.1:9222" || !cfg.AutoADB || cfg.ToolMode != "full" || cfg.SnapshotFormat != "compact" || cfg.AllowConsoleMessages || cfg.ActionTimeout != 8000 || cfg.RequestTimeout != 30000 {
 		t.Fatalf("unexpected defaults: %+v", cfg)
 	}
 }
@@ -24,9 +24,10 @@ func TestReadConfigCustomAndValidation(t *testing.T) {
 		"CHROME_CDP_URL":            "ws://127.0.0.1:9333/devtools/browser/1",
 		"CHROME_AUTO_ADB":           "0",
 		"ANDROID_SERIAL":            "192.168.1.5:39123",
-		"CHROME_TOOL_MODE":          "compact",
-		"CHROME_SNAPSHOT_FORMAT":    "json",
-		"CHROME_HELPER_FILES":       `["/tmp/a.js"]`,
+		"CHROME_TOOL_MODE":              "compact",
+		"CHROME_SNAPSHOT_FORMAT":        "json",
+		"CHROME_ALLOW_CONSOLE_MESSAGES": "1",
+		"CHROME_HELPER_FILES":           `["/tmp/a.js"]`,
 		"CHROME_FLOW_DIR":           "/tmp/flows",
 		"CHROME_ACTION_TIMEOUT_MS":  "5000",
 		"CHROME_REQUEST_TIMEOUT_MS": "25000",
@@ -34,7 +35,7 @@ func TestReadConfigCustomAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if cfg.AutoADB || cfg.ToolMode != "compact" || cfg.SnapshotFormat != "json" || cfg.FlowDir != "/tmp/flows" || len(cfg.HelperFiles) != 1 {
+	if cfg.AutoADB || cfg.ToolMode != "compact" || cfg.SnapshotFormat != "json" || !cfg.AllowConsoleMessages || cfg.FlowDir != "/tmp/flows" || len(cfg.HelperFiles) != 1 {
 		t.Fatalf("unexpected custom config: %+v", cfg)
 	}
 
@@ -43,6 +44,7 @@ func TestReadConfigCustomAndValidation(t *testing.T) {
 		{"CHROME_AUTO_ADB": "yes"},
 		{"CHROME_TOOL_MODE": "minimal"},
 		{"CHROME_SNAPSHOT_FORMAT": "yaml"},
+		{"CHROME_ALLOW_CONSOLE_MESSAGES": "yes"},
 		{"CHROME_HELPER_FILES": "not-json"},
 		{"CHROME_FLOW_DIR": "relative/path"},
 		{"CHROME_ACTION_TIMEOUT_MS": "100"},

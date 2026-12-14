@@ -17,8 +17,9 @@ type Config struct {
 	Package        string
 	Socket         string
 	ToolMode       string
-	SnapshotFormat string
-	HelperFiles    []string
+	SnapshotFormat       string
+	AllowConsoleMessages bool
+	HelperFiles          []string
 	FlowDir        string
 	ActionTimeout  int // milliseconds
 	RequestTimeout int // milliseconds
@@ -82,6 +83,14 @@ func ReadConfig(lookup func(string) (string, bool)) (Config, error) {
 		snapshotFormat = v
 	}
 
+	allowConsoleMessages := false
+	if v, ok := get("CHROME_ALLOW_CONSOLE_MESSAGES"); ok {
+		if v != "0" && v != "1" {
+			return Config{}, fmt.Errorf("CHROME_ALLOW_CONSOLE_MESSAGES must be 0 or 1.")
+		}
+		allowConsoleMessages = v == "1"
+	}
+
 	var helperFiles []string
 	if raw, ok := get("CHROME_HELPER_FILES"); ok {
 		if err := json.Unmarshal([]byte(raw), &helperFiles); err != nil {
@@ -125,9 +134,10 @@ func ReadConfig(lookup func(string) (string, bool)) (Config, error) {
 		Serial:         serial,
 		Package:        pkg,
 		Socket:         socket,
-		ToolMode:       toolMode,
-		SnapshotFormat: snapshotFormat,
-		HelperFiles:    helperFiles,
+		ToolMode:             toolMode,
+		SnapshotFormat:       snapshotFormat,
+		AllowConsoleMessages: allowConsoleMessages,
+		HelperFiles:          helperFiles,
 		FlowDir:        flowDir,
 		ActionTimeout:  actionTimeout,
 		RequestTimeout: requestTimeout,

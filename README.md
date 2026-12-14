@@ -114,7 +114,7 @@ The command runs **on the machine running the MCP client**. Desktop Antigravity 
 | `browser_screenshot` | Viewport, full page or element JPEG; optional `annotate: true` Set-of-Marks badges (`e1`, `e2`, ...) and `max_dim` limit |
 | `browser_tap` | Click viewport CSS pixel coordinates for canvas or visual controls |
 | `browser_evaluate` | JavaScript fallback with a result and fresh snapshot |
-| `browser_console_messages` | Watch or drain console logs and uncaught exceptions on the selected tab |
+| `browser_console_messages` | Watch or drain console logs and uncaught exceptions on the selected tab (disabled by default to avoid triggering anti-DevTools scripts via `Runtime.enable`; requires `CHROME_ALLOW_CONSOLE_MESSAGES=1` and explicit user intent) |
 | `browser_network_requests` | Watch, drain, or wait for network idle on the selected tab |
 | `browser_route` | Add, list, or remove CDP `Fetch` request mocks/interceptions (`fulfill`, `continue`, `abort`) |
 | `browser_pdf` | Export the selected tab to PDF via CDP `Page.printToPDF` (file path or base64) |
@@ -150,6 +150,7 @@ Set `CHROME_TOOL_MODE=compact` to expose only `browser_status`, `browser_exec`, 
 | `CHROME_ACTION_TIMEOUT_MS` | `8000` | Per-action timeout, 1000–30000 ms |
 | `CHROME_REQUEST_TIMEOUT_MS` | `30000` | Tool execution deadline, 10000–60000 ms |
 | `CHROME_TOOL_MODE` | `full` | `compact` exposes three tools while keeping all exec helpers |
+| `CHROME_ALLOW_CONSOLE_MESSAGES` | `0` | Set `1` to allow `browser_console_messages` (and `cdp("Runtime.enable")` / `cdp("Debugger.enable")`); disabled by default to avoid triggering website anti-DevTools scripts |
 | `CHROME_HELPER_FILES` | `[]` | JSON array of absolute paths to assistant-authored JS helper files |
 | `CHROME_FLOW_DIR` | unset | Optional absolute directory path to persist saved `browser_flow` JSON files |
 

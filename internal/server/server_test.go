@@ -577,6 +577,8 @@ func TestMCPStdioAndEndToEndTools(t *testing.T) {
 			return mock.server.URL, true
 		case "CHROME_AUTO_ADB":
 			return "0", true
+		case "CHROME_ALLOW_CONSOLE_MESSAGES":
+			return "1", true
 		}
 		return "", false
 	})
@@ -911,6 +913,8 @@ func TestSelectorsSingleFrameSnapshotAndEnhancedBatch(t *testing.T) {
 			return mock.server.URL, true
 		case "CHROME_AUTO_ADB":
 			return "0", true
+		case "CHROME_ALLOW_CONSOLE_MESSAGES":
+			return "1", true
 		}
 		return "", false
 	})
@@ -1050,6 +1054,8 @@ func TestWaitForReResolvesReplacedFrame(t *testing.T) {
 			return mock.server.URL, true
 		case "CHROME_AUTO_ADB":
 			return "0", true
+		case "CHROME_ALLOW_CONSOLE_MESSAGES":
+			return "1", true
 		}
 		return "", false
 	})
@@ -1146,6 +1152,8 @@ func TestLazyRuntimeAndIsolatedWorld(t *testing.T) {
 			return mock.server.URL, true
 		case "CHROME_AUTO_ADB":
 			return "0", true
+		case "CHROME_ALLOW_CONSOLE_MESSAGES":
+			return "1", true
 		}
 		return "", false
 	})
@@ -1199,12 +1207,73 @@ func TestLazyRuntimeAndIsolatedWorld(t *testing.T) {
 		t.Fatalf("expected Page.createIsolatedWorld to be called for isolated DOM evaluation")
 	}
 
-	// Explicitly watching console messages lazily enables Runtime.enable.
+	// Explicitly watching console messages lazily enables Runtime.enable when CHROME_ALLOW_CONSOLE_MESSAGES=1.
 	if cw := call("browser_console_messages", map[string]any{"action": "watch"}); cw["ok"] != true {
 		t.Fatalf("console watch failed: %#v", cw)
 	}
 	if got := countMethod("Runtime.enable"); got != 1 {
 		t.Fatalf("expected Runtime.enable to be called once after console_messages, got %d", got)
+	}
+}
+
+func TestConsoleMessagesDisabledByDefault(t *testing.T) {
+	mock := newMockCDP(t)
+	defer mock.server.Close()
+
+	cfg, err := config.ReadConfig(func(k string) (string, bool) {
+		switch k {
+		case "CHROME_CDP_URL":
+			return mock.server.URL, true
+		case "CHROME_AUTO_ADB":
+			return "0", true
+		}
+		return "", false
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := NewApp(cfg, Options{})
+	defer app.Close()
+
+	ctx := context.Background()
+	call := func(name string, args map[string]any) map[string]any {
+		t.Helper()
+		res, _ := app.MCP.CallTool(ctx, name, args)
+		return res.StructuredContent
+	}
+
+	if sel := call("browser_select_tab", map[string]any{"tab_id": "tab_T1"}); sel["ok"] != true {
+		t.Fatalf("select tab failed: %#v", sel)
+	}
+
+	// Direct browser_console_messages call must be blocked by default.
+	cw := call("browser_console_messages", map[string]any{"action": "watch"})
+	if cw["ok"] != false {
+		t.Fatalf("expected browser_console_messages to fail by default, got %#v", cw)
+	}
+	errDesc, ok := cw["error"].(errs.ErrorDescription)
+	if !ok || errDesc.Code != "CONSOLE_MESSAGES_DISABLED" {
+		t.Fatalf("expected CONSOLE_MESSAGES_DISABLED, got %#v", cw["error"])
+	}
+
+	// browser_exec console_messages() and raw cdp("Runtime.enable" / "Debugger.enable") must also be blocked.
+	for _, code := range []string{
+		`console_messages({action: "watch"})`,
+		`cdp("Runtime.enable")`,
+		`cdp("Debugger.enable")`,
+	} {
+		res := call("browser_exec", map[string]any{"code": code, "include_snapshot": false})
+		if res["ok"] != false {
+			t.Fatalf("expected browser_exec(%s) to be blocked by default, got %#v", code, res)
+		}
+	}
+
+	mock.mu.Lock()
+	defer mock.mu.Unlock()
+	for _, m := range mock.methodsCalled {
+		if m == "Runtime.enable" || m == "Debugger.enable" {
+			t.Fatalf("expected %s never to be called when CHROME_ALLOW_CONSOLE_MESSAGES=0", m)
+		}
 	}
 }
 
@@ -1219,6 +1288,8 @@ func TestUnexpectedAboutBlankRedirectAndTargetCrash(t *testing.T) {
 			return mock.server.URL, true
 		case "CHROME_AUTO_ADB":
 			return "0", true
+		case "CHROME_ALLOW_CONSOLE_MESSAGES":
+			return "1", true
 		}
 		return "", false
 	})
@@ -1282,6 +1353,8 @@ func TestCompactDefaultsAndActionTextElision(t *testing.T) {
 			return mock.server.URL, true
 		case "CHROME_AUTO_ADB":
 			return "0", true
+		case "CHROME_ALLOW_CONSOLE_MESSAGES":
+			return "1", true
 		}
 		return "", false
 	})
@@ -1630,11 +1703,12 @@ func TestSyncedPageStateServerRPCCounts(t *testing.T) {
 			mock := newMockCDP(t)
 			mock.rejectSetDiscoverTargets = mode.rejectDiscover
 			cfg := config.Config{
-				Endpoint:       mock.server.URL,
-				ToolMode:       "full",
-				ActionTimeout:  5000,
-				RequestTimeout: 10000,
-				SnapshotFormat: "json",
+				Endpoint:             mock.server.URL,
+				ToolMode:             "full",
+				ActionTimeout:        5000,
+				RequestTimeout:       10000,
+				SnapshotFormat:       "json",
+				AllowConsoleMessages: true,
 			}
 			app := NewApp(cfg, Options{})
 			t.Cleanup(app.Close)
