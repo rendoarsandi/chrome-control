@@ -283,10 +283,11 @@ type BrowserController struct {
 	stopped               bool
 	targetDiscoveryActive bool
 	selected              string
-	pages                 map[string]*PageState // tabID -> attached PageState
-	tabInfo               map[string]TargetInfo // tabID -> latest TargetInfo
-	tabOrder              []string              // deterministic tab ordering
-	targetTabs            map[string]string     // targetID -> tabID
+	pages                 map[string]*PageState      // tabID -> attached PageState
+	tabInfo               map[string]TargetInfo      // tabID -> latest TargetInfo
+	tabOrder              []string                   // deterministic tab ordering
+	targetTabs            map[string]string          // targetID -> tabID
+	targetWaiters         map[string][]chan struct{} // targetID -> waiters awaiting usable target discovery
 	refs                  map[string]refEntry
 	snapshotFrames        []snapshotFrameEntry
 	lastSnapshot          map[string]any
@@ -321,6 +322,7 @@ func NewController(cfg config.Config, opts Options) *BrowserController {
 		pages:             make(map[string]*PageState),
 		tabInfo:           make(map[string]TargetInfo),
 		targetTabs:        make(map[string]string),
+		targetWaiters:     make(map[string][]chan struct{}),
 		refs:              make(map[string]refEntry),
 		lastSnapshotByTab: make(map[string]map[string]any),
 		snapshotFilterKey: defaultSnapshotKey,
@@ -563,16 +565,6 @@ func (c *BrowserController) Connect(ctx context.Context) (*cdp.Client, error) {
 	c.downloadDir = dlDir
 	c.mu.Unlock()
 
-	if dlDir != "" {
-		bctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-		_ = cl.Call(bctx, "", "Browser.setDownloadBehavior", map[string]any{
-			"behavior":      "allowAndName",
-			"downloadPath":  dlDir,
-			"eventsEnabled": true,
-		}, nil)
-		cancel()
-	}
-
 	unsubBegin := cl.Subscribe("*", "Browser.downloadWillBegin", c.onDownloadWillBegin)
 	unsubProg := cl.Subscribe("*", "Browser.downloadProgress", c.onDownloadProgress)
 	unsubPageBegin := cl.Subscribe("*", "Page.downloadWillBegin", c.onDownloadWillBegin)
@@ -593,9 +585,31 @@ func (c *BrowserController) Connect(ctx context.Context) (*cdp.Client, error) {
 	)
 	c.mu.Unlock()
 
-	dctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-	discoverErr := cl.Call(dctx, "", "Target.setDiscoverTargets", map[string]any{"discover": true}, nil)
-	cancel()
+	var setupWG sync.WaitGroup
+	if dlDir != "" {
+		setupWG.Add(1)
+		go func() {
+			defer setupWG.Done()
+			bctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+			defer cancel()
+			_ = cl.Call(bctx, "", "Browser.setDownloadBehavior", map[string]any{
+				"behavior":      "allowAndName",
+				"downloadPath":  dlDir,
+				"eventsEnabled": true,
+			}, nil)
+		}()
+	}
+
+	var discoverErr error
+	setupWG.Add(1)
+	go func() {
+		defer setupWG.Done()
+		dctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+		defer cancel()
+		discoverErr = cl.Call(dctx, "", "Target.setDiscoverTargets", map[string]any{"discover": true}, nil)
+	}()
+	setupWG.Wait()
+
 	if discoverErr == nil {
 		c.mu.Lock()
 		if c.client == cl {
@@ -685,6 +699,40 @@ func (c *BrowserController) detachTargetLocked(targetID string) (string, removed
 	return tabID, removedTargetResources{ps: ps, st: st, fc: fc}, true
 }
 
+func (c *BrowserController) closeTargetWaitersLocked(targetID string) {
+	if targetID == "" {
+		return
+	}
+	waiters := c.targetWaiters[targetID]
+	if len(waiters) == 0 {
+		return
+	}
+	delete(c.targetWaiters, targetID)
+	for _, ch := range waiters {
+		close(ch)
+	}
+}
+
+func (c *BrowserController) unregisterTargetWaiter(targetID string, ch chan struct{}) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	waiters := c.targetWaiters[targetID]
+	if len(waiters) == 0 {
+		return
+	}
+	filtered := waiters[:0]
+	for _, w := range waiters {
+		if w != ch {
+			filtered = append(filtered, w)
+		}
+	}
+	if len(filtered) == 0 {
+		delete(c.targetWaiters, targetID)
+	} else {
+		c.targetWaiters[targetID] = filtered
+	}
+}
+
 func (c *BrowserController) upsertTargetLocked(info TargetInfo) *PageState {
 	tabID := c.assignTabIDLocked(info.TargetID)
 	c.tabInfo[tabID] = info
@@ -699,6 +747,7 @@ func (c *BrowserController) upsertTargetLocked(info TargetInfo) *PageState {
 		c.tabOrder = append(c.tabOrder, tabID)
 	}
 	c.reconcileSelectionLocked()
+	c.closeTargetWaitersLocked(info.TargetID)
 	return c.pages[tabID]
 }
 
@@ -921,6 +970,8 @@ func (c *BrowserController) clearStateLocked(markStopped bool) {
 	c.tabInfo = make(map[string]TargetInfo)
 	c.tabOrder = nil
 	c.targetTabs = make(map[string]string)
+	targetWaiters := c.targetWaiters
+	c.targetWaiters = make(map[string][]chan struct{})
 	c.refs = make(map[string]refEntry)
 	c.snapshotFrames = nil
 	c.lastSnapshot = nil
@@ -933,6 +984,11 @@ func (c *BrowserController) clearStateLocked(markStopped bool) {
 	c.downloadDir = ""
 	c.mu.Unlock()
 
+	for _, waiters := range targetWaiters {
+		for _, ch := range waiters {
+			close(ch)
+		}
+	}
 	for _, fn := range unsubs {
 		fn()
 	}
@@ -1028,6 +1084,7 @@ func (c *BrowserController) SyncPages(ctx context.Context) ([]TargetInfo, error)
 		if ps, ok := c.pages[tabID]; ok {
 			metadataUpdates = append(metadataUpdates, pageMetadataSync{ps: ps, info: info})
 		}
+		c.closeTargetWaitersLocked(info.TargetID)
 	}
 	c.tabOrder = newOrder
 
@@ -1088,6 +1145,10 @@ func (c *BrowserController) tabsFromStateLocked() []TabSummary {
 
 // Page resolves and lazily attaches to the requested tab (or the selected tab).
 func (c *BrowserController) Page(ctx context.Context, tabID string, activate bool) (*PageState, string, error) {
+	return c.page(ctx, tabID, activate, false)
+}
+
+func (c *BrowserController) page(ctx context.Context, tabID string, activate, bringToFront bool) (*PageState, string, error) {
 	if _, err := c.Connect(ctx); err != nil {
 		return nil, "", err
 	}
@@ -1102,14 +1163,14 @@ func (c *BrowserController) Page(ctx context.Context, tabID string, activate boo
 	c.mu.Unlock()
 
 	if discoveryActive && id != "" && exists {
-		return c.pageFromSynced(ctx, id, activate, hasLive)
+		return c.pageFromSynced(ctx, id, activate, hasLive, bringToFront)
 	}
 
 	live, err := c.SyncPages(ctx)
 	if err != nil {
 		return nil, "", err
 	}
-	return c.pageFromSynced(ctx, tabID, activate, len(live) > 0)
+	return c.pageFromSynced(ctx, tabID, activate, len(live) > 0, bringToFront)
 }
 
 // PageFromSynced resolves and lazily attaches to the requested tab using the
@@ -1118,10 +1179,10 @@ func (c *BrowserController) PageFromSynced(ctx context.Context, tabID string, ac
 	c.mu.Lock()
 	hasLive := len(c.tabOrder) > 0
 	c.mu.Unlock()
-	return c.pageFromSynced(ctx, tabID, activate, hasLive)
+	return c.pageFromSynced(ctx, tabID, activate, hasLive, false)
 }
 
-func (c *BrowserController) pageFromSynced(ctx context.Context, tabID string, activate, hasLive bool) (*PageState, string, error) {
+func (c *BrowserController) pageFromSynced(ctx context.Context, tabID string, activate, hasLive, bringToFront bool) (*PageState, string, error) {
 	c.mu.Lock()
 	id := tabID
 	if id == "" {
@@ -1153,35 +1214,58 @@ func (c *BrowserController) pageFromSynced(ctx context.Context, tabID string, ac
 		)
 	}
 
-	if activate || ps == nil {
-		actx, cancel := context.WithTimeout(ctx, time.Duration(c.Config.ActionTimeout)*time.Millisecond)
-		err := cl.Call(actx, "", "Target.activateTarget", map[string]any{"targetId": info.TargetID}, nil)
-		cancel()
+	if ps == nil {
+		attached, err := c.attachPage(ctx, cl, id, info, bringToFront)
 		if err != nil {
-			if errors.Is(err, context.DeadlineExceeded) {
+			return nil, "", err
+		}
+		return attached, id, nil
+	}
+
+	if activate {
+		if cl == nil {
+			return nil, "", errs.New("CDP_UNAVAILABLE", "Not connected to Chrome.", "Call browser_status to reconnect.", nil)
+		}
+		actx, cancel := context.WithTimeout(ctx, time.Duration(c.Config.ActionTimeout)*time.Millisecond)
+		var activateErr error
+		if bringToFront {
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				activateErr = cl.Call(actx, "", "Target.activateTarget", map[string]any{"targetId": info.TargetID}, nil)
+			}()
+			go func() {
+				defer wg.Done()
+				_ = cl.Call(actx, ps.SessionID, "Page.bringToFront", nil, nil)
+			}()
+			wg.Wait()
+		} else {
+			activateErr = cl.Call(actx, "", "Target.activateTarget", map[string]any{"targetId": info.TargetID}, nil)
+		}
+		cancel()
+		if activateErr != nil {
+			if errors.Is(activateErr, context.DeadlineExceeded) {
 				return nil, "", errs.New("SESSION_TIMEOUT", "The selected tab did not respond before the deadline.", "Keep Chrome foregrounded and the screen unlocked, then reconnect and select the intended tab. Other tabs have not been closed.", map[string]any{"tab_id": id})
 			}
-			return nil, "", err
+			return nil, "", activateErr
 		}
 		if err := c.assertActive(); err != nil {
 			return nil, "", err
 		}
+	} else if bringToFront && cl != nil {
+		_ = cl.Call(ctx, ps.SessionID, "Page.bringToFront", nil, nil)
 	}
 
-	if ps == nil {
-		attached, err := c.attachPage(ctx, id, info)
-		if err != nil {
-			return nil, "", err
-		}
-		ps = attached
-	}
 	return ps, id, nil
 }
 
-func (c *BrowserController) attachPage(ctx context.Context, tabID string, info TargetInfo) (*PageState, error) {
-	c.mu.Lock()
-	cl := c.client
-	c.mu.Unlock()
+func (c *BrowserController) attachPage(ctx context.Context, cl *cdp.Client, tabID string, info TargetInfo, bringToFront bool) (*PageState, error) {
+	if cl == nil {
+		c.mu.Lock()
+		cl = c.client
+		c.mu.Unlock()
+	}
 	if cl == nil {
 		return nil, errs.New("CDP_UNAVAILABLE", "Not connected to Chrome.", "Call browser_status to reconnect.", nil)
 	}
@@ -1189,17 +1273,43 @@ func (c *BrowserController) attachPage(ctx context.Context, tabID string, info T
 	actx, cancel := context.WithTimeout(ctx, time.Duration(c.Config.ActionTimeout)*time.Millisecond)
 	defer cancel()
 
-	var attachRes struct {
-		SessionID string `json:"sessionId"`
+	// Stage 1: activate and attach concurrently.
+	var (
+		activateErr error
+		attachErr   error
+		attachRes   struct {
+			SessionID string `json:"sessionId"`
+		}
+		stage1WG sync.WaitGroup
+	)
+	stage1WG.Add(2)
+	go func() {
+		defer stage1WG.Done()
+		activateErr = cl.Call(actx, "", "Target.activateTarget", map[string]any{"targetId": info.TargetID}, nil)
+	}()
+	go func() {
+		defer stage1WG.Done()
+		attachErr = cl.Call(actx, "", "Target.attachToTarget", map[string]any{
+			"targetId": info.TargetID,
+			"flatten":  true,
+		}, &attachRes)
+	}()
+	stage1WG.Wait()
+
+	if activateErr != nil {
+		if errors.Is(activateErr, context.DeadlineExceeded) {
+			return nil, errs.New("SESSION_TIMEOUT", "The selected tab did not respond before the deadline.", "Keep Chrome foregrounded and the screen unlocked, then reconnect and select the intended tab. Other tabs have not been closed.", map[string]any{"tab_id": tabID})
+		}
+		return nil, activateErr
 	}
-	if err := cl.Call(actx, "", "Target.attachToTarget", map[string]any{
-		"targetId": info.TargetID,
-		"flatten":  true,
-	}, &attachRes); err != nil {
-		if errors.Is(err, context.DeadlineExceeded) {
+	if err := c.assertActive(); err != nil {
+		return nil, err
+	}
+	if attachErr != nil {
+		if errors.Is(attachErr, context.DeadlineExceeded) {
 			return nil, errs.New("SESSION_TIMEOUT", "The selected tab did not initialize before the deadline.", "Keep Chrome foregrounded and the screen unlocked, then reconnect and select the intended tab. Other tabs have not been closed.", map[string]any{"tab_id": tabID})
 		}
-		return nil, err
+		return nil, attachErr
 	}
 
 	ps := &PageState{
@@ -1215,17 +1325,45 @@ func (c *BrowserController) attachPage(ctx context.Context, tabID string, info T
 
 	c.subscribePageEvents(cl, ps)
 
-	if err := cl.Call(actx, ps.SessionID, "Page.enable", nil, nil); err != nil {
+	// Stage 2: enable Page domain, fetch frame tree, and optionally bring tab to front concurrently.
+	var (
+		enableErr error
+		treeErr   error
+		treeRes   struct {
+			FrameTree frameTreeNode `json:"frameTree"`
+		}
+		stage2WG sync.WaitGroup
+	)
+	stage2WG.Add(2)
+	go func() {
+		defer stage2WG.Done()
+		enableErr = cl.Call(actx, ps.SessionID, "Page.enable", nil, nil)
+	}()
+	go func() {
+		defer stage2WG.Done()
+		treeErr = cl.Call(actx, ps.SessionID, "Page.getFrameTree", nil, &treeRes)
+	}()
+	if bringToFront {
+		stage2WG.Add(1)
+		go func() {
+			defer stage2WG.Done()
+			_ = cl.Call(actx, ps.SessionID, "Page.bringToFront", nil, nil)
+		}()
+	}
+	stage2WG.Wait()
+
+	if enableErr != nil {
 		ps.close()
-		return nil, err
+		return nil, enableErr
 	}
 
-	var treeRes struct {
-		FrameTree frameTreeNode `json:"frameTree"`
-	}
-	if err := cl.Call(actx, ps.SessionID, "Page.getFrameTree", nil, &treeRes); err == nil {
+	if treeErr == nil {
 		ps.mu.Lock()
 		ps.mainFrameID = treeRes.FrameTree.Frame.ID
+		seenOrder := make(map[string]bool, len(ps.frameOrder))
+		for _, existingID := range ps.frameOrder {
+			seenOrder[existingID] = true
+		}
 		var walk func(node frameTreeNode)
 		walk = func(node frameTreeNode) {
 			f := &FrameInfo{
@@ -1235,7 +1373,10 @@ func (c *BrowserController) attachPage(ctx context.Context, tabID string, info T
 				Name:     node.Frame.Name,
 			}
 			ps.frames[f.ID] = f
-			ps.frameOrder = append(ps.frameOrder, f.ID)
+			if !seenOrder[f.ID] {
+				ps.frameOrder = append(ps.frameOrder, f.ID)
+				seenOrder[f.ID] = true
+			}
 			for _, child := range node.ChildFrames {
 				walk(child)
 			}
@@ -1429,16 +1570,14 @@ func (c *BrowserController) subscribePageEvents(cl *cdp.Client, ps *PageState) {
 
 // SelectTab activates and selects a specific tab, returning its fresh snapshot.
 func (c *BrowserController) SelectTab(ctx context.Context, tabID string) (map[string]any, error) {
-	ps, id, err := c.Page(ctx, tabID, true)
+	ps, id, err := c.page(ctx, tabID, true, true)
 	if err != nil {
 		return nil, err
 	}
 	c.mu.Lock()
-	cl := c.client
 	c.selected = id
 	c.mu.Unlock()
 
-	_ = cl.Call(ctx, ps.SessionID, "Page.bringToFront", nil, nil)
 	return c.SnapshotForPage(ctx, ps, id, SnapshotOptions{TabID: id})
 }
 
@@ -1468,9 +1607,46 @@ func (c *BrowserController) NewTab(ctx context.Context, targetURL string) (map[s
 		if c.isTargetDiscoveryActive() {
 			c.mu.Lock()
 			tabID = c.targetTabs[createRes.TargetID]
+			var waitCh chan struct{}
+			if tabID == "" && c.targetDiscoveryActive && c.client != nil && c.client.IsConnected() {
+				waitCh = make(chan struct{})
+				c.targetWaiters[createRes.TargetID] = append(c.targetWaiters[createRes.TargetID], waitCh)
+			}
 			c.mu.Unlock()
 			if tabID != "" {
 				break
+			}
+			if waitCh != nil {
+				waitDur := 500 * time.Millisecond
+				if rem := time.Until(deadline); rem < waitDur {
+					waitDur = rem
+				}
+				if waitDur > 0 {
+					timer := time.NewTimer(waitDur)
+					select {
+					case <-waitCh:
+						timer.Stop()
+						c.mu.Lock()
+						tabID = c.targetTabs[createRes.TargetID]
+						c.mu.Unlock()
+						if tabID == "" {
+							if err := c.assertActive(); err != nil {
+								return nil, err
+							}
+						}
+					case <-ctx.Done():
+						timer.Stop()
+						c.unregisterTargetWaiter(createRes.TargetID, waitCh)
+						return nil, ctx.Err()
+					case <-timer.C:
+						c.unregisterTargetWaiter(createRes.TargetID, waitCh)
+					}
+				} else {
+					c.unregisterTargetWaiter(createRes.TargetID, waitCh)
+				}
+				if tabID != "" {
+					break
+				}
 			}
 		}
 		if _, err := c.SyncPages(ctx); err != nil {
@@ -1500,16 +1676,16 @@ func (c *BrowserController) NewTab(ctx context.Context, targetURL string) (map[s
 	c.selected = tabID
 	c.Outcome["tab_id"] = tabID
 	c.Outcome["executed"] = true
+	hasLive := len(c.tabOrder) > 0
 	c.mu.Unlock()
 
-	ps, id, err := c.PageFromSynced(ctx, tabID, true)
+	ps, id, err := c.pageFromSynced(ctx, tabID, true, hasLive, true)
 	if err != nil {
 		return nil, err
 	}
 	if targetURL != "about:blank" {
 		_ = c.waitForDocumentReady(ctx, ps, time.Duration(c.Config.ActionTimeout)*time.Millisecond)
 	}
-	_ = cl.Call(ctx, ps.SessionID, "Page.bringToFront", nil, nil)
 	return c.SnapshotForPage(ctx, ps, id, SnapshotOptions{TabID: id})
 }
 

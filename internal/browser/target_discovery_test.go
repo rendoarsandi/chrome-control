@@ -539,3 +539,595 @@ func TestSyncPagesClearsLastSnapshotAndPreservesSingleTabSelection(t *testing.T)
 	}
 }
 
+type pipelinedMockCDP struct {
+	server *httptest.Server
+
+	mu                       sync.Mutex
+	conn                     *websocket.Conn
+	writeMu                  *sync.Mutex
+	rtt                      time.Duration
+	setupRTTMethods          map[string]bool
+	targets                  []map[string]any
+	methodCounts             map[string]int
+	inFlight                 map[string]int
+	overlapped               map[string]bool
+	rejectSetDiscoverTargets bool
+	failPageEnable           bool
+	nextTargetSeq            int
+	nextCtxID                int
+
+	// NewTab push event hooks.
+	newTabPushDelay    time.Duration
+	newTabSuppressPush bool
+	newTabTwoStepURL   bool
+	// Frame event injection during Page.getFrameTree.
+	injectFramesOnGetTree bool
+}
+
+func newPipelinedMockCDP(t *testing.T, rtt time.Duration) *pipelinedMockCDP {
+	t.Helper()
+	m := &pipelinedMockCDP{
+		rtt: rtt,
+		setupRTTMethods: map[string]bool{
+			"Browser.setDownloadBehavior": true,
+			"Target.setDiscoverTargets":   true,
+			"Target.activateTarget":       true,
+			"Target.attachToTarget":       true,
+			"Target.createTarget":         true,
+			"Target.getTargets":           true,
+			"Page.enable":                 true,
+			"Page.getFrameTree":           true,
+			"Page.bringToFront":           true,
+		},
+		targets: []map[string]any{
+			{"targetId": "T1", "type": "page", "title": "Main", "url": "https://example.test/main"},
+		},
+		methodCounts:  make(map[string]int),
+		inFlight:      make(map[string]int),
+		overlapped:    make(map[string]bool),
+		nextTargetSeq: 1,
+		nextCtxID:     100,
+	}
+
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/json/version", func(w http.ResponseWriter, r *http.Request) {
+		wsURL := "ws://" + r.Host + "/devtools/browser/mock"
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"Browser":              "Chrome/130.0.0.0",
+			"webSocketDebuggerUrl": wsURL,
+		})
+	})
+	mux.HandleFunc("/devtools/browser/mock", func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		var writeMu sync.Mutex
+		m.mu.Lock()
+		m.conn = conn
+		m.writeMu = &writeMu
+		m.mu.Unlock()
+
+		var wg sync.WaitGroup
+		defer wg.Wait()
+
+		for {
+			_, msg, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			var req struct {
+				ID        int64          `json:"id"`
+				SessionID string         `json:"sessionId"`
+				Method    string         `json:"method"`
+				Params    map[string]any `json:"params"`
+			}
+			if err := json.Unmarshal(msg, &req); err != nil {
+				continue
+			}
+
+			wg.Add(1)
+			go func(id int64, sessionID, method string, params map[string]any) {
+				defer wg.Done()
+				m.mu.Lock()
+				m.methodCounts[method]++
+				for active := range m.inFlight {
+					if m.inFlight[active] > 0 && active != method {
+						m.overlapped[active+"+"+method] = true
+						m.overlapped[method+"+"+active] = true
+					}
+				}
+				m.inFlight[method]++
+				delay := time.Duration(0)
+				if m.setupRTTMethods[method] {
+					delay = m.rtt
+				}
+				m.mu.Unlock()
+
+				if delay > 0 {
+					time.Sleep(delay)
+				}
+
+				resp := m.handle(conn, &writeMu, id, sessionID, method, params)
+
+				m.mu.Lock()
+				m.inFlight[method]--
+				m.mu.Unlock()
+
+				writeMu.Lock()
+				_ = conn.WriteJSON(resp)
+				writeMu.Unlock()
+			}(req.ID, req.SessionID, req.Method, req.Params)
+		}
+	})
+
+	m.server = httptest.NewServer(mux)
+	t.Cleanup(m.server.Close)
+	return m
+}
+
+func (m *pipelinedMockCDP) count(method string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.methodCounts[method]
+}
+
+func (m *pipelinedMockCDP) didOverlap(a, b string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.overlapped[a+"+"+b]
+}
+
+func (m *pipelinedMockCDP) resetMetrics() {
+	m.mu.Lock()
+	m.methodCounts = make(map[string]int)
+	m.overlapped = make(map[string]bool)
+	m.mu.Unlock()
+}
+
+func (m *pipelinedMockCDP) handle(conn *websocket.Conn, writeMu *sync.Mutex, id int64, sessionID, method string, params map[string]any) map[string]any {
+	resp := map[string]any{"id": id}
+	if sessionID != "" {
+		resp["sessionId"] = sessionID
+	}
+
+	switch method {
+	case "Target.setDiscoverTargets":
+		m.mu.Lock()
+		reject := m.rejectSetDiscoverTargets
+		infos := make([]map[string]any, len(m.targets))
+		copy(infos, m.targets)
+		m.mu.Unlock()
+		if reject {
+			resp["error"] = map[string]any{"code": -32601, "message": "'Target.setDiscoverTargets' wasn't found"}
+			return resp
+		}
+		for _, info := range infos {
+			writeMu.Lock()
+			_ = conn.WriteJSON(map[string]any{
+				"method": "Target.targetCreated",
+				"params": map[string]any{"targetInfo": info},
+			})
+			writeMu.Unlock()
+		}
+		resp["result"] = map[string]any{}
+	case "Target.getTargets":
+		m.mu.Lock()
+		infos := make([]map[string]any, len(m.targets))
+		copy(infos, m.targets)
+		m.mu.Unlock()
+		resp["result"] = map[string]any{"targetInfos": infos}
+	case "Target.createTarget":
+		targetURL, _ := params["url"].(string)
+		if targetURL == "" {
+			targetURL = "about:blank"
+		}
+		m.mu.Lock()
+		m.nextTargetSeq++
+		tid := "T_NEW_" + strings.Repeat("x", 0) + time.Now().Format("150405.000000")
+		if m.nextTargetSeq > 0 {
+			tid = "T" + string(rune('0'+m.nextTargetSeq))
+		}
+		info := map[string]any{
+			"targetId": tid,
+			"type":     "page",
+			"title":    "NewTab",
+			"url":      targetURL,
+		}
+		m.targets = append(m.targets, info)
+		pushDelay := m.newTabPushDelay
+		suppress := m.newTabSuppressPush
+		twoStep := m.newTabTwoStepURL
+		reject := m.rejectSetDiscoverTargets
+		m.mu.Unlock()
+
+		if !reject && !suppress {
+			go func() {
+				if twoStep {
+					writeMu.Lock()
+					_ = conn.WriteJSON(map[string]any{
+						"method": "Target.targetCreated",
+						"params": map[string]any{
+							"targetInfo": map[string]any{
+								"targetId": tid,
+								"type":     "page",
+								"title":    "",
+								"url":      "",
+							},
+						},
+					})
+					writeMu.Unlock()
+					if pushDelay > 0 {
+						time.Sleep(pushDelay)
+					}
+					writeMu.Lock()
+					_ = conn.WriteJSON(map[string]any{
+						"method": "Target.targetInfoChanged",
+						"params": map[string]any{"targetInfo": info},
+					})
+					writeMu.Unlock()
+					return
+				}
+				if pushDelay > 0 {
+					time.Sleep(pushDelay)
+				}
+				writeMu.Lock()
+				_ = conn.WriteJSON(map[string]any{
+					"method": "Target.targetCreated",
+					"params": map[string]any{"targetInfo": info},
+				})
+				writeMu.Unlock()
+			}()
+		}
+		resp["result"] = map[string]any{"targetId": tid}
+	case "Target.attachToTarget":
+		tid, _ := params["targetId"].(string)
+		resp["result"] = map[string]any{"sessionId": "S_" + tid}
+	case "Page.enable":
+		m.mu.Lock()
+		fail := m.failPageEnable
+		m.mu.Unlock()
+		if fail {
+			resp["error"] = map[string]any{"code": -32000, "message": "Page.enable failed"}
+			return resp
+		}
+		resp["result"] = map[string]any{}
+	case "Page.getFrameTree":
+		m.mu.Lock()
+		inject := m.injectFramesOnGetTree
+		m.mu.Unlock()
+		if inject {
+			writeMu.Lock()
+			_ = conn.WriteJSON(map[string]any{
+				"sessionId": sessionID,
+				"method":    "Page.frameAttached",
+				"params":    map[string]any{"frameId": "F_CHILD", "parentFrameId": "F_0"},
+			})
+			_ = conn.WriteJSON(map[string]any{
+				"sessionId": sessionID,
+				"method":    "Page.frameNavigated",
+				"params": map[string]any{
+					"frame": map[string]any{"id": "F_0", "url": "https://example.test/main", "name": ""},
+				},
+			})
+			writeMu.Unlock()
+			time.Sleep(10 * time.Millisecond)
+		}
+		childFrames := []map[string]any{}
+		if inject {
+			childFrames = append(childFrames, map[string]any{
+				"frame": map[string]any{
+					"id":       "F_CHILD",
+					"parentId": "F_0",
+					"url":      "https://example.test/child",
+					"name":     "child",
+				},
+				"childFrames": []map[string]any{},
+			})
+		}
+		resp["result"] = map[string]any{
+			"frameTree": map[string]any{
+				"frame": map[string]any{
+					"id":  "F_0",
+					"url": "https://example.test/main",
+				},
+				"childFrames": childFrames,
+			},
+		}
+	case "Page.createIsolatedWorld":
+		m.mu.Lock()
+		m.nextCtxID++
+		cid := m.nextCtxID
+		m.mu.Unlock()
+		resp["result"] = map[string]any{"executionContextId": cid}
+	case "Runtime.evaluate":
+		expr, _ := params["expression"].(string)
+		if strings.Contains(expr, "document.readyState") {
+			resp["result"] = map[string]any{"result": map[string]any{"type": "string", "value": "complete"}}
+			return resp
+		}
+		if strings.Contains(expr, "chrome-control.observation") {
+			data := map[string]any{
+				"stamp":              "stamp_0",
+				"title":              "Main",
+				"text":               "Hello",
+				"text_truncated":     false,
+				"elements_truncated": false,
+				"elements":           []map[string]any{},
+			}
+			resp["result"] = map[string]any{"result": map[string]any{"type": "object", "value": data}}
+			return resp
+		}
+		resp["result"] = map[string]any{"result": map[string]any{"type": "undefined"}}
+	default:
+		resp["result"] = map[string]any{}
+	}
+	return resp
+}
+
+func newPipelinedTestController(t *testing.T, mock *pipelinedMockCDP, actionTimeoutMS int) *browser.BrowserController {
+	t.Helper()
+	if actionTimeoutMS <= 0 {
+		actionTimeoutMS = 5000
+	}
+	cfg := config.Config{
+		Endpoint:       mock.server.URL,
+		ActionTimeout:  actionTimeoutMS,
+		RequestTimeout: 10000,
+		SnapshotFormat: "json",
+	}
+	ctrl := browser.NewController(cfg, browser.Options{})
+	t.Cleanup(ctrl.Disconnect)
+	return ctrl
+}
+
+func TestPipelineCDPSetupAndNewTabLatency(t *testing.T) {
+	ctx := context.Background()
+
+	for _, rtt := range []time.Duration{25 * time.Millisecond, 50 * time.Millisecond} {
+		t.Run("rtt_"+rtt.String(), func(t *testing.T) {
+			mock := newPipelinedMockCDP(t, rtt)
+			ctrl := newPipelinedTestController(t, mock, 5000)
+
+			// 1. Cold Connect: Browser.setDownloadBehavior and Target.setDiscoverTargets must overlap (~1 RTT, < 2 RTT).
+			connectStart := time.Now()
+			if _, err := ctrl.Connect(ctx); err != nil {
+				t.Fatalf("Connect: %v", err)
+			}
+			connectElapsed := time.Since(connectStart)
+			if !ctrl.TargetDiscoveryActive() {
+				t.Fatalf("expected TargetDiscoveryActive() == true")
+			}
+			if !mock.didOverlap("Browser.setDownloadBehavior", "Target.setDiscoverTargets") {
+				t.Fatalf("expected Browser.setDownloadBehavior and Target.setDiscoverTargets to execute concurrently")
+			}
+			// Serialized would take >= 2*rtt; pipelined takes ~1*rtt.
+			connectMax := time.Duration(float64(rtt) * 1.85)
+			if connectElapsed > connectMax {
+				t.Fatalf("Connect took %v (limit %v for rtt=%v); setup RPCs may be serialized", connectElapsed, connectMax, rtt)
+			}
+
+			// 2. Unattached SelectTab: Stage 1 (activate+attach) and Stage 2 (enable+frameTree+bringToFront) must overlap (~2 RTT, < 5 RTT).
+			mock.resetMetrics()
+			selectStart := time.Now()
+			snap, err := ctrl.SelectTab(ctx, "tab_T1")
+			if err != nil {
+				t.Fatalf("SelectTab(tab_T1): %v", err)
+			}
+			selectElapsed := time.Since(selectStart)
+			if snap["tab_id"] != "tab_T1" {
+				t.Fatalf("SelectTab tab_id = %#v, want tab_T1", snap["tab_id"])
+			}
+			if !mock.didOverlap("Target.activateTarget", "Target.attachToTarget") {
+				t.Fatalf("expected Stage 1 Target.activateTarget and Target.attachToTarget to overlap")
+			}
+			if !mock.didOverlap("Page.enable", "Page.getFrameTree") {
+				t.Fatalf("expected Stage 2 Page.enable and Page.getFrameTree to overlap")
+			}
+			if !mock.didOverlap("Page.enable", "Page.bringToFront") {
+				t.Fatalf("expected Stage 2 Page.enable and Page.bringToFront to overlap")
+			}
+			if got := mock.count("Page.bringToFront"); got != 1 {
+				t.Fatalf("SelectTab Page.bringToFront = %d, want 1", got)
+			}
+			if got := mock.count("Target.getTargets"); got != 0 {
+				t.Fatalf("SelectTab Target.getTargets = %d, want 0", got)
+			}
+			// Serialized 5 setup RPCs would take >= 5*rtt; pipelined takes ~2*rtt.
+			selectMax := time.Duration(float64(rtt) * 3.5)
+			if selectElapsed > selectMax {
+				t.Fatalf("SelectTab took %v (limit %v for rtt=%v); tab setup RPCs may be serialized", selectElapsed, selectMax, rtt)
+			}
+
+			// 3. NewTab with delayed async Target.targetCreated push: must wake via targetWaiters with 0 Target.getTargets.
+			mock.mu.Lock()
+			mock.newTabPushDelay = 25 * time.Millisecond
+			mock.mu.Unlock()
+			mock.resetMetrics()
+
+			newTabStart := time.Now()
+			newSnap, err := ctrl.NewTab(ctx, "about:blank")
+			if err != nil {
+				t.Fatalf("NewTab: %v", err)
+			}
+			newTabElapsed := time.Since(newTabStart)
+			if newSnap["tab_id"] == "" || newSnap["tab_id"] == "tab_T1" {
+				t.Fatalf("unexpected NewTab tab_id = %#v", newSnap["tab_id"])
+			}
+			if got := mock.count("Target.getTargets"); got != 0 {
+				t.Fatalf("NewTab with active push discovery called Target.getTargets %d times, want 0", got)
+			}
+			if got := mock.count("Page.bringToFront"); got != 1 {
+				t.Fatalf("NewTab Page.bringToFront = %d, want 1", got)
+			}
+			if !mock.didOverlap("Target.activateTarget", "Target.attachToTarget") {
+				t.Fatalf("expected NewTab Stage 1 Target.activateTarget and Target.attachToTarget to overlap")
+			}
+			if !mock.didOverlap("Page.enable", "Page.bringToFront") {
+				t.Fatalf("expected NewTab Stage 2 Page.enable and Page.bringToFront to overlap")
+			}
+			// Expected: createTarget (1 RTT) + async push (25ms) + Stage 1 (1 RTT) + Stage 2 (1 RTT) = 3*rtt + 25ms.
+			// Old waterfall: createTarget (1 RTT) + SyncPages (1 RTT) + 100ms sleep + 5*rtt setup = 7*rtt + 100ms.
+			newTabMax := time.Duration(float64(rtt)*4.5) + 60*time.Millisecond
+			if newTabElapsed > newTabMax {
+				t.Fatalf("NewTab took %v (limit %v for rtt=%v); waiter or pipeline may have regressed", newTabElapsed, newTabMax, rtt)
+			}
+			t.Logf("rtt=%v: Connect=%v, SelectTab=%v, NewTab=%v", rtt, connectElapsed, selectElapsed, newTabElapsed)
+		})
+	}
+}
+
+func TestPipelineFrameOrderDeduplication(t *testing.T) {
+	mock := newPipelinedMockCDP(t, 5*time.Millisecond)
+	mock.injectFramesOnGetTree = true
+	ctrl := newPipelinedTestController(t, mock, 5000)
+	ctx := context.Background()
+
+	ps, _, err := ctrl.Page(ctx, "tab_T1", false)
+	if err != nil {
+		t.Fatalf("Page(tab_T1): %v", err)
+	}
+	f0, idx0, err := ctrl.ResolveFrame(ps, "frame_0")
+	if err != nil || idx0 != 0 || f0.ID != "F_0" {
+		t.Fatalf("frame_0 = (%+v, %d, %v), want F_0 idx 0", f0, idx0, err)
+	}
+	f1, idx1, err := ctrl.ResolveFrame(ps, "frame_1")
+	if err != nil || idx1 != 1 || f1.ID != "F_CHILD" {
+		t.Fatalf("frame_1 = (%+v, %d, %v), want F_CHILD idx 1", f1, idx1, err)
+	}
+	if _, _, err := ctrl.ResolveFrame(ps, "frame_2"); err == nil {
+		t.Fatalf("expected frame_2 to be out of range (no duplicate frames)")
+	}
+}
+
+func TestPipelinePageEnableErrorClosesPageState(t *testing.T) {
+	mock := newPipelinedMockCDP(t, 5*time.Millisecond)
+	mock.failPageEnable = true
+	ctrl := newPipelinedTestController(t, mock, 5000)
+	ctx := context.Background()
+
+	if _, err := ctrl.Connect(ctx); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	if _, err := ctrl.SelectTab(ctx, "tab_T1"); err == nil {
+		t.Fatalf("expected SelectTab to fail when Page.enable fails")
+	}
+
+	// Clearing the failure and retrying must re-attach (proving failed PageState was closed and not cached).
+	mock.mu.Lock()
+	mock.failPageEnable = false
+	mock.mu.Unlock()
+	mock.resetMetrics()
+
+	snap, err := ctrl.SelectTab(ctx, "tab_T1")
+	if err != nil {
+		t.Fatalf("retry SelectTab: %v", err)
+	}
+	if snap["tab_id"] != "tab_T1" {
+		t.Fatalf("retry SelectTab tab_id = %#v, want tab_T1", snap["tab_id"])
+	}
+	if got := mock.count("Target.attachToTarget"); got != 1 {
+		t.Fatalf("retry Target.attachToTarget = %d, want 1 (failed PageState must not be stored)", got)
+	}
+}
+
+func TestNewTabWaiterTwoStepCancelDisconnectAndFallback(t *testing.T) {
+	t.Run("two_step_targetInfoChanged", func(t *testing.T) {
+		mock := newPipelinedMockCDP(t, 5*time.Millisecond)
+		mock.newTabTwoStepURL = true
+		mock.newTabPushDelay = 20 * time.Millisecond
+		ctrl := newPipelinedTestController(t, mock, 5000)
+		ctx := context.Background()
+
+		if _, err := ctrl.Connect(ctx); err != nil {
+			t.Fatalf("Connect: %v", err)
+		}
+		mock.resetMetrics()
+
+		snap, err := ctrl.NewTab(ctx, "about:blank")
+		if err != nil {
+			t.Fatalf("NewTab two-step: %v", err)
+		}
+		if snap["tab_id"] == "" {
+			t.Fatalf("expected non-empty tab_id")
+		}
+		if got := mock.count("Target.getTargets"); got != 0 {
+			t.Fatalf("two-step NewTab Target.getTargets = %d, want 0", got)
+		}
+	})
+
+	t.Run("context_cancel_unregisters_waiter", func(t *testing.T) {
+		mock := newPipelinedMockCDP(t, 5*time.Millisecond)
+		mock.newTabSuppressPush = true
+		ctrl := newPipelinedTestController(t, mock, 5000)
+
+		if _, err := ctrl.Connect(context.Background()); err != nil {
+			t.Fatalf("Connect: %v", err)
+		}
+
+		cctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+		defer cancel()
+
+		start := time.Now()
+		_, err := ctrl.NewTab(cctx, "about:blank")
+		elapsed := time.Since(start)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+		}
+		if elapsed > 400*time.Millisecond {
+			t.Fatalf("NewTab cancel took %v, expected prompt exit", elapsed)
+		}
+	})
+
+	t.Run("disconnect_unblocks_waiter", func(t *testing.T) {
+		mock := newPipelinedMockCDP(t, 5*time.Millisecond)
+		mock.newTabSuppressPush = true
+		ctrl := newPipelinedTestController(t, mock, 5000)
+
+		if _, err := ctrl.Connect(context.Background()); err != nil {
+			t.Fatalf("Connect: %v", err)
+		}
+
+		go func() {
+			time.Sleep(60 * time.Millisecond)
+			ctrl.Disconnect()
+		}()
+
+		start := time.Now()
+		_, err := ctrl.NewTab(context.Background(), "about:blank")
+		elapsed := time.Since(start)
+		var ce *errs.ControlError
+		if !errors.As(err, &ce) || ce.Code != "CONNECTION_RESET" {
+			t.Fatalf("expected CONNECTION_RESET on Disconnect, got %v", err)
+		}
+		if elapsed > 400*time.Millisecond {
+			t.Fatalf("NewTab Disconnect unblock took %v, expected prompt exit", elapsed)
+		}
+	})
+
+	t.Run("fallback_to_SyncPages_when_push_missing", func(t *testing.T) {
+		mock := newPipelinedMockCDP(t, 5*time.Millisecond)
+		mock.newTabSuppressPush = true
+		ctrl := newPipelinedTestController(t, mock, 2000)
+		ctx := context.Background()
+
+		if _, err := ctrl.Connect(ctx); err != nil {
+			t.Fatalf("Connect: %v", err)
+		}
+		mock.resetMetrics()
+
+		snap, err := ctrl.NewTab(ctx, "about:blank")
+		if err != nil {
+			t.Fatalf("NewTab fallback: %v", err)
+		}
+		if snap["tab_id"] == "" {
+			t.Fatalf("expected non-empty tab_id on fallback")
+		}
+		if got := mock.count("Target.getTargets"); got < 1 {
+			t.Fatalf("expected Target.getTargets >= 1 on fallback when push event is missing, got %d", got)
+		}
+	})
+}
