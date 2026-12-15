@@ -585,15 +585,6 @@ func (c *BrowserController) perform(ctx context.Context, ps *PageState, id, name
 	cl := c.client
 	c.mu.Unlock()
 
-	if name == "click" {
-		_ = cl.Call(ctx, ps.SessionID, "Page.setInterceptFileChooserDialog", map[string]any{"enabled": true}, nil)
-		defer func() {
-			rctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-			defer cancel()
-			_ = cl.Call(rctx, ps.SessionID, "Page.setInterceptFileChooserDialog", map[string]any{"enabled": false}, nil)
-		}()
-	}
-
 	actx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -616,6 +607,7 @@ func (c *BrowserController) perform(ctx context.Context, ps *PageState, id, name
 			if err := c.NoteInput("click", id); err != nil {
 				return err
 			}
+			_ = c.ensureFileChooserInterceptEnabled(actx, ps)
 			return c.dispatchMouseClick(actx, ps, pt.X, pt.Y, args.Button, args.ClickCount, modifierBitmask(args.Modifiers))
 
 		case "hover":

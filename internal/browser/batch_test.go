@@ -27,27 +27,32 @@ type batchMockCDP struct {
 	server *httptest.Server
 	rtt    time.Duration
 
-	mu                    sync.Mutex
-	elementCount          int
-	methodCounts          map[string]int
-	resolveCalls          int
-	resolveByIndex        map[int]int
-	identityBaseCalls     int
-	identityBaseByObj     map[string]int
-	identityCheckCalls    int
-	identityCheckByObj    map[string]int
-	actionCalls           int
-	releasedByObj         map[string]int
-	totalReleased         int
-	failResolveIndex      map[int]bool          // element index -> return null objectId
-	extraResolveDelay     map[int]time.Duration // element index -> extra delay on ResolveNodeJS
-	mutateIdentityObj     map[string]bool       // objectId -> return mutated sig on identity check
-	firstResolveTime      time.Time
-	firstActionTime       time.Time
-	preResolveDone        bool
-	preResolveMaxInFlight int64
-	inFlight              atomic.Int64
-	totalCalls            atomic.Int64
+	mu                        sync.Mutex
+	elementCount              int
+	methodCounts              map[string]int
+	interceptFileChooserCalls []bool
+	failNextInterceptCalls    int
+	emitChooserOnClick        bool
+	conn                      *websocket.Conn
+	connWriteMu               *sync.Mutex
+	resolveCalls              int
+	resolveByIndex            map[int]int
+	identityBaseCalls         int
+	identityBaseByObj         map[string]int
+	identityCheckCalls        int
+	identityCheckByObj        map[string]int
+	actionCalls               int
+	releasedByObj             map[string]int
+	totalReleased             int
+	failResolveIndex          map[int]bool          // element index -> return null objectId
+	extraResolveDelay         map[int]time.Duration // element index -> extra delay on ResolveNodeJS
+	mutateIdentityObj         map[string]bool       // objectId -> return mutated sig on identity check
+	firstResolveTime          time.Time
+	firstActionTime           time.Time
+	preResolveDone            bool
+	preResolveMaxInFlight     int64
+	inFlight                  atomic.Int64
+	totalCalls                atomic.Int64
 }
 
 func newBatchMockCDP(t *testing.T, elementCount int, rtt time.Duration) *batchMockCDP {
@@ -82,6 +87,18 @@ func newBatchMockCDP(t *testing.T, elementCount int, rtt time.Duration) *batchMo
 		defer conn.Close()
 
 		var writeMu sync.Mutex
+		m.mu.Lock()
+		m.conn = conn
+		m.connWriteMu = &writeMu
+		m.mu.Unlock()
+		defer func() {
+			m.mu.Lock()
+			if m.conn == conn {
+				m.conn = nil
+				m.connWriteMu = nil
+			}
+			m.mu.Unlock()
+		}()
 		for {
 			_, msg, err := conn.ReadMessage()
 			if err != nil {
@@ -125,6 +142,7 @@ func newBatchMockCDP(t *testing.T, elementCount int, rtt time.Duration) *batchMo
 func (m *batchMockCDP) resetMetrics() {
 	m.mu.Lock()
 	m.methodCounts = make(map[string]int)
+	m.interceptFileChooserCalls = nil
 	m.resolveCalls = 0
 	m.resolveByIndex = make(map[int]int)
 	m.identityBaseCalls = 0
@@ -140,6 +158,26 @@ func (m *batchMockCDP) resetMetrics() {
 	m.preResolveMaxInFlight = 0
 	m.mu.Unlock()
 	m.totalCalls.Store(0)
+}
+
+func (m *batchMockCDP) emitEvent(sessionID, method string, params map[string]any) {
+	m.mu.Lock()
+	conn := m.conn
+	wmu := m.connWriteMu
+	m.mu.Unlock()
+	if conn == nil || wmu == nil {
+		return
+	}
+	ev := map[string]any{
+		"method": method,
+		"params": params,
+	}
+	if sessionID != "" {
+		ev["sessionId"] = sessionID
+	}
+	wmu.Lock()
+	_ = conn.WriteJSON(ev)
+	wmu.Unlock()
 }
 
 func (m *batchMockCDP) waitForReleases(expected int, timeout time.Duration) {
@@ -208,8 +246,37 @@ func (m *batchMockCDP) handle(id int64, sessionID, method string, params map[str
 				{"targetId": "T1", "type": "page", "title": "BatchPage", "url": "https://example.test/batch"},
 			},
 		}
-	case "Target.activateTarget", "Page.enable", "DOM.enable", "Accessibility.enable", "Page.setInterceptFileChooserDialog", "Input.dispatchMouseEvent", "Input.dispatchKeyEvent", "Input.insertText":
+	case "Target.activateTarget", "Page.enable", "DOM.enable", "Accessibility.enable", "Input.dispatchKeyEvent", "Input.insertText":
 		resp["result"] = map[string]any{}
+	case "Page.setInterceptFileChooserDialog":
+		enabled, _ := params["enabled"].(bool)
+		m.mu.Lock()
+		m.interceptFileChooserCalls = append(m.interceptFileChooserCalls, enabled)
+		shouldFail := false
+		if m.failNextInterceptCalls > 0 {
+			m.failNextInterceptCalls--
+			shouldFail = true
+		}
+		m.mu.Unlock()
+		if shouldFail {
+			resp["error"] = map[string]any{"code": -32000, "message": "setInterceptFileChooserDialog failed"}
+		} else {
+			resp["result"] = map[string]any{}
+		}
+	case "Input.dispatchMouseEvent":
+		resp["result"] = map[string]any{}
+		if typ, _ := params["type"].(string); typ == "mouseReleased" {
+			m.mu.Lock()
+			emitChooser := m.emitChooserOnClick
+			m.mu.Unlock()
+			if emitChooser {
+				m.emitEvent(sessionID, "Page.fileChooserOpened", map[string]any{
+					"frameId":       "F_0",
+					"backendNodeId": 4242,
+					"mode":          "selectSingle",
+				})
+			}
+		}
 	case "Target.attachToTarget":
 		resp["result"] = map[string]any{"sessionId": "S_T1"}
 	case "Page.getFrameTree":
@@ -602,5 +669,285 @@ func TestBatchStep1IdentityCheckRunsAfterWait(t *testing.T) {
 	}
 	if actionsRun != 0 {
 		t.Fatalf("expected 0 hover action calls after identity check failed, got %d", actionsRun)
+	}
+}
+
+func TestFileChooserInterceptEnabledOncePerSession(t *testing.T) {
+	mock := newBatchMockCDP(t, 10, 5*time.Millisecond)
+	ctrl, tabID, refs := newBatchController(t, mock)
+	if len(refs) != 10 {
+		t.Fatalf("expected 10 refs, got %d", len(refs))
+	}
+
+	ctx := context.Background()
+	noSnap := false
+
+	// 1. Repeated single clicks should enable interception once and never disable it.
+	mock.resetMetrics()
+	if _, err := ctrl.Action(ctx, "click", browser.ActionArgs{TabID: tabID, Ref: refs[0], Snapshot: &noSnap}); err != nil {
+		t.Fatalf("first click failed: %v", err)
+	}
+	snap, err := ctrl.Snapshot(ctx, browser.SnapshotOptions{TabID: tabID, Format: "json"})
+	if err != nil {
+		t.Fatalf("snapshot after first click failed: %v", err)
+	}
+	elems, _ := snap["elements"].([]map[string]any)
+	refs = refs[:0]
+	for _, el := range elems {
+		ref, _ := el["ref"].(string)
+		refs = append(refs, ref)
+	}
+	if _, err := ctrl.Action(ctx, "click", browser.ActionArgs{TabID: tabID, Ref: refs[1], Snapshot: &noSnap}); err != nil {
+		t.Fatalf("second click failed: %v", err)
+	}
+
+	// 2. A 10-click batch on the same session should send zero additional intercept RPCs.
+	snap, err = ctrl.Snapshot(ctx, browser.SnapshotOptions{TabID: tabID, Format: "json"})
+	if err != nil {
+		t.Fatalf("snapshot before batch failed: %v", err)
+	}
+	elems, _ = snap["elements"].([]map[string]any)
+	refs = refs[:0]
+	for _, el := range elems {
+		ref, _ := el["ref"].(string)
+		refs = append(refs, ref)
+	}
+	actions := make([]browser.PlannedAction, 10)
+	for i := 0; i < 10; i++ {
+		actions[i] = browser.PlannedAction{Action: "click", Ref: refs[i]}
+	}
+	res, err := ctrl.Batch(ctx, tabID, actions, nil, false)
+	if err != nil {
+		t.Fatalf("10-click batch failed: %v", err)
+	}
+	if completed, _ := res["completed"].(bool); !completed {
+		t.Fatalf("expected completed=true for 10-click batch, got %#v", res)
+	}
+
+	mock.mu.Lock()
+	interceptCalls := append([]bool(nil), mock.interceptFileChooserCalls...)
+	mock.mu.Unlock()
+
+	if len(interceptCalls) != 1 || !interceptCalls[0] {
+		t.Fatalf("expected exactly 1 Page.setInterceptFileChooserDialog(enabled=true) call across session, got %v", interceptCalls)
+	}
+
+	// 3. Verify Page.fileChooserOpened still populates ps.fileChooser on a subsequent click.
+	snap, err = ctrl.Snapshot(ctx, browser.SnapshotOptions{TabID: tabID, Format: "json"})
+	if err != nil {
+		t.Fatalf("snapshot before file chooser click failed: %v", err)
+	}
+	elems, _ = snap["elements"].([]map[string]any)
+	firstRef, _ := elems[0]["ref"].(string)
+
+	mock.mu.Lock()
+	mock.emitChooserOnClick = true
+	mock.mu.Unlock()
+
+	clickRes, err := ctrl.Action(ctx, "click", browser.ActionArgs{TabID: tabID, Ref: firstRef, Snapshot: &noSnap})
+	if err != nil {
+		t.Fatalf("file chooser click failed: %v", err)
+	}
+	fc, ok := clickRes["file_chooser"].(map[string]any)
+	if !ok || fc == nil {
+		t.Fatalf("expected file_chooser hint in click response, got %#v", clickRes)
+	}
+	if mult, _ := fc["multiple"].(bool); mult {
+		t.Fatalf("expected multiple=false for selectSingle chooser, got %#v", fc)
+	}
+
+	mock.mu.Lock()
+	totalInterceptCalls := len(mock.interceptFileChooserCalls)
+	mock.mu.Unlock()
+	if totalInterceptCalls != 1 {
+		t.Fatalf("expected still only 1 Page.setInterceptFileChooserDialog call after chooser click, got %d", totalInterceptCalls)
+	}
+}
+
+func TestFileChooserInterceptRetriesAfterFailureAndCrash(t *testing.T) {
+	mock := newBatchMockCDP(t, 3, 5*time.Millisecond)
+	ctrl, tabID, refs := newBatchController(t, mock)
+
+	ctx := context.Background()
+	noSnap := false
+
+	// Inject a failure on the first Page.setInterceptFileChooserDialog call.
+	mock.mu.Lock()
+	mock.failNextInterceptCalls = 1
+	mock.mu.Unlock()
+	mock.resetMetrics()
+
+	// Click 1: intercept call fails, but click still succeeds and flag remains false.
+	if _, err := ctrl.Action(ctx, "click", browser.ActionArgs{TabID: tabID, Ref: refs[0], Snapshot: &noSnap}); err != nil {
+		t.Fatalf("click 1 should succeed even when setInterceptFileChooserDialog fails: %v", err)
+	}
+
+	// Click 2: retries setInterceptFileChooserDialog and succeeds, caching the flag.
+	snap, err := ctrl.Snapshot(ctx, browser.SnapshotOptions{TabID: tabID, Format: "json"})
+	if err != nil {
+		t.Fatalf("snapshot failed: %v", err)
+	}
+	elems, _ := snap["elements"].([]map[string]any)
+	ref1, _ := elems[1]["ref"].(string)
+	if _, err := ctrl.Action(ctx, "click", browser.ActionArgs{TabID: tabID, Ref: ref1, Snapshot: &noSnap}); err != nil {
+		t.Fatalf("click 2 failed: %v", err)
+	}
+
+	// Click 3: already cached, so no additional intercept call.
+	snap, err = ctrl.Snapshot(ctx, browser.SnapshotOptions{TabID: tabID, Format: "json"})
+	if err != nil {
+		t.Fatalf("snapshot failed: %v", err)
+	}
+	elems, _ = snap["elements"].([]map[string]any)
+	ref2, _ := elems[2]["ref"].(string)
+	if _, err := ctrl.Action(ctx, "click", browser.ActionArgs{TabID: tabID, Ref: ref2, Snapshot: &noSnap}); err != nil {
+		t.Fatalf("click 3 failed: %v", err)
+	}
+
+	mock.mu.Lock()
+	callsAfterRetry := append([]bool(nil), mock.interceptFileChooserCalls...)
+	mock.mu.Unlock()
+	if len(callsAfterRetry) != 2 || !callsAfterRetry[0] || !callsAfterRetry[1] {
+		t.Fatalf("expected 2 enable calls (1 failed + 1 retry), got %v", callsAfterRetry)
+	}
+
+	// Simulate renderer crash followed by main-frame navigation recovery.
+	mock.emitEvent("S_T1", "Inspector.targetCrashed", map[string]any{})
+	time.Sleep(20 * time.Millisecond)
+	mock.emitEvent("S_T1", "Page.frameNavigated", map[string]any{
+		"frame": map[string]any{
+			"id":  "F_0",
+			"url": "https://example.test/recovered",
+		},
+	})
+	time.Sleep(20 * time.Millisecond)
+
+	// Click 4 after crash recovery must re-enable file chooser interception.
+	snap, err = ctrl.Snapshot(ctx, browser.SnapshotOptions{TabID: tabID, Format: "json"})
+	if err != nil {
+		t.Fatalf("snapshot after crash recovery failed: %v", err)
+	}
+	elems, _ = snap["elements"].([]map[string]any)
+	ref0, _ := elems[0]["ref"].(string)
+	if _, err := ctrl.Action(ctx, "click", browser.ActionArgs{TabID: tabID, Ref: ref0, Snapshot: &noSnap}); err != nil {
+		t.Fatalf("click 4 after crash recovery failed: %v", err)
+	}
+
+	mock.mu.Lock()
+	callsAfterCrash := append([]bool(nil), mock.interceptFileChooserCalls...)
+	mock.mu.Unlock()
+	if len(callsAfterCrash) != 3 || !callsAfterCrash[2] {
+		t.Fatalf("expected 3rd enable call after Inspector.targetCrashed recovery, got %v", callsAfterCrash)
+	}
+}
+
+func TestClickAndBatch10ClickRTTMeasurement(t *testing.T) {
+	newTimedCtrl := func(t *testing.T, mock *batchMockCDP) (*browser.BrowserController, string, []string) {
+		t.Helper()
+		cfg := config.Config{
+			Endpoint:       mock.server.URL,
+			ActionTimeout:  15000,
+			RequestTimeout: 20000,
+			SnapshotFormat: "json",
+		}
+		ctrl := browser.NewController(cfg, browser.Options{})
+		t.Cleanup(func() { ctrl.Disconnect() })
+		ctx := context.Background()
+		if _, err := ctrl.Connect(ctx); err != nil {
+			t.Fatalf("connect failed: %v", err)
+		}
+		tabs, err := ctrl.Tabs(ctx)
+		if err != nil || len(tabs) == 0 {
+			t.Fatalf("tabs failed: %v %#v", err, tabs)
+		}
+		tabID := tabs[0].TabID
+		if _, err := ctrl.SelectTab(ctx, tabID); err != nil {
+			t.Fatalf("select tab failed: %v", err)
+		}
+		snap, err := ctrl.Snapshot(ctx, browser.SnapshotOptions{TabID: tabID, Format: "json"})
+		if err != nil {
+			t.Fatalf("snapshot failed: %v", err)
+		}
+		elements, _ := snap["elements"].([]map[string]any)
+		refs := make([]string, 0, len(elements))
+		for _, el := range elements {
+			ref, _ := el["ref"].(string)
+			refs = append(refs, ref)
+		}
+		return ctrl, tabID, refs
+	}
+
+	for _, rtt := range []time.Duration{20 * time.Millisecond, 50 * time.Millisecond} {
+		t.Run(fmt.Sprintf("rtt_%dms", rtt.Milliseconds()), func(t *testing.T) {
+			mock := newBatchMockCDP(t, 10, rtt)
+			ctrl, tabID, refs := newTimedCtrl(t, mock)
+			ctx := context.Background()
+			noSnap := false
+
+			// Cold single click (first click on session).
+			mock.resetMetrics()
+			start := time.Now()
+			if _, err := ctrl.Action(ctx, "click", browser.ActionArgs{TabID: tabID, Ref: refs[0], Snapshot: &noSnap}); err != nil {
+				t.Fatalf("single click failed: %v", err)
+			}
+			singleElapsed := time.Since(start)
+			mock.mu.Lock()
+			singleIntercepts := mock.methodCounts["Page.setInterceptFileChooserDialog"]
+			singleTotal := mock.totalCalls.Load()
+			mock.mu.Unlock()
+
+			// Warm single click (repeat click on same session).
+			snap, err := ctrl.Snapshot(ctx, browser.SnapshotOptions{TabID: tabID, Format: "json"})
+			if err != nil {
+				t.Fatalf("snapshot failed: %v", err)
+			}
+			elems, _ := snap["elements"].([]map[string]any)
+			ref1, _ := elems[1]["ref"].(string)
+			mock.resetMetrics()
+			start = time.Now()
+			if _, err := ctrl.Action(ctx, "click", browser.ActionArgs{TabID: tabID, Ref: ref1, Snapshot: &noSnap}); err != nil {
+				t.Fatalf("repeat single click failed: %v", err)
+			}
+			repeatElapsed := time.Since(start)
+			mock.mu.Lock()
+			repeatIntercepts := mock.methodCounts["Page.setInterceptFileChooserDialog"]
+			repeatTotal := mock.totalCalls.Load()
+			mock.mu.Unlock()
+
+			// 10-click batch on a fresh controller so batch starts cold.
+			mock2 := newBatchMockCDP(t, 10, rtt)
+			ctrl2, tabID2, refs2 := newTimedCtrl(t, mock2)
+			actions := make([]browser.PlannedAction, 10)
+			for i := 0; i < 10; i++ {
+				actions[i] = browser.PlannedAction{Action: "click", Ref: refs2[i]}
+			}
+			mock2.resetMetrics()
+			start = time.Now()
+			res, err := ctrl2.Batch(ctx, tabID2, actions, nil, false)
+			if err != nil {
+				t.Fatalf("10-click batch failed: %v", err)
+			}
+			if completed, _ := res["completed"].(bool); !completed {
+				t.Fatalf("expected completed=true, got %#v", res)
+			}
+			batchElapsed := time.Since(start)
+			mock2.mu.Lock()
+			batchIntercepts := mock2.methodCounts["Page.setInterceptFileChooserDialog"]
+			batchTotal := mock2.totalCalls.Load()
+			mock2.mu.Unlock()
+
+			t.Logf("RTT=%v | first click: elapsed=%v totalRPCs=%d interceptRPCs=%d | repeat click: elapsed=%v totalRPCs=%d interceptRPCs=%d | 10-click batch: elapsed=%v totalRPCs=%d interceptRPCs=%d",
+				rtt, singleElapsed, singleTotal, singleIntercepts, repeatElapsed, repeatTotal, repeatIntercepts, batchElapsed, batchTotal, batchIntercepts)
+
+			if singleIntercepts != 1 {
+				t.Fatalf("expected 1 intercept RPC on first click, got %d", singleIntercepts)
+			}
+			if repeatIntercepts != 0 {
+				t.Fatalf("expected 0 intercept RPCs on repeat click, got %d", repeatIntercepts)
+			}
+			if batchIntercepts != 1 {
+				t.Fatalf("expected 1 intercept RPC on cold 10-click batch, got %d", batchIntercepts)
+			}
+		})
 	}
 }
