@@ -91,28 +91,29 @@ type PageState struct {
 	TargetID  string
 	SessionID string
 
-	mu                   sync.Mutex
-	mainFrameID          string
-	frames               map[string]*FrameInfo
-	frameOrder           []string
-	frameContexts        map[string]int // frameID -> default (main) world executionContextId
-	isolatedContexts     map[string]int // frameID -> isolated world executionContextId
-	runtimeEnabled       bool
-	domEnabled           bool
-	accessibilityEnabled bool
-	crashed              bool
-	url                  string
-	title                string
-	dialog               *DialogInfo
-	dialogWaiters        []chan struct{}
-	fileChooser          *FileChooserInfo
-	navListeners         []func(frameID string)
-	downloads            []*DownloadRecord
-	routeMu              sync.Mutex
-	routes               []RouteEntry
-	fetchEnabled         bool
-	unsubs               []func()
-	closed               bool
+	mu                          sync.Mutex
+	mainFrameID                 string
+	frames                      map[string]*FrameInfo
+	frameOrder                  []string
+	frameContexts               map[string]int // frameID -> default (main) world executionContextId
+	isolatedContexts            map[string]int // frameID -> isolated world executionContextId
+	runtimeEnabled              bool
+	domEnabled                  bool
+	accessibilityEnabled        bool
+	fileChooserInterceptEnabled bool
+	crashed                     bool
+	url                         string
+	title                       string
+	dialog                      *DialogInfo
+	dialogWaiters               []chan struct{}
+	fileChooser                 *FileChooserInfo
+	navListeners                []func(frameID string)
+	downloads                   []*DownloadRecord
+	routeMu                     sync.Mutex
+	routes                      []RouteEntry
+	fetchEnabled                bool
+	unsubs                      []func()
+	closed                      bool
 }
 
 func (p *PageState) currentURL() string {
@@ -1418,6 +1419,7 @@ func (c *BrowserController) subscribePageEvents(cl *cdp.Client, ps *PageState) {
 		cl.Subscribe(sid, "Inspector.targetCrashed", func(ev cdp.Event) {
 			ps.mu.Lock()
 			ps.crashed = true
+			ps.fileChooserInterceptEnabled = false
 			ps.frameContexts = make(map[string]int)
 			ps.isolatedContexts = make(map[string]int)
 			ps.mu.Unlock()
@@ -1740,6 +1742,30 @@ func (c *BrowserController) ensureAccessibilityEnabled(ctx context.Context, ps *
 	}
 	ps.mu.Lock()
 	ps.accessibilityEnabled = true
+	ps.mu.Unlock()
+	return nil
+}
+
+// ensureFileChooserInterceptEnabled lazily enables file chooser dialog interception once per attached page session.
+func (c *BrowserController) ensureFileChooserInterceptEnabled(ctx context.Context, ps *PageState) error {
+	ps.mu.Lock()
+	if ps.fileChooserInterceptEnabled {
+		ps.mu.Unlock()
+		return nil
+	}
+	ps.mu.Unlock()
+
+	c.mu.Lock()
+	cl := c.client
+	c.mu.Unlock()
+	if cl == nil {
+		return errs.New("NOT_CONNECTED", "Not connected to Chrome.", "Call browser_status or browser_tabs first.", nil)
+	}
+	if err := cl.Call(ctx, ps.SessionID, "Page.setInterceptFileChooserDialog", map[string]any{"enabled": true}, nil); err != nil {
+		return err
+	}
+	ps.mu.Lock()
+	ps.fileChooserInterceptEnabled = true
 	ps.mu.Unlock()
 	return nil
 }
