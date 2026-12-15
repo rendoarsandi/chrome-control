@@ -1337,3 +1337,390 @@ func TestObserveAfterActionWaitForCompletesBeforeScreencap(t *testing.T) {
 		t.Fatalf("expected attached screenshot capture after wait_for, got ok=%v cap=%+v", ok, cap)
 	}
 }
+
+func TestWaitLightweightUIPollingAndFinalization(t *testing.T) {
+	cfg, _ := config.ReadConfig(func(string) (string, bool) { return "", false })
+	ctx := context.Background()
+
+	const initialXML = `<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><hierarchy rotation="0"><node index="0" text="OldItem" resource-id="com.example.chat:id/old_item" class="android.widget.TextView" package="com.example.chat" bounds="[0,0][540,120]" /></hierarchy>`
+	const loadingXML = `<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><hierarchy rotation="0"><node index="0" text="Loading" resource-id="com.example.chat:id/loading" class="android.widget.TextView" package="com.example.chat" bounds="[0,0][540,120]" /></hierarchy>`
+
+	t.Run("text_wait_5_polls_minimal_dumpsys_and_preserved_diff", func(t *testing.T) {
+		var uiDumps, dumpsysCalls atomic.Int32
+		var inWait atomic.Bool
+
+		runner := func(_ context.Context, _ string, args []string) (string, string, error) {
+			joined := strings.Join(args, " ")
+			switch {
+			case joined == "devices":
+				return "List of devices attached\nSERIAL123\tdevice\n", "", nil
+			case strings.Contains(joined, "wm size"):
+				return "Physical size: 1080x2400\n", "", nil
+			case strings.Contains(joined, "dumpsys window displays"):
+				if inWait.Load() {
+					dumpsysCalls.Add(1)
+				}
+				return "mCurrentFocus=Window{abc u0 com.example.chat/.MainActivity}\n", "", nil
+			case strings.Contains(joined, "uiautomator dump /dev/tty"):
+				if !inWait.Load() {
+					return initialXML, "", nil
+				}
+				if uiDumps.Add(1) < 5 {
+					return loadingXML, "", nil
+				}
+				return sampleHierarchyXML, "", nil
+			default:
+				return "", "", nil
+			}
+		}
+
+		ctrl := NewController(cfg, Options{ADBRunner: runner})
+		preSnap, err := ctrl.Snapshot(ctx, SnapshotOptions{})
+		if err != nil {
+			t.Fatalf("pre-wait Snapshot failed: %v", err)
+		}
+		if preSnap["snapshot_id"] != "asnap_1" {
+			t.Fatalf("expected pre-wait snapshot_id asnap_1, got %v", preSnap["snapshot_id"])
+		}
+
+		inWait.Store(true)
+		res, err := ctrl.Wait(ctx, WaitOptions{Text: "Send", TimeoutMS: 5000})
+		if err != nil {
+			t.Fatalf("Wait failed: %v", err)
+		}
+		if res["matched"] != true {
+			t.Fatalf("expected matched=true, got %+v", res)
+		}
+		if got := uiDumps.Load(); got != 5 {
+			t.Fatalf("expected 5 uiautomator dumps, got %d", got)
+		}
+		if got := dumpsysCalls.Load(); got != 1 {
+			t.Fatalf("expected exactly 1 dumpsys call (on match only), got %d", got)
+		}
+		snap, ok := res["snapshot"].(map[string]any)
+		if !ok {
+			t.Fatalf("expected snapshot in wait result, got %+v", res)
+		}
+		if snap["snapshot_id"] != "asnap_2" {
+			t.Fatalf("expected single snapSeq increment to asnap_2, got %v", snap["snapshot_id"])
+		}
+		changes, ok := snap["changes"].(map[string]any)
+		if !ok {
+			t.Fatalf("expected changes diff against pre-wait snapshot, got %+v", snap["changes"])
+		}
+		removed, _ := changes["removed"].([]string)
+		foundOldItem := false
+		for _, r := range removed {
+			if strings.Contains(r, "OldItem") {
+				foundOldItem = true
+			}
+			if strings.Contains(r, "Loading") {
+				t.Fatalf("diff baseline was polluted by discarded poll: removed=%v", removed)
+			}
+		}
+		if !foundOldItem {
+			t.Fatalf("expected pre-wait element OldItem in changes.removed, got %v", removed)
+		}
+	})
+
+	t.Run("resource_id_wait_5_polls_minimal_dumpsys_and_single_snap_seq", func(t *testing.T) {
+		var uiDumps, dumpsysCalls atomic.Int32
+
+		runner := func(_ context.Context, _ string, args []string) (string, string, error) {
+			joined := strings.Join(args, " ")
+			switch {
+			case joined == "devices":
+				return "List of devices attached\nSERIAL123\tdevice\n", "", nil
+			case strings.Contains(joined, "wm size"):
+				return "Physical size: 1080x2400\n", "", nil
+			case strings.Contains(joined, "dumpsys window displays"):
+				dumpsysCalls.Add(1)
+				return "mCurrentFocus=Window{abc u0 com.example.chat/.MainActivity}\n", "", nil
+			case strings.Contains(joined, "uiautomator dump /dev/tty"):
+				if uiDumps.Add(1) < 5 {
+					return loadingXML, "", nil
+				}
+				return sampleHierarchyXML, "", nil
+			default:
+				return "", "", nil
+			}
+		}
+
+		ctrl := NewController(cfg, Options{ADBRunner: runner})
+		res, err := ctrl.Wait(ctx, WaitOptions{ResourceID: "send_btn", TimeoutMS: 5000})
+		if err != nil {
+			t.Fatalf("Wait failed: %v", err)
+		}
+		if got := uiDumps.Load(); got != 5 {
+			t.Fatalf("expected 5 uiautomator dumps, got %d", got)
+		}
+		if got := dumpsysCalls.Load(); got != 1 {
+			t.Fatalf("expected exactly 1 dumpsys call, got %d", got)
+		}
+		snap, ok := res["snapshot"].(map[string]any)
+		if !ok || snap["snapshot_id"] != "asnap_1" {
+			t.Fatalf("expected snapshot_id asnap_1, got %+v", res["snapshot"])
+		}
+	})
+
+	t.Run("text_and_package_wait_cancels_foreground_on_transient_dump_error", func(t *testing.T) {
+		var dumpAttempts, dumpsysCalls atomic.Int32
+		var fgCanceled atomic.Bool
+
+		runner := func(callCtx context.Context, _ string, args []string) (string, string, error) {
+			joined := strings.Join(args, " ")
+			switch {
+			case joined == "devices":
+				return "List of devices attached\nSERIAL123\tdevice\n", "", nil
+			case strings.Contains(joined, "wm size"):
+				return "Physical size: 1080x2400\n", "", nil
+			case strings.Contains(joined, "dumpsys window displays"):
+				callNum := dumpsysCalls.Add(1)
+				if callNum == 1 {
+					// Block until sibling dumpUIXML failure cancels probeCtx.
+					select {
+					case <-callCtx.Done():
+						fgCanceled.Store(true)
+						return "", "", callCtx.Err()
+					case <-time.After(2 * time.Second):
+						return "mCurrentFocus=Window{abc u0 com.example.chat/.MainActivity}\n", "", nil
+					}
+				}
+				return "mCurrentFocus=Window{abc u0 com.example.chat/.MainActivity}\n", "", nil
+			case strings.Contains(joined, "uiautomator dump"):
+				if dumpAttempts.Add(1) <= 2 {
+					// Fail both /dev/tty and fallback file dump on poll 1.
+					return "", "transient dump error", errors.New("exit status 1")
+				}
+				return sampleHierarchyXML, "", nil
+			default:
+				return "", "", nil
+			}
+		}
+
+		ctrl := NewController(cfg, Options{ADBRunner: runner})
+		res, err := ctrl.Wait(ctx, WaitOptions{
+			Text:      "Send",
+			Package:   "com.example.chat",
+			TimeoutMS: 3000,
+		})
+		if err != nil {
+			t.Fatalf("Wait failed: %v", err)
+		}
+		if res["matched"] != true {
+			t.Fatalf("expected matched=true, got %+v", res)
+		}
+		if !fgCanceled.Load() {
+			t.Fatalf("expected sibling currentForeground probe to be canceled on transient dumpUIXML error")
+		}
+		if got := dumpsysCalls.Load(); got != 2 {
+			t.Fatalf("expected 2 dumpsys calls (1 canceled + 1 matched, none extra on finalize), got %d", got)
+		}
+	})
+
+	t.Run("match_overlaps_screencap_with_metadata_and_attaches_screenshot", func(t *testing.T) {
+		pngData := makeTestPNG(t, 540, 1200, color.RGBA{R: 20, G: 100, B: 180, A: 255})
+		var uiDumps atomic.Int32
+		var screencapPremature atomic.Bool
+		var overlapped atomic.Bool
+
+		fgStarted := make(chan struct{}, 1)
+		capStarted := make(chan struct{}, 1)
+
+		runner := func(_ context.Context, _ string, args []string) (string, string, error) {
+			joined := strings.Join(args, " ")
+			switch {
+			case joined == "devices":
+				return "List of devices attached\nSERIAL123\tdevice\n", "", nil
+			case strings.Contains(joined, "wm size"):
+				return "Physical size: 1080x2400\n", "", nil
+			case strings.Contains(joined, "dumpsys window displays"):
+				select {
+				case fgStarted <- struct{}{}:
+				default:
+				}
+				select {
+				case <-capStarted:
+					overlapped.Store(true)
+				case <-time.After(500 * time.Millisecond):
+				}
+				return "mCurrentFocus=Window{abc u0 com.example.chat/.MainActivity}\n", "", nil
+			default:
+				return "", "", nil
+			}
+		}
+		bytesRunner := func(callCtx context.Context, name string, args []string) ([]byte, string, error) {
+			joined := strings.Join(args, " ")
+			if strings.Contains(joined, "uiautomator dump /dev/tty") {
+				if uiDumps.Add(1) < 2 {
+					return []byte(loadingXML), "", nil
+				}
+				return []byte(sampleHierarchyXML), "", nil
+			}
+			if strings.Contains(joined, "screencap -p") {
+				if uiDumps.Load() < 2 {
+					screencapPremature.Store(true)
+				}
+				select {
+				case capStarted <- struct{}{}:
+				default:
+				}
+				select {
+				case <-fgStarted:
+					overlapped.Store(true)
+				case <-time.After(500 * time.Millisecond):
+				}
+				return pngData, "", nil
+			}
+			out, stderr, err := runner(callCtx, name, args)
+			return []byte(out), stderr, err
+		}
+
+		ctrl := NewController(cfg, Options{ADBRunner: runner, ADBBytesRunner: bytesRunner})
+		res, err := ctrl.Wait(ctx, WaitOptions{
+			Text:               "Send",
+			TimeoutMS:          3000,
+			IncludeScreenshot:  true,
+			AnnotateScreenshot: true,
+		})
+		if err != nil {
+			t.Fatalf("Wait failed: %v", err)
+		}
+		if screencapPremature.Load() {
+			t.Fatalf("screencap -p started before wait condition matched")
+		}
+		if !overlapped.Load() {
+			t.Fatalf("expected screencap -p and dumpsys window displays to overlap concurrently after match")
+		}
+		cap, ok := ExtractObservedScreenshot(res)
+		if !ok || cap.Err != nil || cap.Data == "" {
+			t.Fatalf("expected attached screenshot capture, got ok=%v cap=%+v", ok, cap)
+		}
+		if cap.Meta["snapshot_id"] != "asnap_1" {
+			t.Fatalf("expected annotated screenshot snapshot_id=asnap_1, got %v", cap.Meta["snapshot_id"])
+		}
+	})
+
+	t.Run("flag_secure_screencap_error_returns_matched_snapshot_with_err", func(t *testing.T) {
+		runner := func(_ context.Context, _ string, args []string) (string, string, error) {
+			joined := strings.Join(args, " ")
+			switch {
+			case joined == "devices":
+				return "List of devices attached\nSERIAL123\tdevice\n", "", nil
+			case strings.Contains(joined, "wm size"):
+				return "Physical size: 1080x2400\n", "", nil
+			case strings.Contains(joined, "dumpsys window displays"):
+				return "mCurrentFocus=Window{abc u0 com.example.chat/.MainActivity}\n", "", nil
+			default:
+				return "", "", nil
+			}
+		}
+		bytesRunner := func(callCtx context.Context, name string, args []string) ([]byte, string, error) {
+			joined := strings.Join(args, " ")
+			if strings.Contains(joined, "uiautomator dump /dev/tty") {
+				return []byte(sampleHierarchyXML), "", nil
+			}
+			if strings.Contains(joined, "screencap -p") {
+				return nil, "Status: -1 (FLAG_SECURE)", errors.New("exit status 1")
+			}
+			out, stderr, err := runner(callCtx, name, args)
+			return []byte(out), stderr, err
+		}
+
+		ctrl := NewController(cfg, Options{ADBRunner: runner, ADBBytesRunner: bytesRunner})
+		res, err := ctrl.Wait(ctx, WaitOptions{
+			Text:              "Send",
+			TimeoutMS:         2000,
+			IncludeScreenshot: true,
+		})
+		if err != nil {
+			t.Fatalf("expected matched wait to succeed even when screencap fails, got %v", err)
+		}
+		if res["matched"] != true {
+			t.Fatalf("expected matched=true, got %+v", res)
+		}
+		if _, ok := res["snapshot"].(map[string]any); !ok {
+			t.Fatalf("expected snapshot in result, got %+v", res)
+		}
+		cap, ok := ExtractObservedScreenshot(res)
+		if !ok || cap.Err == nil {
+			t.Fatalf("expected attached ScreenshotCapture with Err, got ok=%v cap=%+v", ok, cap)
+		}
+	})
+
+	t.Run("timeout_finalizes_cached_probe_without_extra_dump", func(t *testing.T) {
+		var uiDumps, dumpsysCalls atomic.Int32
+		runner := func(_ context.Context, _ string, args []string) (string, string, error) {
+			joined := strings.Join(args, " ")
+			switch {
+			case joined == "devices":
+				return "List of devices attached\nSERIAL123\tdevice\n", "", nil
+			case strings.Contains(joined, "wm size"):
+				return "Physical size: 1080x2400\n", "", nil
+			case strings.Contains(joined, "dumpsys window displays"):
+				dumpsysCalls.Add(1)
+				return "mCurrentFocus=Window{abc u0 com.example.chat/.MainActivity}\n", "", nil
+			case strings.Contains(joined, "uiautomator dump /dev/tty"):
+				uiDumps.Add(1)
+				return loadingXML, "", nil
+			default:
+				return "", "", nil
+			}
+		}
+
+		ctrl := NewController(cfg, Options{ADBRunner: runner})
+		_, err := ctrl.Wait(ctx, WaitOptions{Text: "NeverAppears", TimeoutMS: 200})
+		var toolErr *errs.ControlError
+		if !errors.As(err, &toolErr) || toolErr.Code != "WAIT_TIMEOUT" {
+			t.Fatalf("expected WAIT_TIMEOUT, got %v", err)
+		}
+		lastSnap, ok := toolErr.Details["last_snapshot"].(map[string]any)
+		if !ok || lastSnap["snapshot_id"] != "asnap_1" {
+			t.Fatalf("expected populated last_snapshot with asnap_1, got %+v", toolErr.Details["last_snapshot"])
+		}
+		if got := uiDumps.Load(); got != 2 {
+			// Poll 1 at t=0, sleep 350ms -> poll 2 at t=350ms > 200ms deadline, finalize cached probe without extra dump.
+			if got > 2 {
+				t.Fatalf("expected no extra uiautomator dump on timeout finalization, got %d dumps", got)
+			}
+		}
+		if got := dumpsysCalls.Load(); got != 1 {
+			t.Fatalf("expected exactly 1 dumpsys call on timeout finalization, got %d", got)
+		}
+	})
+
+	t.Run("timeout_falls_back_to_snapshot_when_no_probe_succeeded", func(t *testing.T) {
+		var dumpAttempts atomic.Int32
+		runner := func(_ context.Context, _ string, args []string) (string, string, error) {
+			joined := strings.Join(args, " ")
+			switch {
+			case joined == "devices":
+				return "List of devices attached\nSERIAL123\tdevice\n", "", nil
+			case strings.Contains(joined, "wm size"):
+				return "Physical size: 1080x2400\n", "", nil
+			case strings.Contains(joined, "dumpsys window displays"):
+				return "mCurrentFocus=Window{abc u0 com.example.chat/.MainActivity}\n", "", nil
+			case strings.Contains(joined, "uiautomator dump"):
+				// Fail all attempts during the first 2 polls (each poll tries /dev/tty + fallback = 2 calls),
+				// then succeed on the timeout fallback c.Snapshot call.
+				if dumpAttempts.Add(1) <= 4 {
+					return "", "temporary error", errors.New("exit status 1")
+				}
+				return loadingXML, "", nil
+			default:
+				return "", "", nil
+			}
+		}
+
+		ctrl := NewController(cfg, Options{ADBRunner: runner})
+		_, err := ctrl.Wait(ctx, WaitOptions{Text: "NeverAppears", TimeoutMS: 200})
+		var toolErr *errs.ControlError
+		if !errors.As(err, &toolErr) || toolErr.Code != "WAIT_TIMEOUT" {
+			t.Fatalf("expected WAIT_TIMEOUT, got %v", err)
+		}
+		lastSnap, ok := toolErr.Details["last_snapshot"].(map[string]any)
+		if !ok || lastSnap["snapshot_id"] != "asnap_1" {
+			t.Fatalf("expected fallback last_snapshot with asnap_1, got %+v", toolErr.Details["last_snapshot"])
+		}
+	})
+}
