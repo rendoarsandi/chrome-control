@@ -1,8 +1,43 @@
 package dom
 
+// queryShadowSelectorJS defines a helper that queries document and open shadow roots in breadth-first order.
+const queryShadowSelectorJS = `  const queryShadowSelector = (sel, shouldSearchShadow) => {
+    let match = document.querySelector(sel);
+    if (!match && (!shouldSearchShadow || shouldSearchShadow())) {
+      const roots = [document];
+      for (let i = 0; i < roots.length && !match; i++) {
+        for (const el of roots[i].querySelectorAll('*')) {
+          if (el.shadowRoot) {
+            match = el.shadowRoot.querySelector(sel);
+            if (match) break;
+            roots.push(el.shadowRoot);
+          }
+        }
+      }
+    }
+    return match || null;
+  };`
+
+// collectShadowRootsJS defines a helper that collects root and all nested open shadow roots in breadth-first order.
+const collectShadowRootsJS = `  const collectShadowRoots = (root) => {
+    const roots = root ? [root] : [];
+    for (let i = 0; i < roots.length; i++) {
+      for (const el of roots[i].querySelectorAll('*')) {
+        if (el.shadowRoot) roots.push(el.shadowRoot);
+      }
+    }
+    return roots;
+  };`
+
+// shadowRootTextJS defines a helper that extracts child innerText lines from an open shadow root.
+const shadowRootTextJS = `  const shadowRootText = (root) => Array.from(root.children).map(child => child.innerText || '').join('\n');`
+
 // CollectDOMJS is executed in each frame via Runtime.evaluate with returnByValue: true.
 // It retains actual DOM nodes on the isolated-world observation tracker and returns structured metadata directly.
 const CollectDOMJS = `function(opts) {
+` + queryShadowSelectorJS + `
+` + collectShadowRootsJS + `
+` + shadowRootTextJS + `
   const {
     maxElements = 160,
     maxText = 12000,
@@ -14,7 +49,6 @@ const CollectDOMJS = `function(opts) {
     snapshotId = '',
   } = opts || {};
   const nodes = [];
-  const shadowText = [];
   const interactive = [
     'a',
     'button',
@@ -105,19 +139,7 @@ const CollectDOMJS = `function(opts) {
   let scopeMatched = true;
   if (scope) {
     try {
-      scopedRoot = document.querySelector(scope);
-      if (!scopedRoot) {
-        const searchRoots = [document];
-        for (let i = 0; i < searchRoots.length && !scopedRoot; i++) {
-          for (const el of searchRoots[i].querySelectorAll('*')) {
-            if (el.shadowRoot) {
-              scopedRoot = el.shadowRoot.querySelector(scope);
-              if (scopedRoot) break;
-              searchRoots.push(el.shadowRoot);
-            }
-          }
-        }
-      }
+      scopedRoot = queryShadowSelector(scope);
       if (!scopedRoot) scopeMatched = false;
     } catch {
       scopeMatched = false;
@@ -125,15 +147,8 @@ const CollectDOMJS = `function(opts) {
     }
   }
 
-  const roots = scopedRoot ? [scopedRoot] : [];
-  for (let i = 0; i < roots.length; i++) {
-    for (const element of roots[i].querySelectorAll('*')) {
-      if (element.shadowRoot) {
-        roots.push(element.shadowRoot);
-        shadowText.push(Array.from(element.shadowRoot.children).map(child => child.innerText || '').join('\n'));
-      }
-    }
-  }
+  const roots = collectShadowRoots(scopedRoot);
+  const shadowText = roots.slice(1).map(shadowRootText);
 
   const key = Symbol.for('chrome-control.observation');
   const tracker = globalThis[key] ||= { revision: 0 };
@@ -156,7 +171,7 @@ const CollectDOMJS = `function(opts) {
         node.type === 'file' ? Array.from(node.files || []).map(file => [file.name, file.size]) : null];
     });
     const stampBodyText = cached && 'bodyText' in cached ? cached.bodyText : document.body?.innerText;
-    const stampShadowText = cached?.shadowText ?? roots.slice(1).map(root => Array.from(root.children).map(child => child.innerText || '').join('\n'));
+    const stampShadowText = cached?.shadowText ?? roots.slice(1).map(shadowRootText);
     const text = JSON.stringify([tracker.revision, location.href, document.title, innerWidth, innerHeight, scrollX, scrollY,
       stampBodyText, ...stampShadowText, properties]);
     let hash = 2166136261;
@@ -550,6 +565,9 @@ const UploadFilesJS = `function(files) {
 
 // WaitForCheckJS checks a single poll of wait_for conditions (text, text_absent, url, selector/state).
 const WaitForCheckJS = `function(cond) {
+` + queryShadowSelectorJS + `
+` + collectShadowRootsJS + `
+` + shadowRootTextJS + `
   const { text, text_absent, url, selector, state = 'visible' } = cond || {};
   if (url !== undefined && !location.href.includes(url)) return false;
 
@@ -596,21 +614,12 @@ const WaitForCheckJS = `function(cond) {
     return tracker.hasShadow;
   };
 
-  const queryShadow = (sel) => {
-    let match = document.querySelector(sel);
-    if (!match && hasShadowRoots()) {
-      const roots = [document];
-      for (let i = 0; i < roots.length && !match; i++) {
-        for (const el of roots[i].querySelectorAll('*')) {
-          if (el.shadowRoot) {
-            match = el.shadowRoot.querySelector(sel);
-            if (match) break;
-            roots.push(el.shadowRoot);
-          }
-        }
-      }
-    }
-    return match || null;
+  const queryShadow = (sel) => queryShadowSelector(sel, hasShadowRoots);
+
+  const isNodeVisible = (node) => {
+    const box = node.getBoundingClientRect();
+    return !!(box.width && box.height &&
+      (node.checkVisibility ? node.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) : getComputedStyle(node).display !== 'none'));
   };
 
   if (selector) {
@@ -618,18 +627,9 @@ const WaitForCheckJS = `function(cond) {
     if (state === 'attached') {
       if (!node) return false;
     } else if (state === 'hidden') {
-      if (node) {
-        const box = node.getBoundingClientRect();
-        const visible = !!(box.width && box.height &&
-          (node.checkVisibility ? node.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) : getComputedStyle(node).display !== 'none'));
-        if (visible) return false;
-      }
+      if (node && isNodeVisible(node)) return false;
     } else {
-      if (!node) return false;
-      const box = node.getBoundingClientRect();
-      const visible = !!(box.width && box.height &&
-        (node.checkVisibility ? node.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) : getComputedStyle(node).display !== 'none'));
-      if (!visible) return false;
+      if (!node || !isNodeVisible(node)) return false;
       if (state === 'enabled' && (node.matches(':disabled') || node.closest('[aria-disabled="true"],[inert]'))) return false;
     }
   }
@@ -664,17 +664,7 @@ const WaitForCheckJS = `function(cond) {
   let shadowText;
   const getShadowText = () => {
     if (shadowText !== undefined) return shadowText;
-    const parts = [];
-    const roots = [document];
-    for (let i = 0; i < roots.length; i++) {
-      for (const el of roots[i].querySelectorAll('*')) {
-        if (el.shadowRoot) {
-          roots.push(el.shadowRoot);
-          parts.push(Array.from(el.shadowRoot.children).map(child => child.innerText || '').join('\n'));
-        }
-      }
-    }
-    shadowText = parts.join('\n');
+    shadowText = collectShadowRoots(document).slice(1).map(shadowRootText).join('\n');
     return shadowText;
   };
 
@@ -695,21 +685,9 @@ const WaitForCheckJS = `function(cond) {
 
 // QuerySelectorJS finds the first matching element in document or open shadow roots.
 const QuerySelectorJS = `function(selector) {
+` + queryShadowSelectorJS + `
   try {
-    let match = document.querySelector(selector);
-    if (!match) {
-      const roots = [document];
-      for (let i = 0; i < roots.length && !match; i++) {
-        for (const el of roots[i].querySelectorAll('*')) {
-          if (el.shadowRoot) {
-            match = el.shadowRoot.querySelector(selector);
-            if (match) break;
-            roots.push(el.shadowRoot);
-          }
-        }
-      }
-    }
-    return match || null;
+    return queryShadowSelector(selector);
   } catch (e) {
     throw new Error('INVALID_SELECTOR: ' + (e && e.message ? e.message : String(e)));
   }

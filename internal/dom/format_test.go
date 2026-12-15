@@ -86,6 +86,32 @@ func TestWaitForCheckJSShadowDOM(t *testing.T) {
 	}
 }
 
+func TestSharedDOMJSFragments(t *testing.T) {
+	for name, script := range map[string]string{
+		"CollectDOMJS":    CollectDOMJS,
+		"WaitForCheckJS":  WaitForCheckJS,
+		"QuerySelectorJS": QuerySelectorJS,
+	} {
+		if !strings.Contains(script, queryShadowSelectorJS) {
+			t.Fatalf("expected %s to embed queryShadowSelectorJS", name)
+		}
+	}
+	for name, script := range map[string]string{
+		"CollectDOMJS":   CollectDOMJS,
+		"WaitForCheckJS": WaitForCheckJS,
+	} {
+		if !strings.Contains(script, collectShadowRootsJS) {
+			t.Fatalf("expected %s to embed collectShadowRootsJS", name)
+		}
+		if !strings.Contains(script, shadowRootTextJS) {
+			t.Fatalf("expected %s to embed shadowRootTextJS", name)
+		}
+	}
+	if !strings.Contains(WaitForCheckJS, "isNodeVisible") {
+		t.Fatalf("expected WaitForCheckJS to define isNodeVisible helper")
+	}
+}
+
 func TestCompactSnapshot(t *testing.T) {
 	full := map[string]any{
 		"tab_id":         "t1",
