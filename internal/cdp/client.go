@@ -338,6 +338,97 @@ func (c *Client) Call(ctx context.Context, sessionID, method string, params any,
 	}
 }
 
+// BatchCommand represents a single CDP command in a pipelined CallBatch request.
+type BatchCommand struct {
+	Method      string
+	Params      any
+	IgnoreError bool
+}
+
+// CallBatch sends multiple CDP commands in one ordered WebSocket batch before awaiting their replies.
+// Frames are marshaled and registered before writing, and c.writeMu is held across all writes so
+// concurrent callers cannot interleave mid-batch. Returns the first error from a required command.
+func (c *Client) CallBatch(ctx context.Context, sessionID string, cmds []BatchCommand) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if len(cmds) == 0 {
+		return nil
+	}
+
+	ids := make([]int64, len(cmds))
+	chs := make([]chan cdpResponse, len(cmds))
+	payloads := make([][]byte, len(cmds))
+
+	for i, cmd := range cmds {
+		id := c.nextID.Add(1)
+		ids[i] = id
+		chs[i] = make(chan cdpResponse, 1)
+		req := cdpRequest{
+			ID:        id,
+			SessionID: sessionID,
+			Method:    cmd.Method,
+			Params:    cmd.Params,
+		}
+		payload, err := json.Marshal(req)
+		if err != nil {
+			return err
+		}
+		payloads[i] = payload
+	}
+
+	c.mu.Lock()
+	if c.closed {
+		err := c.closeErr
+		c.mu.Unlock()
+		return err
+	}
+	for i, id := range ids {
+		c.pending[id] = pendingCall{ch: chs[i]}
+	}
+	c.mu.Unlock()
+
+	c.writeMu.Lock()
+	var writeErr error
+	for _, payload := range payloads {
+		if err := c.conn.WriteMessage(websocket.TextMessage, payload); err != nil {
+			writeErr = err
+			break
+		}
+	}
+	c.writeMu.Unlock()
+	if writeErr != nil {
+		c.mu.Lock()
+		for _, id := range ids {
+			delete(c.pending, id)
+		}
+		c.mu.Unlock()
+		c.failAll(writeErr)
+		return writeErr
+	}
+
+	var firstErr error
+	for i, ch := range chs {
+		select {
+		case resp := <-ch:
+			if resp.err != nil && !cmds[i].IgnoreError && firstErr == nil {
+				firstErr = resp.err
+			}
+		case <-ctx.Done():
+			c.mu.Lock()
+			for _, id := range ids[i:] {
+				delete(c.pending, id)
+			}
+			c.mu.Unlock()
+			return ctx.Err()
+		}
+	}
+	return firstErr
+}
+
 // CallRaw sends a CDP command and returns its raw JSON result.
 func (c *Client) CallRaw(ctx context.Context, sessionID, method string, params any) (json.RawMessage, error) {
 	var raw json.RawMessage
