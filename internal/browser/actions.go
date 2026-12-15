@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/rendoarsandi/chrome-control/internal/cdp"
 	"github.com/rendoarsandi/chrome-control/internal/dom"
 	"github.com/rendoarsandi/chrome-control/internal/errs"
 )
@@ -263,37 +264,43 @@ func (c *BrowserController) dispatchMouseClick(ctx context.Context, ps *PageStat
 	if clickCount <= 0 {
 		clickCount = 1
 	}
-	if err := cl.Call(ctx, ps.SessionID, "Input.dispatchMouseEvent", map[string]any{
-		"type":      "mouseMoved",
-		"x":         x,
-		"y":         y,
-		"modifiers": modifiers,
-	}, nil); err != nil {
-		return err
-	}
+	cmds := make([]cdp.BatchCommand, 0, 1+2*clickCount)
+	cmds = append(cmds, cdp.BatchCommand{
+		Method: "Input.dispatchMouseEvent",
+		Params: map[string]any{
+			"type":      "mouseMoved",
+			"x":         x,
+			"y":         y,
+			"modifiers": modifiers,
+		},
+	})
 	for i := 1; i <= clickCount; i++ {
-		if err := cl.Call(ctx, ps.SessionID, "Input.dispatchMouseEvent", map[string]any{
-			"type":       "mousePressed",
-			"x":          x,
-			"y":          y,
-			"button":     button,
-			"clickCount": i,
-			"modifiers":  modifiers,
-		}, nil); err != nil {
-			return err
-		}
-		if err := cl.Call(ctx, ps.SessionID, "Input.dispatchMouseEvent", map[string]any{
-			"type":       "mouseReleased",
-			"x":          x,
-			"y":          y,
-			"button":     button,
-			"clickCount": i,
-			"modifiers":  modifiers,
-		}, nil); err != nil {
-			return err
-		}
+		cmds = append(cmds,
+			cdp.BatchCommand{
+				Method: "Input.dispatchMouseEvent",
+				Params: map[string]any{
+					"type":       "mousePressed",
+					"x":          x,
+					"y":          y,
+					"button":     button,
+					"clickCount": i,
+					"modifiers":  modifiers,
+				},
+			},
+			cdp.BatchCommand{
+				Method: "Input.dispatchMouseEvent",
+				Params: map[string]any{
+					"type":       "mouseReleased",
+					"x":          x,
+					"y":          y,
+					"button":     button,
+					"clickCount": i,
+					"modifiers":  modifiers,
+				},
+			},
+		)
 	}
-	return nil
+	return cl.CallBatch(ctx, ps.SessionID, cmds)
 }
 
 type keyDef struct {
@@ -369,15 +376,20 @@ func (c *BrowserController) dispatchKeyChord(ctx context.Context, ps *PageState,
 	}
 	modMask := modifierBitmask(mods)
 
+	cmds := make([]cdp.BatchCommand, 0, 2+2*len(mods))
 	for _, m := range mods {
 		kd := resolveKeyDef(m)
-		_ = cl.Call(ctx, ps.SessionID, "Input.dispatchKeyEvent", map[string]any{
-			"type":                  "rawKeyDown",
-			"key":                   kd.Key,
-			"code":                  kd.Code,
-			"windowsVirtualKeyCode": kd.VK,
-			"modifiers":             modMask,
-		}, nil)
+		cmds = append(cmds, cdp.BatchCommand{
+			Method: "Input.dispatchKeyEvent",
+			Params: map[string]any{
+				"type":                  "rawKeyDown",
+				"key":                   kd.Key,
+				"code":                  kd.Code,
+				"windowsVirtualKeyCode": kd.VK,
+				"modifiers":             modMask,
+			},
+			IgnoreError: true,
+		})
 	}
 	kd := resolveKeyDef(mainKey)
 	downType := "keyDown"
@@ -397,9 +409,10 @@ func (c *BrowserController) dispatchKeyChord(ctx context.Context, ps *PageState,
 		downParams["text"] = kd.Text
 		downParams["unmodifiedText"] = kd.Text
 	}
-	if err := cl.Call(ctx, ps.SessionID, "Input.dispatchKeyEvent", downParams, nil); err != nil {
-		return err
-	}
+	cmds = append(cmds, cdp.BatchCommand{
+		Method: "Input.dispatchKeyEvent",
+		Params: downParams,
+	})
 	upParams := map[string]any{
 		"type":                  "keyUp",
 		"key":                   kd.Key,
@@ -409,19 +422,24 @@ func (c *BrowserController) dispatchKeyChord(ctx context.Context, ps *PageState,
 	if kd.Code != "" {
 		upParams["code"] = kd.Code
 	}
-	if err := cl.Call(ctx, ps.SessionID, "Input.dispatchKeyEvent", upParams, nil); err != nil {
-		return err
-	}
+	cmds = append(cmds, cdp.BatchCommand{
+		Method: "Input.dispatchKeyEvent",
+		Params: upParams,
+	})
 	for i := len(mods) - 1; i >= 0; i-- {
 		m := resolveKeyDef(mods[i])
-		_ = cl.Call(ctx, ps.SessionID, "Input.dispatchKeyEvent", map[string]any{
-			"type":                  "keyUp",
-			"key":                   m.Key,
-			"code":                  m.Code,
-			"windowsVirtualKeyCode": m.VK,
-		}, nil)
+		cmds = append(cmds, cdp.BatchCommand{
+			Method: "Input.dispatchKeyEvent",
+			Params: map[string]any{
+				"type":                  "keyUp",
+				"key":                   m.Key,
+				"code":                  m.Code,
+				"windowsVirtualKeyCode": m.VK,
+			},
+			IgnoreError: true,
+		})
 	}
-	return nil
+	return cl.CallBatch(ctx, ps.SessionID, cmds)
 }
 
 // TypeText inserts literal text at the currently focused element via CDP Input.insertText.
@@ -828,29 +846,39 @@ func (c *BrowserController) performDrag(ctx context.Context, ps *PageState, id s
 	cl := c.client
 	c.mu.Unlock()
 
-	if err := cl.Call(ctx, ps.SessionID, "Input.dispatchMouseEvent", map[string]any{
-		"type": "mouseMoved", "x": srcPt.X, "y": srcPt.Y,
-	}, nil); err != nil {
-		return err
-	}
-	if err := cl.Call(ctx, ps.SessionID, "Input.dispatchMouseEvent", map[string]any{
-		"type": "mousePressed", "x": srcPt.X, "y": srcPt.Y, "button": "left", "clickCount": 1,
-	}, nil); err != nil {
-		return err
-	}
+	cmds := make([]cdp.BatchCommand, 0, 3+steps)
+	cmds = append(cmds,
+		cdp.BatchCommand{
+			Method: "Input.dispatchMouseEvent",
+			Params: map[string]any{
+				"type": "mouseMoved", "x": srcPt.X, "y": srcPt.Y,
+			},
+		},
+		cdp.BatchCommand{
+			Method: "Input.dispatchMouseEvent",
+			Params: map[string]any{
+				"type": "mousePressed", "x": srcPt.X, "y": srcPt.Y, "button": "left", "clickCount": 1,
+			},
+		},
+	)
 	for i := 1; i <= steps; i++ {
 		t := float64(i) / float64(steps)
 		cx := srcPt.X + (endX-srcPt.X)*t
 		cy := srcPt.Y + (endY-srcPt.Y)*t
-		if err := cl.Call(ctx, ps.SessionID, "Input.dispatchMouseEvent", map[string]any{
-			"type": "mouseMoved", "x": math.Round(cx*100) / 100, "y": math.Round(cy*100) / 100, "button": "left", "buttons": 1,
-		}, nil); err != nil {
-			return err
-		}
+		cmds = append(cmds, cdp.BatchCommand{
+			Method: "Input.dispatchMouseEvent",
+			Params: map[string]any{
+				"type": "mouseMoved", "x": math.Round(cx*100) / 100, "y": math.Round(cy*100) / 100, "button": "left", "buttons": 1,
+			},
+		})
 	}
-	return cl.Call(ctx, ps.SessionID, "Input.dispatchMouseEvent", map[string]any{
-		"type": "mouseReleased", "x": endX, "y": endY, "button": "left", "clickCount": 1,
-	}, nil)
+	cmds = append(cmds, cdp.BatchCommand{
+		Method: "Input.dispatchMouseEvent",
+		Params: map[string]any{
+			"type": "mouseReleased", "x": endX, "y": endY, "button": "left", "clickCount": 1,
+		},
+	})
+	return cl.CallBatch(ctx, ps.SessionID, cmds)
 }
 
 // WaitFor waits for DOM text/url/selector conditions and/or network_idle.
