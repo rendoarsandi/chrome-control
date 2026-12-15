@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
@@ -233,6 +234,19 @@ func (m *mockCDP) handleCDP(conn *websocket.Conn, sessionID, method string, para
 		tid, _ := params["targetId"].(string)
 		m.attachedTargets = append(m.attachedTargets, tid)
 		return map[string]any{"sessionId": "S_" + tid}, true
+
+	case "Target.createTarget":
+		u, _ := params["url"].(string)
+		if u == "" {
+			u = "about:blank"
+		}
+		tid := fmt.Sprintf("T_NEW_%d", len(m.targets)+1)
+		info := map[string]any{"targetId": tid, "type": "page", "title": "New Tab", "url": u}
+		m.targets = append(m.targets, info)
+		if m.discoverTargets {
+			emitSync("", "Target.targetCreated", map[string]any{"targetInfo": info})
+		}
+		return map[string]any{"targetId": tid}, true
 
 	case "Page.getFrameTree":
 		ft := map[string]any{
@@ -1438,6 +1452,174 @@ func TestCompactDefaultsAndActionTextElision(t *testing.T) {
 	if _, hasEls := execSnap["elements"]; hasEls {
 		t.Fatalf("expected no elements array in compact browser_exec final snapshot")
 	}
+}
+
+func TestExecCompactSnapshotCacheReuse(t *testing.T) {
+	t.Run("default_compact_mode_reuses_snapshots", func(t *testing.T) {
+		mock := newMockCDP(t)
+		cfg, err := config.ReadConfig(func(k string) (string, bool) {
+			switch k {
+			case "CHROME_CDP_URL":
+				return mock.server.URL, true
+			case "CHROME_AUTO_ADB":
+				return "0", true
+			}
+			return "", false
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.SnapshotFormat != "compact" {
+			t.Fatalf("expected default SnapshotFormat=compact, got %q", cfg.SnapshotFormat)
+		}
+		app := NewApp(cfg, Options{})
+		defer app.Close()
+
+		ctx := context.Background()
+		call := func(name string, args map[string]any) map[string]any {
+			t.Helper()
+			res, ok := app.MCP.CallTool(ctx, name, args)
+			if !ok || res.StructuredContent == nil {
+				t.Fatalf("%s returned ok=%v structured=%v", name, ok, res.StructuredContent)
+			}
+			return res.StructuredContent
+		}
+
+		tabsRes := call("browser_tabs", nil)
+		tabs, _ := tabsRes["tabs"].([]browser.TabSummary)
+		if len(tabs) == 0 {
+			t.Fatalf("expected tabs, got %#v", tabsRes)
+		}
+		tabID := tabs[0].TabID
+
+		assertReused := func(label string, execRes map[string]any, snapRef map[string]any) {
+			t.Helper()
+			if execRes["ok"] != true {
+				t.Fatalf("%s: browser_exec failed: %#v", label, execRes)
+			}
+			stats, _ := execRes["stats"].(map[string]any)
+			if stats["reused_snapshot"] != true {
+				t.Fatalf("%s: expected reused_snapshot=true, got %#v", label, stats)
+			}
+			if stats["snapshots"] != 1 {
+				t.Fatalf("%s: expected snapshots=1, got %#v", label, stats)
+			}
+			finalSnap, _ := execRes["snapshot"].(map[string]any)
+			if finalSnap == nil || finalSnap["format"] != "compact" || finalSnap["elements_text"] == nil {
+				t.Fatalf("%s: expected compact final snapshot, got %#v", label, finalSnap)
+			}
+			if _, hasEls := finalSnap["elements"]; hasEls {
+				t.Fatalf("%s: expected no elements array in compact final snapshot", label)
+			}
+			if snapRef != nil {
+				if snapRef["refs_current"] != true {
+					t.Fatalf("%s: expected refs_current=true, got %#v", label, snapRef)
+				}
+				if snapRef["snapshot_id"] != finalSnap["snapshot_id"] {
+					t.Fatalf("%s: expected ref snapshot_id %v == final %v", label, snapRef["snapshot_id"], finalSnap["snapshot_id"])
+				}
+			}
+		}
+
+		// 1. select_tab inside browser_exec
+		selExec := call("browser_exec", map[string]any{
+			"code": fmt.Sprintf(`select_tab(%q)`, tabID),
+		})
+		selResult, _ := selExec["result"].(map[string]any)
+		selSnapRef, _ := selResult["snapshot"].(map[string]any)
+		assertReused("select_tab", selExec, selSnapRef)
+
+		// 2. new_tab inside browser_exec
+		newTabExec := call("browser_exec", map[string]any{
+			"code": `new_tab("https://example.com/")`,
+		})
+		newTabResult, _ := newTabExec["result"].(map[string]any)
+		newTabSnapRef, _ := newTabResult["snapshot"].(map[string]any)
+		assertReused("new_tab", newTabExec, newTabSnapRef)
+
+		// 3. browser_snapshot inside browser_exec
+		snapExec := call("browser_exec", map[string]any{
+			"code": `browser_snapshot({})`,
+		})
+		snapRef, _ := snapExec["result"].(map[string]any)
+		assertReused("browser_snapshot", snapExec, snapRef)
+
+		// 4. page_info({format: "compact"}) inside browser_exec
+		piExec := call("browser_exec", map[string]any{
+			"code": `page_info({format: "compact"})`,
+		})
+		piRef, _ := piExec["result"].(map[string]any)
+		assertReused("page_info_compact", piExec, piRef)
+
+		// 5. auto-observed action inside browser_exec (hover using a fresh ref)
+		jsonSnap := call("browser_snapshot", map[string]any{"format": "json"})
+		els, _ := jsonSnap["elements"].([]map[string]any)
+		if len(els) < 2 {
+			t.Fatalf("expected elements from browser_snapshot, got %#v", jsonSnap)
+		}
+		ref, _ := els[1]["ref"].(string)
+		actExec := call("browser_exec", map[string]any{
+			"observation": "auto",
+			"code":        fmt.Sprintf(`hover(%q)`, ref),
+		})
+		actResult, _ := actExec["result"].(map[string]any)
+		actSnapRef, _ := actResult["snapshot"].(map[string]any)
+		assertReused("auto_observed_hover", actExec, actSnapRef)
+	})
+
+	t.Run("json_mode_expands_compact_page_info", func(t *testing.T) {
+		mock := newMockCDP(t)
+		cfg, err := config.ReadConfig(func(k string) (string, bool) {
+			switch k {
+			case "CHROME_CDP_URL":
+				return mock.server.URL, true
+			case "CHROME_AUTO_ADB":
+				return "0", true
+			case "CHROME_SNAPSHOT_FORMAT":
+				return "json", true
+			}
+			return "", false
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		app := NewApp(cfg, Options{})
+		defer app.Close()
+
+		ctx := context.Background()
+		call := func(name string, args map[string]any) map[string]any {
+			t.Helper()
+			res, ok := app.MCP.CallTool(ctx, name, args)
+			if !ok || res.StructuredContent == nil {
+				t.Fatalf("%s returned ok=%v structured=%v", name, ok, res.StructuredContent)
+			}
+			return res.StructuredContent
+		}
+
+		tabsRes := call("browser_tabs", nil)
+		tabs, _ := tabsRes["tabs"].([]browser.TabSummary)
+		tabID := tabs[0].TabID
+		_ = call("browser_select_tab", map[string]any{"tab_id": tabID})
+
+		execRes := call("browser_exec", map[string]any{
+			"code": `page_info({format: "compact"})`,
+		})
+		if execRes["ok"] != true {
+			t.Fatalf("browser_exec failed: %#v", execRes)
+		}
+		stats, _ := execRes["stats"].(map[string]any)
+		if stats["reused_snapshot"] != true || stats["snapshots"] != 1 {
+			t.Fatalf("expected reused_snapshot=true and snapshots=1, got %#v", stats)
+		}
+		refObj, _ := execRes["result"].(map[string]any)
+		if refObj["refs_current"] != true {
+			t.Fatalf("expected refs_current=true, got %#v", refObj)
+		}
+		finalSnap, _ := execRes["snapshot"].(map[string]any)
+		if finalSnap == nil || finalSnap["format"] == "compact" || finalSnap["elements"] == nil {
+			t.Fatalf("expected full JSON final snapshot in json mode, got %#v", finalSnap)
+		}
+	})
 }
 
 func TestAndroidAppControlToolsAndExecWithoutChrome(t *testing.T) {

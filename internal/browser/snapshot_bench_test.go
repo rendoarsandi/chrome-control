@@ -24,28 +24,30 @@ type concurrentMockCDP struct {
 	server *httptest.Server
 	rtt    time.Duration
 
-	mu              sync.Mutex
-	frameCount      int
-	methodCounts    map[string]int
-	evalByContext   map[int]int
-	frameDelays     map[int]time.Duration // contextId -> extra delay
-	stampOverrides  map[int]string        // contextId -> override stamp
-	destroyedCtx    map[int]bool          // contextId -> execution context destroyed
-	clearedNodes    map[int]int           // contextId -> ClearNodesJS calls
-	mountedAnnot    int
-	unmountedAnnot  int
+	mu               sync.Mutex
+	frameCount       int
+	methodCounts     map[string]int
+	evalByContext    map[int]int
+	frameDelays      map[int]time.Duration // contextId -> extra delay
+	stampOverrides   map[int]string        // contextId -> override stamp
+	destroyedCtx     map[int]bool          // contextId -> execution context destroyed
+	clearedNodes     map[int]int           // contextId -> ClearNodesJS calls
+	mountedAnnot     int
+	unmountedAnnot   int
 	failPrimaryCount int
-	nextCtxID       int
-	frameToCtx      map[string]int
-	ctxToFrameIdx   map[int]int
+	nextCtxID        int
+	frameToCtx       map[string]int
+	ctxToFrameIdx    map[int]int
 
-	inFlight    atomic.Int64
-	maxInFlight atomic.Int64
-	totalCalls  atomic.Int64
+	inFlight        atomic.Int64
+	maxInFlight     atomic.Int64
+	totalCalls      atomic.Int64
+	collectDOMCalls atomic.Int64
+	evalExprBytes   atomic.Int64
 }
 
-func newConcurrentMockCDP(t *testing.T, frameCount int, rtt time.Duration) *concurrentMockCDP {
-	t.Helper()
+func newConcurrentMockCDP(tb testing.TB, frameCount int, rtt time.Duration) *concurrentMockCDP {
+	tb.Helper()
 	m := &concurrentMockCDP{
 		rtt:            rtt,
 		frameCount:     frameCount,
@@ -117,7 +119,7 @@ func newConcurrentMockCDP(t *testing.T, frameCount int, rtt time.Duration) *conc
 	})
 
 	m.server = httptest.NewServer(mux)
-	t.Cleanup(m.server.Close)
+	tb.Cleanup(m.server.Close)
 	return m
 }
 
@@ -128,6 +130,8 @@ func (m *concurrentMockCDP) resetMetrics() {
 	m.mu.Unlock()
 	m.maxInFlight.Store(0)
 	m.totalCalls.Store(0)
+	m.collectDOMCalls.Store(0)
+	m.evalExprBytes.Store(0)
 }
 
 func (m *concurrentMockCDP) count(method string) int {
@@ -216,6 +220,7 @@ func (m *concurrentMockCDP) handle(id int64, sessionID, method string, params ma
 		}
 	case "Runtime.evaluate":
 		expr, _ := params["expression"].(string)
+		m.evalExprBytes.Add(int64(len(expr)))
 		cid := 0
 		if f, ok := params["contextId"].(float64); ok {
 			cid = int(f)
@@ -273,6 +278,7 @@ func (m *concurrentMockCDP) handle(id int64, sessionID, method string, params ma
 			return resp
 		}
 		if strings.Contains(expr, "chrome-control.observation") {
+			m.collectDOMCalls.Add(1)
 			data := map[string]any{
 				"stamp":              fmt.Sprintf("stamp_%d", fidx),
 				"title":              "MultiFrame",
@@ -307,28 +313,32 @@ func (m *concurrentMockCDP) handle(id int64, sessionID, method string, params ma
 	return resp
 }
 
-func newBenchController(t *testing.T, mock *concurrentMockCDP) (*browser.BrowserController, string) {
-	t.Helper()
+func newBenchController(tb testing.TB, mock *concurrentMockCDP) (*browser.BrowserController, string) {
+	return newBenchControllerWithFormat(tb, mock, "json")
+}
+
+func newBenchControllerWithFormat(tb testing.TB, mock *concurrentMockCDP, snapshotFormat string) (*browser.BrowserController, string) {
+	tb.Helper()
 	cfg := config.Config{
 		Endpoint:       mock.server.URL,
 		ActionTimeout:  5000,
 		RequestTimeout: 10000,
-		SnapshotFormat: "json",
+		SnapshotFormat: snapshotFormat,
 	}
 	ctrl := browser.NewController(cfg, browser.Options{})
-	t.Cleanup(func() { ctrl.Disconnect() })
+	tb.Cleanup(func() { ctrl.Disconnect() })
 
 	ctx := context.Background()
 	if _, err := ctrl.Connect(ctx); err != nil {
-		t.Fatalf("connect failed: %v", err)
+		tb.Fatalf("connect failed: %v", err)
 	}
 	tabs, err := ctrl.Tabs(ctx)
 	if err != nil || len(tabs) == 0 {
-		t.Fatalf("tabs failed: %v %#v", err, tabs)
+		tb.Fatalf("tabs failed: %v %#v", err, tabs)
 	}
 	tabID := tabs[0].TabID
 	if _, err := ctrl.SelectTab(ctx, tabID); err != nil {
-		t.Fatalf("select tab failed: %v", err)
+		tb.Fatalf("select tab failed: %v", err)
 	}
 	return ctrl, tabID
 }
@@ -779,4 +789,220 @@ func TestActionWithObservationEliminatesRedundantGetTargets(t *testing.T) {
 	if elapsed >= 700*time.Millisecond {
 		t.Fatalf("expected 10-frame click+Observe < 700ms (vs 1097.6ms baseline), got %v", elapsed)
 	}
+}
+
+func BenchmarkCompactSnapshotCacheReuse(b *testing.B) {
+	for _, frames := range []int{1, 4, 16} {
+		b.Run(fmt.Sprintf("frames=%d", frames), func(b *testing.B) {
+			mock := newConcurrentMockCDP(b, frames, 0)
+			ctrl, tabID := newBenchControllerWithFormat(b, mock, "compact")
+			ctx := context.Background()
+			ps, id, err := ctrl.Page(ctx, tabID, false)
+			if err != nil {
+				b.Fatalf("Page failed: %v", err)
+			}
+			// Warm isolated worlds.
+			if _, err := ctrl.SnapshotForPage(ctx, ps, id, browser.SnapshotOptions{TabID: id}); err != nil {
+				b.Fatalf("warmup snapshot failed: %v", err)
+			}
+
+			mock.resetMetrics()
+			var hits, misses int64
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if _, err := ctrl.SnapshotForPage(ctx, ps, id, browser.SnapshotOptions{TabID: id}); err != nil {
+					b.Fatalf("SnapshotForPage failed: %v", err)
+				}
+				cached, err := ctrl.CurrentSnapshotForPage(ctx, ps, id)
+				if err != nil {
+					b.Fatalf("CurrentSnapshotForPage failed: %v", err)
+				}
+				if cached != nil {
+					hits++
+				} else {
+					misses++
+					if _, err := ctrl.SnapshotForPage(ctx, ps, id, browser.SnapshotOptions{TabID: id}); err != nil {
+						b.Fatalf("fallback SnapshotForPage failed: %v", err)
+					}
+				}
+			}
+			b.StopTimer()
+			b.ReportMetric(float64(mock.collectDOMCalls.Load())/float64(b.N), "collectDOM/op")
+			b.ReportMetric(float64(mock.evalExprBytes.Load())/float64(b.N), "evalBytes/op")
+			b.ReportMetric(float64(hits)/float64(b.N), "hits/op")
+			b.ReportMetric(float64(misses)/float64(b.N), "misses/op")
+		})
+	}
+}
+
+func TestCurrentSnapshotForPageFormatNormalizationAndMisses(t *testing.T) {
+	t.Run("compact_default_hits_compact_and_json", func(t *testing.T) {
+		mock := newConcurrentMockCDP(t, 3, 0)
+		ctrl, tabID := newBenchControllerWithFormat(t, mock, "compact")
+		ctx := context.Background()
+		ps, id, err := ctrl.Page(ctx, tabID, false)
+		if err != nil {
+			t.Fatalf("Page failed: %v", err)
+		}
+
+		compactSnap, err := ctrl.SnapshotForPage(ctx, ps, id, browser.SnapshotOptions{TabID: id})
+		if err != nil {
+			t.Fatalf("compact snapshot failed: %v", err)
+		}
+		if compactSnap["format"] != "compact" {
+			t.Fatalf("expected compact snapshot, got %#v", compactSnap)
+		}
+		cached, err := ctrl.CurrentSnapshotForPage(ctx, ps, id)
+		if err != nil || cached == nil {
+			t.Fatalf("expected cache hit for compact snapshot, got cached=%v err=%v", cached, err)
+		}
+		if cached["snapshot_id"] != compactSnap["snapshot_id"] || cached["format"] != "compact" || cached["elements_text"] == nil {
+			t.Fatalf("unexpected cached compact snapshot: %#v", cached)
+		}
+		if _, hasEls := cached["elements"]; hasEls {
+			t.Fatalf("expected no elements array in compact cache hit")
+		}
+
+		jsonSnap, err := ctrl.SnapshotForPage(ctx, ps, id, browser.SnapshotOptions{TabID: id, Format: "json"})
+		if err != nil {
+			t.Fatalf("json snapshot failed: %v", err)
+		}
+		cachedFromJSON, err := ctrl.CurrentSnapshotForPage(ctx, ps, id)
+		if err != nil || cachedFromJSON == nil {
+			t.Fatalf("expected cache hit for json snapshot under compact default, got cached=%v err=%v", cachedFromJSON, err)
+		}
+		if cachedFromJSON["snapshot_id"] != jsonSnap["snapshot_id"] || cachedFromJSON["format"] != "compact" || cachedFromJSON["elements_text"] == nil {
+			t.Fatalf("expected normalized compact cache hit, got %#v", cachedFromJSON)
+		}
+		if _, hasEls := cachedFromJSON["elements"]; hasEls {
+			t.Fatalf("expected no elements array in normalized compact cache hit")
+		}
+	})
+
+	t.Run("empty_config_format_treated_as_compact", func(t *testing.T) {
+		mock := newConcurrentMockCDP(t, 2, 0)
+		ctrl, tabID := newBenchControllerWithFormat(t, mock, "")
+		ctx := context.Background()
+		ps, id, err := ctrl.Page(ctx, tabID, false)
+		if err != nil {
+			t.Fatalf("Page failed: %v", err)
+		}
+
+		snap, err := ctrl.SnapshotForPage(ctx, ps, id, browser.SnapshotOptions{TabID: id})
+		if err != nil {
+			t.Fatalf("default snapshot failed: %v", err)
+		}
+		cached, err := ctrl.CurrentSnapshotForPage(ctx, ps, id)
+		if err != nil || cached == nil {
+			t.Fatalf("expected cache hit with empty SnapshotFormat, got cached=%v err=%v", cached, err)
+		}
+		if cached["snapshot_id"] != snap["snapshot_id"] || cached["format"] != "compact" {
+			t.Fatalf("expected compact cache hit with empty SnapshotFormat, got %#v", cached)
+		}
+
+		jsonSnap, err := ctrl.SnapshotForPage(ctx, ps, id, browser.SnapshotOptions{TabID: id, Format: "json"})
+		if err != nil {
+			t.Fatalf("json snapshot failed: %v", err)
+		}
+		cachedFromJSON, err := ctrl.CurrentSnapshotForPage(ctx, ps, id)
+		if err != nil || cachedFromJSON == nil {
+			t.Fatalf("expected cache hit for json snapshot with empty SnapshotFormat, got cached=%v err=%v", cachedFromJSON, err)
+		}
+		if cachedFromJSON["snapshot_id"] != jsonSnap["snapshot_id"] || cachedFromJSON["format"] != "compact" {
+			t.Fatalf("expected compact-normalized cache hit with empty SnapshotFormat, got %#v", cachedFromJSON)
+		}
+	})
+
+	t.Run("json_default_hits_json_and_expands_compact", func(t *testing.T) {
+		mock := newConcurrentMockCDP(t, 3, 0)
+		ctrl, tabID := newBenchControllerWithFormat(t, mock, "json")
+		ctx := context.Background()
+		ps, id, err := ctrl.Page(ctx, tabID, false)
+		if err != nil {
+			t.Fatalf("Page failed: %v", err)
+		}
+
+		jsonSnap, err := ctrl.SnapshotForPage(ctx, ps, id, browser.SnapshotOptions{TabID: id})
+		if err != nil {
+			t.Fatalf("json snapshot failed: %v", err)
+		}
+		cachedJSON, err := ctrl.CurrentSnapshotForPage(ctx, ps, id)
+		if err != nil || cachedJSON == nil {
+			t.Fatalf("expected cache hit for json snapshot, got cached=%v err=%v", cachedJSON, err)
+		}
+		if cachedJSON["snapshot_id"] != jsonSnap["snapshot_id"] || cachedJSON["elements"] == nil || cachedJSON["format"] == "compact" {
+			t.Fatalf("expected full json cache hit, got %#v", cachedJSON)
+		}
+
+		compactSnap, err := ctrl.SnapshotForPage(ctx, ps, id, browser.SnapshotOptions{TabID: id, Format: "compact"})
+		if err != nil {
+			t.Fatalf("compact snapshot failed: %v", err)
+		}
+		if compactSnap["format"] != "compact" {
+			t.Fatalf("expected compact snapshot, got %#v", compactSnap)
+		}
+		expanded, err := ctrl.CurrentSnapshotForPage(ctx, ps, id)
+		if err != nil || expanded == nil {
+			t.Fatalf("expected cache hit expanding compact snapshot in json mode, got cached=%v err=%v", expanded, err)
+		}
+		if expanded["snapshot_id"] != compactSnap["snapshot_id"] {
+			t.Fatalf("expanded snapshot_id = %v, want %v", expanded["snapshot_id"], compactSnap["snapshot_id"])
+		}
+		if expanded["format"] == "compact" {
+			t.Fatalf("expected expanded json snapshot without format=compact, got %#v", expanded)
+		}
+		els, _ := expanded["elements"].([]map[string]any)
+		if len(els) != 6 {
+			t.Fatalf("expected 6 expanded elements across 3 frames, got %d (%#v)", len(els), expanded["elements"])
+		}
+	})
+
+	t.Run("filtered_snapshots_and_stamp_change_still_miss", func(t *testing.T) {
+		mock := newConcurrentMockCDP(t, 2, 0)
+		ctrl, tabID := newBenchControllerWithFormat(t, mock, "compact")
+		ctx := context.Background()
+		ps, id, err := ctrl.Page(ctx, tabID, false)
+		if err != nil {
+			t.Fatalf("Page failed: %v", err)
+		}
+
+		filteredCases := []struct {
+			name string
+			opts browser.SnapshotOptions
+		}{
+			{name: "viewport_only", opts: browser.SnapshotOptions{TabID: id, ViewportOnly: true}},
+			{name: "scope", opts: browser.SnapshotOptions{TabID: id, Scope: "main"}},
+			{name: "filter", opts: browser.SnapshotOptions{TabID: id, Filter: "interactive"}},
+			{name: "roles", opts: browser.SnapshotOptions{TabID: id, Roles: []string{"button"}}},
+			{name: "include_bbox", opts: browser.SnapshotOptions{TabID: id, IncludeBBox: true}},
+			{name: "frame_id", opts: browser.SnapshotOptions{TabID: id, FrameID: "frame_0"}},
+		}
+		for _, tc := range filteredCases {
+			if _, err := ctrl.SnapshotForPage(ctx, ps, id, tc.opts); err != nil {
+				t.Fatalf("%s snapshot failed: %v", tc.name, err)
+			}
+			cached, err := ctrl.CurrentSnapshotForPage(ctx, ps, id)
+			if err != nil {
+				t.Fatalf("%s CurrentSnapshotForPage error: %v", tc.name, err)
+			}
+			if cached != nil {
+				t.Fatalf("%s expected cache miss for filtered snapshot, got %#v", tc.name, cached)
+			}
+		}
+
+		// Unfiltered compact snapshot should hit, then miss after DOM stamp changes.
+		if _, err := ctrl.SnapshotForPage(ctx, ps, id, browser.SnapshotOptions{TabID: id}); err != nil {
+			t.Fatalf("unfiltered snapshot failed: %v", err)
+		}
+		if cached, err := ctrl.CurrentSnapshotForPage(ctx, ps, id); err != nil || cached == nil {
+			t.Fatalf("expected cache hit before stamp change, got cached=%v err=%v", cached, err)
+		}
+		mock.mu.Lock()
+		f0Ctx := mock.frameToCtx["F_0"]
+		mock.stampOverrides[f0Ctx] = "changed_stamp"
+		mock.mu.Unlock()
+		if cached, err := ctrl.CurrentSnapshotForPage(ctx, ps, id); err != nil || cached != nil {
+			t.Fatalf("expected cache miss after stamp change, got cached=%v err=%v", cached, err)
+		}
+	})
 }

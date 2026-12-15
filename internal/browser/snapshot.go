@@ -245,7 +245,6 @@ func (c *BrowserController) snapshotPage(ctx context.Context, ps *PageState, id 
 		"filter":        filterVal,
 		"roles":         rolesVal,
 		"include_bbox":  opts.IncludeBBox,
-		"format":        opts.Format,
 		"frame_id":      frameIDVal,
 	})
 	filterKey := string(filterKeyBytes)
@@ -644,11 +643,22 @@ func (c *BrowserController) CurrentSnapshotForPage(ctx context.Context, ps *Page
 
 	c.mu.Lock()
 	stillSame := c.lastSnapshot != nil && c.lastSnapshot["snapshot_id"] == cached["snapshot_id"]
+	wantFormat := c.Config.SnapshotFormat
+	fullRecord := c.lastSnapshotByTab[id]
 	c.mu.Unlock()
-	if stillSame {
+	if !stillSame {
+		return nil, nil
+	}
+	if wantFormat == "json" {
+		if cached["format"] == "compact" {
+			if fullRecord != nil && fullRecord["snapshot_id"] == cached["snapshot_id"] {
+				return fullRecord, nil
+			}
+			return nil, nil
+		}
 		return cached, nil
 	}
-	return nil, nil
+	return dom.CompactSnapshot(cached), nil
 }
 
 // Summary returns lightweight page metadata without collecting DOM elements or issuing refs.
