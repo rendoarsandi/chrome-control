@@ -133,6 +133,78 @@ func BenchmarkControllerWaitPackageOnlyPoll5(b *testing.B) {
 	b.ReportMetric(float64(totalDumps.Load())/float64(b.N), "ui-dumps/op")
 }
 
+func newTextWaitBenchController(b *testing.B, pollMatchOn int32, adbCalls, dumpCalls, dumpsysCalls *atomic.Int64) *Controller {
+	b.Helper()
+	var uiPolls atomic.Int32
+	const loadingXML = `<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><hierarchy rotation="0"><node index="0" text="Loading" resource-id="com.example.chat:id/loading" class="android.widget.TextView" package="com.example.chat" bounds="[0,0][540,120]" /></hierarchy>`
+
+	runner := func(ctx context.Context, _ string, args []string) (string, string, error) {
+		if adbCalls != nil {
+			adbCalls.Add(1)
+		}
+		joined := strings.Join(args, " ")
+		switch {
+		case strings.Contains(joined, "uiautomator dump /dev/tty"):
+			if dumpCalls != nil {
+				dumpCalls.Add(1)
+			}
+			if err := sleepCtx(ctx, benchUIDumpRTT); err != nil {
+				return "", "", err
+			}
+			if pollMatchOn > 0 && uiPolls.Add(1) < pollMatchOn {
+				return loadingXML, "", nil
+			}
+			return sampleHierarchyXML, "", nil
+		case strings.Contains(joined, "wm size"):
+			if err := sleepCtx(ctx, benchStandardADBRTT); err != nil {
+				return "", "", err
+			}
+			return "Physical size: 1080x2400\n", "", nil
+		case strings.Contains(joined, "dumpsys window displays"):
+			if dumpsysCalls != nil {
+				dumpsysCalls.Add(1)
+			}
+			if err := sleepCtx(ctx, benchStandardADBRTT); err != nil {
+				return "", "", err
+			}
+			return "mCurrentFocus=Window{abc u0 com.example.chat/.MainActivity}\n", "", nil
+		default:
+			if err := sleepCtx(ctx, benchStandardADBRTT); err != nil {
+				return "", "", err
+			}
+			return "", "", nil
+		}
+	}
+
+	cfg, _ := config.ReadConfig(func(string) (string, bool) { return "", false })
+	ctrl := NewController(cfg, Options{ADBRunner: runner})
+	ctrl.mu.Lock()
+	ctrl.serial = "SERIAL123"
+	ctrl.mu.Unlock()
+	return ctrl
+}
+
+func BenchmarkControllerWaitTextPoll5(b *testing.B) {
+	ctx := context.Background()
+	var totalCalls, totalDumps, totalDumpsys atomic.Int64
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		ctrl := newTextWaitBenchController(b, 5, &totalCalls, &totalDumps, &totalDumpsys)
+		res, err := ctrl.Wait(ctx, WaitOptions{
+			Text:      "Send",
+			TimeoutMS: 8000,
+		})
+		if err != nil || res["matched"] != true {
+			b.Fatalf("Wait failed: err=%v res=%+v", err, res)
+		}
+	}
+	b.StopTimer()
+	b.ReportMetric(float64(totalCalls.Load())/float64(b.N), "adb-calls/op")
+	b.ReportMetric(float64(totalDumps.Load())/float64(b.N), "ui-dumps/op")
+	b.ReportMetric(float64(totalDumpsys.Load())/float64(b.N), "dumpsys-calls/op")
+}
+
 func BenchmarkControllerType10LinesTabbed(b *testing.B) {
 	ctx := context.Background()
 	lines := make([]string, 10)

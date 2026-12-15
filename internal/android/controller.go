@@ -353,6 +353,11 @@ func (c *Controller) snapshotDetailed(ctx context.Context, opts SnapshotOptions)
 		return nil, nil, "", errs.New("UI_PARSE_FAILED", err.Error(), "Retry app_snapshot or use app_screenshot for visual inspection.", nil)
 	}
 
+	snap, elems, snapID := c.finalizeSnapshot(serial, opts, elements, fgPkg, fgAct, rootPkg, rotation, truncated, w, h)
+	return snap, elems, snapID, nil
+}
+
+func (c *Controller) finalizeSnapshot(serial string, opts SnapshotOptions, elements []Element, fgPkg, fgAct, rootPkg string, rotation int, truncated bool, w, h int) (map[string]any, []Element, string) {
 	if fgPkg == "" {
 		fgPkg = rootPkg
 	}
@@ -412,7 +417,7 @@ func (c *Controller) snapshotDetailed(ctx context.Context, opts SnapshotOptions)
 	} else {
 		snap["elements"] = elements
 	}
-	return snap, elements, snapID, nil
+	return snap, elements, snapID
 }
 
 // ScreenshotOptions configures Controller.Screenshot.
@@ -687,8 +692,10 @@ func (c *Controller) Wait(ctx context.Context, opts WaitOptions) (map[string]any
 	deadline := time.Now().Add(time.Duration(timeoutMS) * time.Millisecond)
 	started := time.Now()
 	var lastSnap map[string]any
+	var lastProbe *uiProbe
 
 	packageOnly := opts.Text == "" && opts.TextAbsent == "" && opts.ResourceID == ""
+	needPkg := opts.Package != "" || opts.PackageAbsent != ""
 	var serial string
 
 	for {
@@ -737,21 +744,40 @@ func (c *Controller) Wait(ctx context.Context, opts WaitOptions) (map[string]any
 				}
 			}
 		} else {
-			snap, err := c.Snapshot(ctx, SnapshotOptions{})
-			if err == nil {
-				lastSnap = snap
-				if c.matchesWait(opts, snap) {
-					return map[string]any{
-						"matched":    true,
-						"elapsed_ms": time.Since(started).Milliseconds(),
-						"snapshot":   snap,
-					}, nil
+			if serial == "" {
+				if s, err := c.ensureSerial(ctx, false); err == nil {
+					serial = s
+				}
+			}
+			if serial != "" {
+				probe, err := c.probeUIForWait(ctx, serial, needPkg)
+				if err == nil {
+					probeCopy := probe
+					lastProbe = &probeCopy
+					pkg := probe.fgPkg
+					if pkg == "" {
+						pkg = probe.rootPkg
+					}
+					if matchesWaitState(opts, pkg, probe.elements) {
+						snap, cap, hasShot := c.finalizeWaitProbe(ctx, serial, probe, opts.IncludeScreenshot, opts.AnnotateScreenshot)
+						res := map[string]any{
+							"matched":    true,
+							"elapsed_ms": time.Since(started).Milliseconds(),
+							"snapshot":   snap,
+						}
+						if hasShot {
+							attachObservedScreenshot(res, cap)
+						}
+						return res, nil
+					}
 				}
 			}
 		}
 		if time.Now().After(deadline) {
 			if lastSnap == nil && ctx.Err() == nil {
-				if snap, err := c.Snapshot(ctx, SnapshotOptions{}); err == nil {
+				if lastProbe != nil && serial != "" {
+					lastSnap, _, _ = c.finalizeWaitProbe(ctx, serial, *lastProbe, false, false)
+				} else if snap, err := c.Snapshot(ctx, SnapshotOptions{}); err == nil {
 					lastSnap = snap
 				}
 			}
@@ -767,6 +793,105 @@ func (c *Controller) Wait(ctx context.Context, opts WaitOptions) (map[string]any
 	}
 }
 
+type uiProbe struct {
+	elements  []Element
+	rootPkg   string
+	fgPkg     string
+	fgAct     string
+	hasFG     bool
+	rotation  int
+	truncated bool
+}
+
+func (c *Controller) probeUIForWait(ctx context.Context, serial string, needFG bool) (uiProbe, error) {
+	var (
+		rawXML       string
+		dumpErr      error
+		fgPkg, fgAct string
+	)
+	if needFG {
+		probeCtx, cancelProbes := context.WithCancel(ctx)
+		defer cancelProbes()
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			rawXML, dumpErr = c.dumpUIXML(probeCtx, serial)
+			if dumpErr != nil {
+				cancelProbes()
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			fgPkg, fgAct = c.currentForeground(probeCtx, serial)
+		}()
+		wg.Wait()
+	} else {
+		rawXML, dumpErr = c.dumpUIXML(ctx, serial)
+	}
+	if dumpErr != nil {
+		return uiProbe{}, dumpErr
+	}
+	elements, rootPkg, rotation, truncated, err := ParseHierarchy(rawXML, ParseOptions{})
+	if err != nil {
+		return uiProbe{}, err
+	}
+	return uiProbe{
+		elements:  elements,
+		rootPkg:   rootPkg,
+		fgPkg:     fgPkg,
+		fgAct:     fgAct,
+		hasFG:     needFG,
+		rotation:  rotation,
+		truncated: truncated,
+	}, nil
+}
+
+func (c *Controller) finalizeWaitProbe(ctx context.Context, serial string, probe uiProbe, includeScreenshot, annotateScreenshot bool) (map[string]any, ScreenshotCapture, bool) {
+	var (
+		w, h     int
+		fgPkg    = probe.fgPkg
+		fgAct    = probe.fgAct
+		pngBytes []byte
+		capErr   error
+		wg       sync.WaitGroup
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		w, h = c.ensureScreenSize(ctx, serial)
+	}()
+	if !probe.hasFG {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			fgPkg, fgAct = c.currentForeground(ctx, serial)
+		}()
+	}
+	if includeScreenshot {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			pngBytes, capErr = c.captureScreenPNG(ctx, serial)
+		}()
+	}
+	wg.Wait()
+
+	snap, elems, snapID := c.finalizeSnapshot(serial, SnapshotOptions{}, probe.elements, fgPkg, fgAct, probe.rootPkg, probe.rotation, probe.truncated, w, h)
+	if !includeScreenshot {
+		return snap, ScreenshotCapture{}, false
+	}
+	if capErr != nil {
+		return snap, ScreenshotCapture{Err: capErr}, true
+	}
+	b64, meta, procErr := c.finalizeScreenshot(serial, pngBytes, ScreenshotOptions{Annotate: annotateScreenshot}, elems, snapID)
+	if procErr != nil {
+		return snap, ScreenshotCapture{Err: procErr}, true
+	}
+	return snap, ScreenshotCapture{Data: b64, Meta: meta}, true
+}
+
 func matchesPackageWait(opts WaitOptions, pkg string) bool {
 	if opts.Package != "" && !strings.EqualFold(pkg, opts.Package) {
 		return false
@@ -777,15 +902,10 @@ func matchesPackageWait(opts WaitOptions, pkg string) bool {
 	return true
 }
 
-func (c *Controller) matchesWait(opts WaitOptions, snap map[string]any) bool {
-	pkg, _ := snap["package"].(string)
+func matchesWaitState(opts WaitOptions, pkg string, elems []Element) bool {
 	if !matchesPackageWait(opts, pkg) {
 		return false
 	}
-	c.mu.Lock()
-	elems := append([]Element(nil), c.lastElements...)
-	c.mu.Unlock()
-
 	if opts.Text != "" {
 		needle := strings.ToLower(opts.Text)
 		found := false
@@ -821,6 +941,17 @@ func (c *Controller) matchesWait(opts WaitOptions, snap map[string]any) bool {
 		}
 	}
 	return true
+}
+
+func (c *Controller) matchesWait(opts WaitOptions, snap map[string]any) bool {
+	pkg, _ := snap["package"].(string)
+	if !matchesPackageWait(opts, pkg) {
+		return false
+	}
+	c.mu.Lock()
+	elems := append([]Element(nil), c.lastElements...)
+	c.mu.Unlock()
+	return matchesWaitState(opts, pkg, elems)
 }
 
 // ObserveOptions configures post-action waiting, snapshot, and screenshot capture.
