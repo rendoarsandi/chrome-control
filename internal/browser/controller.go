@@ -25,7 +25,7 @@ import (
 	"github.com/rendoarsandi/chrome-control/internal/flow"
 )
 
-const defaultSnapshotKey = `{"filter":null,"format":"json","frame_id":null,"include_bbox":false,"roles":null,"scope":null,"viewport_only":false}`
+const defaultSnapshotKey = `{"filter":null,"frame_id":null,"include_bbox":false,"roles":null,"scope":null,"viewport_only":false}`
 
 // TargetInfo mirrors CDP Target.TargetInfo.
 type TargetInfo struct {
