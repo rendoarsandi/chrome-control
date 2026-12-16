@@ -151,6 +151,7 @@ Set `CHROME_TOOL_MODE=compact` to expose only `browser_status`, `browser_exec`, 
 | `CHROME_REQUEST_TIMEOUT_MS` | `30000` | Tool execution deadline, 10000–60000 ms |
 | `CHROME_TOOL_MODE` | `full` | `compact` exposes three tools while keeping all exec helpers |
 | `CHROME_ALLOW_CONSOLE_MESSAGES` | `0` | Set `1` to allow `browser_console_messages` (and `cdp("Runtime.enable")` / `cdp("Debugger.enable")`); disabled by default to avoid triggering website anti-DevTools scripts |
+| `CHROME_ALLOW_LOCAL_HTTP` | `0` | Set `1` to allow host-side HTTP requests in `browser_flow` and `browser_media` to reach loopback, link-local, or private network addresses; disabled by default to prevent SSRF |
 | `CHROME_HELPER_FILES` | `[]` | JSON array of absolute paths to assistant-authored JS helper files |
 | `CHROME_FLOW_DIR` | unset | Optional absolute directory path to persist saved `browser_flow` JSON files |
 

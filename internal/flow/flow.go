@@ -18,6 +18,7 @@ import (
 
 	"github.com/rendoarsandi/chrome-control/internal/cdp"
 	"github.com/rendoarsandi/chrome-control/internal/errs"
+	"github.com/rendoarsandi/chrome-control/internal/safehttp"
 )
 
 const (
@@ -1168,14 +1169,15 @@ func (s *Store) Remove(name, explicitPath string) (map[string]any, error) {
 
 // RunOptions configures a flow replay execution.
 type RunOptions struct {
-	Name        string
-	Params      map[string]string
-	Fields      []string
-	Limit       int
-	Mode        string // "auto", "http", "page"
-	PageFetcher PageFetcher
-	Timeout     time.Duration
-	Path        string
+	Name           string
+	Params         map[string]string
+	Fields         []string
+	Limit          int
+	Mode           string // "auto", "http", "page"
+	PageFetcher    PageFetcher
+	Timeout        time.Duration
+	Path           string
+	AllowLocalHTTP bool
 }
 
 // Run replays a saved flow via direct HTTP and/or in-page fetch with signature verification.
@@ -1298,10 +1300,15 @@ func (s *Store) Run(ctx context.Context, opts RunOptions) (map[string]any, error
 			}
 			var resp *http.Response
 			if rerr == nil {
-				resp, rerr = (&http.Client{}).Do(req)
+				client := safehttp.NewClient(safehttp.Options{AllowLocal: opts.AllowLocalHTTP})
+				resp, rerr = client.Do(req)
+				client.CloseIdleConnections()
 			}
 			if rerr != nil {
 				cancel()
+				if ce, ok := safehttp.ExtractControlError(rerr); ok {
+					return nil, ce
+				}
 				lastFailure = errs.New("FLOW_HTTP_ERROR", "Flow HTTP request failed: "+rerr.Error(), `Retry with mode: "page" on an open tab for this origin if the endpoint requires browser context.`, nil)
 				if canFallback {
 					continue
