@@ -151,7 +151,9 @@ Set `CHROME_TOOL_MODE=compact` to expose only `browser_status`, `browser_exec`, 
 | `CHROME_REQUEST_TIMEOUT_MS` | `30000` | Tool execution deadline, 10000–60000 ms |
 | `CHROME_TOOL_MODE` | `full` | `compact` exposes three tools while keeping all exec helpers |
 | `CHROME_ALLOW_CONSOLE_MESSAGES` | `0` | Set `1` to allow `browser_console_messages` (and `cdp("Runtime.enable")` / `cdp("Debugger.enable")`); disabled by default to avoid triggering website anti-DevTools scripts |
+| `CHROME_ALLOWED_DIRS` | server-managed export dir | JSON array or `:`-separated list of absolute directories allowed for `browser_upload`, `browser_pdf`, `browser_downloads`, and `browser_media` |
 | `CHROME_HELPER_FILES` | `[]` | JSON array of absolute paths to assistant-authored JS helper files |
+| `CHROME_HELPER_DIR` | unset | Optional absolute directory of allowed JS helper files for `browser_exec` |
 | `CHROME_FLOW_DIR` | unset | Optional absolute directory path to persist saved `browser_flow` JSON files |
 
 ## Keeping Termux alive on Android

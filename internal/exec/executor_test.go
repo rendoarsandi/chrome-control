@@ -51,7 +51,7 @@ func TestExecutorPersistenceHelpersAndTimeout(t *testing.T) {
 	if err := os.WriteFile(hf, []byte(`function greet(name) { return "hi " + name; }`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	sources, err := helpers.LoadHelperFiles([]string{hf})
+	sources, err := helpers.LoadHelperFiles([]string{hf}, helpers.LoadPolicy{AllowedFiles: []string{hf}})
 	if err != nil {
 		t.Fatal(err)
 	}

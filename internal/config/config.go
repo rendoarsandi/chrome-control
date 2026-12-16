@@ -5,24 +5,27 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
 
 // Config holds validated runtime configuration for chrome-control-mcp.
 type Config struct {
-	Endpoint       string
-	AutoADB        bool
-	Serial         string
-	Package        string
-	Socket         string
-	ToolMode       string
+	Endpoint             string
+	AutoADB              bool
+	Serial               string
+	Package              string
+	Socket               string
+	ToolMode             string
 	SnapshotFormat       string
 	AllowConsoleMessages bool
+	AllowedDirs          []string
 	HelperFiles          []string
-	FlowDir        string
-	ActionTimeout  int // milliseconds
-	RequestTimeout int // milliseconds
+	HelperDir            string
+	FlowDir              string
+	ActionTimeout        int // milliseconds
+	RequestTimeout       int // milliseconds
 }
 
 // ReadConfig parses configuration from an environment lookup function (or os.LookupEnv if nil).
@@ -91,6 +94,32 @@ func ReadConfig(lookup func(string) (string, bool)) (Config, error) {
 		allowConsoleMessages = v == "1"
 	}
 
+	var allowedDirs []string
+	if raw, ok := get("CHROME_ALLOWED_DIRS"); ok {
+		trimmed := strings.TrimSpace(raw)
+		if strings.HasPrefix(trimmed, "[") {
+			if err := json.Unmarshal([]byte(trimmed), &allowedDirs); err != nil {
+				return Config{}, fmt.Errorf("CHROME_ALLOWED_DIRS must be a JSON array or path-list of absolute directory paths.")
+			}
+		} else {
+			for _, part := range filepath.SplitList(trimmed) {
+				part = strings.TrimSpace(part)
+				if part != "" {
+					allowedDirs = append(allowedDirs, part)
+				}
+			}
+		}
+		if len(allowedDirs) > 32 {
+			return Config{}, fmt.Errorf("CHROME_ALLOWED_DIRS supports at most 32 directory paths.")
+		}
+		for i, d := range allowedDirs {
+			if !strings.HasPrefix(d, "/") || len(d) > 4096 {
+				return Config{}, fmt.Errorf("CHROME_ALLOWED_DIRS entries must be absolute directory paths.")
+			}
+			allowedDirs[i] = filepath.Clean(d)
+		}
+	}
+
 	var helperFiles []string
 	if raw, ok := get("CHROME_HELPER_FILES"); ok {
 		if err := json.Unmarshal([]byte(raw), &helperFiles); err != nil {
@@ -99,6 +128,20 @@ func ReadConfig(lookup func(string) (string, bool)) (Config, error) {
 		if len(helperFiles) > 5 {
 			return Config{}, fmt.Errorf("CHROME_HELPER_FILES must be a JSON array of at most five paths.")
 		}
+		for i, p := range helperFiles {
+			if !strings.HasPrefix(p, "/") || len(p) > 4096 {
+				return Config{}, fmt.Errorf("CHROME_HELPER_FILES entries must be absolute file paths.")
+			}
+			helperFiles[i] = filepath.Clean(p)
+		}
+	}
+
+	helperDir := ""
+	if v, ok := get("CHROME_HELPER_DIR"); ok {
+		if !strings.HasPrefix(v, "/") || len(v) > 4096 {
+			return Config{}, fmt.Errorf("CHROME_HELPER_DIR must be an absolute directory path.")
+		}
+		helperDir = filepath.Clean(v)
 	}
 
 	flowDir := ""
@@ -106,7 +149,7 @@ func ReadConfig(lookup func(string) (string, bool)) (Config, error) {
 		if !strings.HasPrefix(v, "/") || len(v) > 4096 {
 			return Config{}, fmt.Errorf("CHROME_FLOW_DIR must be an absolute directory path.")
 		}
-		flowDir = v
+		flowDir = filepath.Clean(v)
 	}
 
 	actionTimeout, err := readInt("CHROME_ACTION_TIMEOUT_MS", 8000, 1000, 30000)
@@ -129,17 +172,19 @@ func ReadConfig(lookup func(string) (string, bool)) (Config, error) {
 	serial, _ := get("ANDROID_SERIAL")
 
 	return Config{
-		Endpoint:       endpoint,
-		AutoADB:        autoADB,
-		Serial:         serial,
-		Package:        pkg,
-		Socket:         socket,
+		Endpoint:             endpoint,
+		AutoADB:              autoADB,
+		Serial:               serial,
+		Package:              pkg,
+		Socket:               socket,
 		ToolMode:             toolMode,
 		SnapshotFormat:       snapshotFormat,
 		AllowConsoleMessages: allowConsoleMessages,
+		AllowedDirs:          allowedDirs,
 		HelperFiles:          helperFiles,
-		FlowDir:        flowDir,
-		ActionTimeout:  actionTimeout,
-		RequestTimeout: requestTimeout,
+		HelperDir:            helperDir,
+		FlowDir:              flowDir,
+		ActionTimeout:        actionTimeout,
+		RequestTimeout:       requestTimeout,
 	}, nil
 }

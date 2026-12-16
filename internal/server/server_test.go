@@ -585,6 +585,7 @@ func TestToolDiscoveryFullAndCompact(t *testing.T) {
 
 func TestMCPStdioAndEndToEndTools(t *testing.T) {
 	mock := newMockCDP(t)
+	allowedDir := t.TempDir()
 	cfg, err := config.ReadConfig(func(k string) (string, bool) {
 		switch k {
 		case "CHROME_CDP_URL":
@@ -593,6 +594,8 @@ func TestMCPStdioAndEndToEndTools(t *testing.T) {
 			return "0", true
 		case "CHROME_ALLOW_CONSOLE_MESSAGES":
 			return "1", true
+		case "CHROME_ALLOWED_DIRS":
+			return allowedDir, true
 		}
 		return "", false
 	})
@@ -761,7 +764,7 @@ func TestMCPStdioAndEndToEndTools(t *testing.T) {
 			}
 			time.Sleep(5 * time.Millisecond)
 		}
-		savePath := filepath.Join(t.TempDir(), "saved.txt")
+		savePath := filepath.Join(allowedDir, "saved.txt")
 		saved := call("browser_downloads", map[string]any{"operation": "save", "path": savePath})
 		if saved["saved"] != true {
 			t.Fatalf("download save failed: %#v", saved)
@@ -921,6 +924,7 @@ func TestStableTabIDAndSessionTimeoutAutoRecovery(t *testing.T) {
 func TestSelectorsSingleFrameSnapshotAndEnhancedBatch(t *testing.T) {
 	mock := newMockCDP(t)
 	mock.multiFrame = true
+	allowedDir := t.TempDir()
 	cfg, err := config.ReadConfig(func(k string) (string, bool) {
 		switch k {
 		case "CHROME_CDP_URL":
@@ -929,6 +933,8 @@ func TestSelectorsSingleFrameSnapshotAndEnhancedBatch(t *testing.T) {
 			return "0", true
 		case "CHROME_ALLOW_CONSOLE_MESSAGES":
 			return "1", true
+		case "CHROME_ALLOWED_DIRS":
+			return allowedDir, true
 		}
 		return "", false
 	})
@@ -984,7 +990,7 @@ func TestSelectorsSingleFrameSnapshotAndEnhancedBatch(t *testing.T) {
 	}
 
 	// 2. Chained selector actions without snapshots or STALE_REF.
-	tmpFile := filepath.Join(t.TempDir(), "invoice.pdf")
+	tmpFile := filepath.Join(allowedDir, "invoice.pdf")
 	if err := os.WriteFile(tmpFile, []byte("%PDF-1.4\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -2348,8 +2354,10 @@ func TestAndroidMCPToolsOverlappedScreenshotAndErrors(t *testing.T) {
 
 func TestObservedResultPrefetchedScreenshotAndAnnotations(t *testing.T) {
 	mock := newMockCDP(t)
+	allowedDir := t.TempDir()
 	app := NewApp(config.Config{
 		Endpoint:       mock.server.URL,
+		AllowedDirs:    []string{allowedDir},
 		ActionTimeout:  2000,
 		RequestTimeout: 5000,
 		SnapshotFormat: "compact",
@@ -2431,7 +2439,7 @@ func TestObservedResultPrefetchedScreenshotAndAnnotations(t *testing.T) {
 	}
 
 	// 3. Upload (browser_upload) with non-annotated include_screenshot: exactly 1 Page.captureScreenshot.
-	tmpFile := filepath.Join(t.TempDir(), "sample.txt")
+	tmpFile := filepath.Join(allowedDir, "sample.txt")
 	if err := os.WriteFile(tmpFile, []byte("hello"), 0o600); err != nil {
 		t.Fatalf("write temp file: %v", err)
 	}
@@ -2527,3 +2535,138 @@ func TestObservedResultPrefetchedScreenshotAndAnnotations(t *testing.T) {
 		t.Fatalf("expected snapshot < mount_annotations < capture_screenshot, got timeline %v", timeline)
 	}
 }
+
+func TestFileToolsPathContainment(t *testing.T) {
+	mock := newMockCDP(t)
+	base := t.TempDir()
+	allowedDir := filepath.Join(base, "allowed")
+	flowDir := filepath.Join(base, "flows")
+	outsideDir := filepath.Join(base, "outside")
+	for _, d := range []string{allowedDir, flowDir, outsideDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	victimDelete := filepath.Join(outsideDir, "victim-delete.txt")
+	if err := os.WriteFile(victimDelete, []byte("do-not-delete"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	canaryHelper := filepath.Join(outsideDir, "canary-helper.js")
+	if err := os.WriteFile(canaryHelper, []byte(`var canary_secret_read = "CANARY_SECRET";`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	victimOverwrite := filepath.Join(outsideDir, "victim-overwrite.txt")
+	if err := os.WriteFile(victimOverwrite, []byte("ORIGINAL_CONTENT"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	escapeSymlink := filepath.Join(allowedDir, "escape-link.txt")
+	if err := os.Symlink(victimOverwrite, escapeSymlink); err != nil {
+		t.Fatal(err)
+	}
+	insideUpload := filepath.Join(allowedDir, "upload.txt")
+	if err := os.WriteFile(insideUpload, []byte("allowed-upload"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	app := NewApp(config.Config{
+		Endpoint:       mock.server.URL,
+		AllowedDirs:    []string{allowedDir},
+		FlowDir:        flowDir,
+		ActionTimeout:  2000,
+		RequestTimeout: 5000,
+		SnapshotFormat: "compact",
+	}, Options{})
+	defer app.Close()
+
+	ctx := context.Background()
+	call := func(name string, args map[string]any) map[string]any {
+		t.Helper()
+		res, found := app.MCP.CallTool(ctx, name, args)
+		if !found {
+			t.Fatalf("tool not found: %s", name)
+		}
+		return res.StructuredContent
+	}
+
+	// Select tab T1 so CDP tools have an active page.
+	if sel := call("browser_select_tab", map[string]any{"tab_id": "tab_T1"}); sel["ok"] != true {
+		t.Fatalf("select_tab failed: %#v", sel)
+	}
+
+	// 1. browser_flow delete outside CHROME_FLOW_DIR is blocked and file stays intact.
+	flowDel := call("browser_flow", map[string]any{"operation": "delete", "name": "canary", "path": victimDelete})
+	if flowDel["ok"] != false {
+		t.Fatalf("expected browser_flow delete outside CHROME_FLOW_DIR to fail, got %#v", flowDel)
+	}
+	if _, err := os.Stat(victimDelete); err != nil {
+		t.Fatalf("victim-delete.txt must remain intact: %v", err)
+	}
+
+	// 2. browser_exec helper_files outside CHROME_HELPER_FILES is blocked without reading/executing.
+	execRes := call("browser_exec", map[string]any{
+		"code":             `print(canary_secret_read);`,
+		"helper_files":     []string{canaryHelper},
+		"include_snapshot": false,
+	})
+	if execRes["ok"] != false {
+		t.Fatalf("expected browser_exec with unallowlisted helper_files to fail, got %#v", execRes)
+	}
+	if raw, _ := json.Marshal(execRes); strings.Contains(string(raw), "CANARY_SECRET") {
+		t.Fatalf("canary secret must not leak in exec response: %s", string(raw))
+	}
+
+	// 3. browser_media data: URL to outside path or escaping symlink is blocked; inside path works and refuses overwrite by default.
+	dataURL := "data:text/plain;base64,T1ZFUldSSVRURU5fQ0FOQVJZCg=="
+	for _, p := range []string{victimOverwrite, escapeSymlink} {
+		mRes := call("browser_media", map[string]any{"operation": "download", "url": dataURL, "path": p})
+		if mRes["ok"] != false {
+			t.Fatalf("expected browser_media(%q) to fail, got %#v", p, mRes)
+		}
+	}
+	if got, _ := os.ReadFile(victimOverwrite); string(got) != "ORIGINAL_CONTENT" {
+		t.Fatalf("victim-overwrite.txt was modified: %q", string(got))
+	}
+	insideMedia := filepath.Join(allowedDir, "clip.txt")
+	if mOK := call("browser_media", map[string]any{"operation": "download", "url": dataURL, "path": insideMedia}); mOK["ok"] != true {
+		t.Fatalf("expected browser_media inside allowed dir to succeed, got %#v", mOK)
+	}
+	if mDup := call("browser_media", map[string]any{"operation": "download", "url": dataURL, "path": insideMedia}); mDup["ok"] != false {
+		t.Fatalf("expected browser_media overwrite=false to fail on existing file, got %#v", mDup)
+	}
+	if mOvr := call("browser_media", map[string]any{"operation": "download", "url": dataURL, "path": insideMedia, "overwrite": true}); mOvr["ok"] != true {
+		t.Fatalf("expected browser_media overwrite=true inside allowed dir to succeed, got %#v", mOvr)
+	}
+
+	// 4. browser_pdf outside allowed dir or escaping symlink is blocked; inside path works and refuses overwrite by default.
+	for _, p := range []string{filepath.Join(outsideDir, "out.pdf"), escapeSymlink} {
+		if pRes := call("browser_pdf", map[string]any{"path": p}); pRes["ok"] != false {
+			t.Fatalf("expected browser_pdf(%q) to fail, got %#v", p, pRes)
+		}
+	}
+	insidePDF := filepath.Join(allowedDir, "out.pdf")
+	if pOK := call("browser_pdf", map[string]any{"path": insidePDF}); pOK["ok"] != true {
+		t.Fatalf("expected browser_pdf inside allowed dir to succeed, got %#v", pOK)
+	}
+	if pDup := call("browser_pdf", map[string]any{"path": insidePDF}); pDup["ok"] != false {
+		t.Fatalf("expected browser_pdf overwrite=false to fail on existing file, got %#v", pDup)
+	}
+
+	// 5. browser_upload outside allowed dir or escaping symlink is blocked; inside path succeeds.
+	for _, p := range []string{victimOverwrite, escapeSymlink} {
+		if uRes := call("browser_upload", map[string]any{"selector": `input[type="file"]`, "paths": []string{p}, "snapshot": false}); uRes["ok"] != false {
+			t.Fatalf("expected browser_upload(%q) to fail, got %#v", p, uRes)
+		}
+	}
+	if uOK := call("browser_upload", map[string]any{"selector": `input[type="file"]`, "paths": []string{insideUpload}, "snapshot": false}); uOK["ok"] != true {
+		t.Fatalf("expected browser_upload inside allowed dir to succeed, got %#v", uOK)
+	}
+
+	// 6. browser_downloads save outside allowed dir or escaping symlink is blocked.
+	for _, p := range []string{victimOverwrite, escapeSymlink} {
+		if dRes := call("browser_downloads", map[string]any{"operation": "save", "path": p}); dRes["ok"] != false {
+			t.Fatalf("expected browser_downloads save(%q) to fail, got %#v", p, dRes)
+		}
+	}
+}
+

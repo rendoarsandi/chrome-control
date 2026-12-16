@@ -29,8 +29,10 @@ Configuration:
   CHROME_REQUEST_TIMEOUT_MS  Default: 30000
   CHROME_TOOL_MODE               full (default) or compact for three MCP tools
   CHROME_ALLOW_CONSOLE_MESSAGES  0 (default, anti-DevTools safe) or 1 to allow browser_console_messages (Runtime.enable)
+  CHROME_ALLOWED_DIRS            JSON array or colon-separated absolute directories allowed for upload/PDF/download/media I/O
   CHROME_HELPER_FILES            JSON array of absolute JS helper file paths
-  CHROME_FLOW_DIR            Optional absolute directory to persist browser_flow JSON files
+  CHROME_HELPER_DIR              Optional absolute directory of allowed JS helper files for browser_exec
+  CHROME_FLOW_DIR                Optional absolute directory to persist browser_flow JSON files
 
 See README.md for Termux setup and Codex/Claude Code/client configuration.`
 
