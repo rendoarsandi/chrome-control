@@ -161,12 +161,6 @@ type FetchOptions struct {
 	AllowLocalHTTP bool
 }
 
-// FetchMediaHTTP downloads an HTTP/HTTPS media resource with strict byte bounds
-// and SSRF protection (private and local network targets are blocked).
-func FetchMediaHTTP(ctx context.Context, mediaURL, pageURL string, timeout time.Duration, maxBytes int) ([]byte, string, error) {
-	return FetchMediaHTTPWithOptions(ctx, mediaURL, pageURL, timeout, maxBytes, FetchOptions{})
-}
-
 // FetchMediaHTTPWithOptions downloads an HTTP/HTTPS media resource with strict byte bounds
 // and configurable SSRF policy.
 func FetchMediaHTTPWithOptions(ctx context.Context, mediaURL, pageURL string, timeout time.Duration, maxBytes int, opts FetchOptions) ([]byte, string, error) {

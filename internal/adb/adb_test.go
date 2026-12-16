@@ -27,7 +27,12 @@ func TestForwardChromeMultipleDevicesRejected(t *testing.T) {
 		}
 		return "", "", nil
 	}
-	_, err := ForwardChrome(context.Background(), cfg, runner, false)
+	_, err := ForwardChromeWithOptions(context.Background(), cfg, ResolveOptions{
+		ConfiguredSerial: cfg.Serial,
+		AllowedHosts:     cfg.AllowedADBHosts,
+		AutoADB:          cfg.AutoADB,
+		Reconnect:        false,
+	}, runner)
 	var ce *errs.ControlError
 	if !errors.As(err, &ce) || ce.Code != "ADB_DEVICE_REQUIRED" {
 		t.Fatalf("expected ADB_DEVICE_REQUIRED, got %v", err)
@@ -45,7 +50,12 @@ func TestForwardChromeZeroDevicesMDNS(t *testing.T) {
 		}
 		return "", "", nil
 	}
-	_, err := ForwardChrome(context.Background(), cfg, runner, false)
+	_, err := ForwardChromeWithOptions(context.Background(), cfg, ResolveOptions{
+		ConfiguredSerial: cfg.Serial,
+		AllowedHosts:     cfg.AllowedADBHosts,
+		AutoADB:          cfg.AutoADB,
+		Reconnect:        false,
+	}, runner)
 	var ce *errs.ControlError
 	if !errors.As(err, &ce) || ce.Code != "ADB_DEVICE_REQUIRED" {
 		t.Fatalf("expected ADB_DEVICE_REQUIRED, got %v", err)
@@ -74,7 +84,12 @@ func TestForwardChromeWirelessReconnect(t *testing.T) {
 		}
 		return "connected", "", nil
 	}
-	res, err := ForwardChrome(context.Background(), cfg, runner, true)
+	res, err := ForwardChromeWithOptions(context.Background(), cfg, ResolveOptions{
+		ConfiguredSerial: cfg.Serial,
+		AllowedHosts:     cfg.AllowedADBHosts,
+		AutoADB:          cfg.AutoADB,
+		Reconnect:        true,
+	}, runner)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -109,7 +124,12 @@ func TestForwardChromeAutoConnectsSingleMDNS(t *testing.T) {
 		}
 		return "", "", nil
 	}
-	res, err := ForwardChrome(context.Background(), cfg, runner, false)
+	res, err := ForwardChromeWithOptions(context.Background(), cfg, ResolveOptions{
+		ConfiguredSerial: cfg.Serial,
+		AllowedHosts:     cfg.AllowedADBHosts,
+		AutoADB:          cfg.AutoADB,
+		Reconnect:        false,
+	}, runner)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -142,7 +162,12 @@ func TestForwardChromeMultipleMDNSRejected(t *testing.T) {
 		}
 		return "", "", nil
 	}
-	_, err := ForwardChrome(context.Background(), cfg, runner, false)
+	_, err := ForwardChromeWithOptions(context.Background(), cfg, ResolveOptions{
+		ConfiguredSerial: cfg.Serial,
+		AllowedHosts:     cfg.AllowedADBHosts,
+		AutoADB:          cfg.AutoADB,
+		Reconnect:        false,
+	}, runner)
 	var ce *errs.ControlError
 	if !errors.As(err, &ce) || ce.Code != "ADB_DEVICE_REQUIRED" {
 		t.Fatalf("expected ADB_DEVICE_REQUIRED, got %v", err)
@@ -175,7 +200,12 @@ func TestForwardChromeWirelessPortRotationFallback(t *testing.T) {
 		}
 		return "", "", nil
 	}
-	res, err := ForwardChrome(context.Background(), cfg, runner, false)
+	res, err := ForwardChromeWithOptions(context.Background(), cfg, ResolveOptions{
+		ConfiguredSerial: cfg.Serial,
+		AllowedHosts:     cfg.AllowedADBHosts,
+		AutoADB:          cfg.AutoADB,
+		Reconnect:        false,
+	}, runner)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
