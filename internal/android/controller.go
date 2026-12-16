@@ -1163,65 +1163,22 @@ func (c *Controller) Swipe(ctx context.Context, opts SwipeOptions) (map[string]a
 	if err != nil {
 		return nil, err
 	}
-	var x1, y1, x2, y2 int
-	if opts.X1 != nil && opts.Y1 != nil && opts.X2 != nil && opts.Y2 != nil {
-		x1, y1, x2, y2 = *opts.X1, *opts.Y1, *opts.X2, *opts.Y2
-	} else if opts.Direction != "" {
-		var box Rect
+	x1, y1, x2, y2, err := resolveSwipeCoords(opts.X1, opts.Y1, opts.X2, opts.Y2, opts.Direction, opts.Distance, func() (Rect, error) {
 		if opts.Ref != "" {
 			el, err := c.resolveTarget(ctx, opts.Ref, "", "")
 			if err != nil {
-				return nil, err
+				return Rect{}, err
 			}
-			box = el.Bounds
-		} else {
-			w, h := c.ensureScreenSize(ctx, serial)
-			box = Rect{X: 0, Y: 0, Width: w, Height: h, CX: w / 2, CY: h / 2}
+			return el.Bounds, nil
 		}
-		dist := opts.Distance
-		if dist <= 0 {
-			dist = 0.55
-		}
-		if dist < 0.1 {
-			dist = 0.1
-		}
-		if dist > 0.9 {
-			dist = 0.9
-		}
-		halfDX := int(float64(box.Width) * dist / 2)
-		halfDY := int(float64(box.Height) * dist / 2)
-		switch strings.ToLower(strings.TrimSpace(opts.Direction)) {
-		case "up":
-			// Swipe finger up (scrolls content down)
-			x1, x2 = box.CX, box.CX
-			y1, y2 = box.CY+halfDY, box.CY-halfDY
-		case "down":
-			// Swipe finger down (scrolls content up)
-			x1, x2 = box.CX, box.CX
-			y1, y2 = box.CY-halfDY, box.CY+halfDY
-		case "left":
-			y1, y2 = box.CY, box.CY
-			x1, x2 = box.CX+halfDX, box.CX-halfDX
-		case "right":
-			y1, y2 = box.CY, box.CY
-			x1, x2 = box.CX-halfDX, box.CX+halfDX
-		default:
-			return nil, errs.New("INVALID_ARGUMENTS", "direction must be up, down, left, or right.", "Pass a valid swipe direction or explicit x1,y1,x2,y2 coordinates.", nil)
-		}
-	} else {
-		return nil, errs.New("INVALID_ARGUMENTS", "Provide direction or explicit x1, y1, x2, y2 coordinates.", "Example: direction: \"up\" to scroll down.", nil)
+		w, h := c.ensureScreenSize(ctx, serial)
+		return Rect{X: 0, Y: 0, Width: w, Height: h, CX: w / 2, CY: h / 2}, nil
+	})
+	if err != nil {
+		return nil, err
 	}
 
-	dur := opts.DurationMS
-	if dur <= 0 {
-		dur = 300
-	}
-	if dur < 50 {
-		dur = 50
-	}
-	if dur > 5000 {
-		dur = 5000
-	}
+	dur := clampSwipeDuration(opts.DurationMS)
 
 	if _, stderr, err := c.runADB(ctx, c.actionTimeout(), "-s", serial, "shell", "input", "swipe",
 		strconv.Itoa(x1), strconv.Itoa(y1), strconv.Itoa(x2), strconv.Itoa(y2), strconv.Itoa(dur)); err != nil {
@@ -1370,6 +1327,134 @@ func clampSwipeDuration(dur int) int {
 		return 5000
 	}
 	return dur
+}
+
+func clampSwipeDistance(dist float64) float64 {
+	if dist <= 0 {
+		return 0.55
+	}
+	if dist < 0.1 {
+		return 0.1
+	}
+	if dist > 0.9 {
+		return 0.9
+	}
+	return dist
+}
+
+func resolveSwipeCoords(x1Ptr, y1Ptr, x2Ptr, y2Ptr *int, direction string, distance float64, resolveBox func() (Rect, error)) (x1, y1, x2, y2 int, err error) {
+	if x1Ptr != nil && y1Ptr != nil && x2Ptr != nil && y2Ptr != nil {
+		return *x1Ptr, *y1Ptr, *x2Ptr, *y2Ptr, nil
+	}
+	if direction == "" {
+		return 0, 0, 0, 0, errs.New("INVALID_ARGUMENTS", "Provide direction or explicit x1, y1, x2, y2 coordinates.", "Example: direction: \"up\" to scroll down.", nil)
+	}
+	dir := strings.ToLower(strings.TrimSpace(direction))
+	if dir != "up" && dir != "down" && dir != "left" && dir != "right" {
+		return 0, 0, 0, 0, errs.New("INVALID_ARGUMENTS", "direction must be up, down, left, or right.", "Pass a valid swipe direction or explicit x1,y1,x2,y2 coordinates.", nil)
+	}
+	box, err := resolveBox()
+	if err != nil {
+		return 0, 0, 0, 0, err
+	}
+	dist := clampSwipeDistance(distance)
+	halfDX := int(float64(box.Width) * dist / 2)
+	halfDY := int(float64(box.Height) * dist / 2)
+	switch dir {
+	case "up":
+		// Swipe finger up (scrolls content down)
+		return box.CX, box.CY + halfDY, box.CX, box.CY - halfDY, nil
+	case "down":
+		// Swipe finger down (scrolls content up)
+		return box.CX, box.CY - halfDY, box.CX, box.CY + halfDY, nil
+	case "left":
+		return box.CX + halfDX, box.CY, box.CX - halfDX, box.CY, nil
+	default: // "right"
+		return box.CX - halfDX, box.CY, box.CX + halfDX, box.CY, nil
+	}
+}
+
+type resolvedKeyAction struct {
+	raw       string
+	keycode   string
+	errAction string
+	shellArgs []string
+}
+
+func resolveKeyAction(key string, longPress bool) (resolvedKeyAction, error) {
+	raw := strings.TrimSpace(key)
+	if raw == "" {
+		return resolvedKeyAction{}, errs.New("INVALID_ARGUMENTS", "key is required.", "Use a named key such as back, home, recents, enter, wakeup, or a KEYCODE_* name.", nil)
+	}
+	resolved, ok := namedKeys[strings.ToLower(raw)]
+	if !ok {
+		upper := strings.ToUpper(raw)
+		if keycodePattern.MatchString(upper) {
+			resolved = upper
+		} else {
+			return resolvedKeyAction{}, errs.New("INVALID_ARGUMENTS", fmt.Sprintf("Unsupported Android key %q.", raw), "Use back, home, recents, enter, tab, delete, wakeup, volume_up, notifications, or a KEYCODE_* name.", nil)
+		}
+	}
+	out := resolvedKeyAction{
+		raw:     raw,
+		keycode: resolved,
+	}
+	switch resolved {
+	case "STATUSBAR_NOTIFICATIONS":
+		out.errAction = "notifications"
+		out.shellArgs = []string{"cmd", "statusbar", "expand-notifications"}
+	case "STATUSBAR_SETTINGS":
+		out.errAction = "quick_settings"
+		out.shellArgs = []string{"cmd", "statusbar", "expand-settings"}
+	default:
+		out.errAction = "keyevent"
+		if longPress {
+			out.shellArgs = []string{"input", "keyevent", "--longpress", resolved}
+		} else {
+			out.shellArgs = []string{"input", "keyevent", resolved}
+		}
+	}
+	return out, nil
+}
+
+func resolveLaunchArgs(rawPkg, rawAct string) (pkg, act string, amArgs []string, batchScript string, err error) {
+	pkg = strings.TrimSpace(rawPkg)
+	if !packagePattern.MatchString(pkg) {
+		return "", "", nil, "", errs.New("INVALID_ARGUMENTS", "Valid Android package name is required for launch.", "Call app_manage with operation: \"list\" to find package names.", nil)
+	}
+	act = strings.TrimSpace(rawAct)
+	if act == "" {
+		return pkg, "", nil, "", nil
+	}
+	if !activityPattern.MatchString(act) {
+		return "", "", nil, "", errs.New("INVALID_ARGUMENTS", "Invalid Android activity name.", "Use a component class name such as .MainActivity or com.example.MainActivity.", nil)
+	}
+	comp := pkg + "/" + act
+	return pkg, act, []string{"am", "start", "-n", comp}, "am start -n " + shellQuote(comp), nil
+}
+
+func resolveOpenURIArgs(rawURI, rawPkg string) (uri string, amArgs []string, err error) {
+	uri = strings.TrimSpace(rawURI)
+	parsed, uerr := url.Parse(uri)
+	if uerr != nil || parsed.Scheme == "" || len(uri) > 2048 {
+		return "", nil, errs.New("INVALID_ARGUMENTS", "Valid URI with scheme is required for open_uri.", "Example: https://example.com or tel:123456.", nil)
+	}
+	amArgs = []string{"am", "start", "-a", "android.intent.action.VIEW", "-d", shellQuote(uri)}
+	if pkg := strings.TrimSpace(rawPkg); pkg != "" {
+		if !packagePattern.MatchString(pkg) {
+			return "", nil, errs.New("INVALID_ARGUMENTS", "Invalid Android package name.", "Use a valid Android package identifier.", nil)
+		}
+		amArgs = append(amArgs, "-p", pkg)
+	}
+	return uri, amArgs, nil
+}
+
+func resolveStopArgs(rawPkg string) (pkg string, amArgs []string, err error) {
+	pkg = strings.TrimSpace(rawPkg)
+	if !packagePattern.MatchString(pkg) {
+		return "", nil, errs.New("INVALID_ARGUMENTS", "Valid Android package name is required for stop.", "Pass the package name from app_manage list or app_status.", nil)
+	}
+	return pkg, []string{"am", "force-stop", pkg}, nil
 }
 
 func clampWaitMS(ms int) int {
@@ -1584,45 +1669,22 @@ func (c *Controller) Key(ctx context.Context, opts KeyOptions) (map[string]any, 
 	if err != nil {
 		return nil, err
 	}
-	raw := strings.TrimSpace(opts.Key)
-	if raw == "" {
-		return nil, errs.New("INVALID_ARGUMENTS", "key is required.", "Use a named key such as back, home, recents, enter, wakeup, or a KEYCODE_* name.", nil)
-	}
-	resolved, ok := namedKeys[strings.ToLower(raw)]
-	if !ok {
-		upper := strings.ToUpper(raw)
-		if keycodePattern.MatchString(upper) {
-			resolved = upper
-		} else {
-			return nil, errs.New("INVALID_ARGUMENTS", fmt.Sprintf("Unsupported Android key %q.", raw), "Use back, home, recents, enter, tab, delete, wakeup, volume_up, notifications, or a KEYCODE_* name.", nil)
-		}
+	ka, err := resolveKeyAction(opts.Key, opts.LongPress)
+	if err != nil {
+		return nil, err
 	}
 
-	if resolved == "STATUSBAR_NOTIFICATIONS" {
-		if _, stderr, err := c.runADB(ctx, c.actionTimeout(), "-s", serial, "shell", "cmd", "statusbar", "expand-notifications"); err != nil {
-			return nil, wrapInputErr("notifications", stderr, err)
-		}
-	} else if resolved == "STATUSBAR_SETTINGS" {
-		if _, stderr, err := c.runADB(ctx, c.actionTimeout(), "-s", serial, "shell", "cmd", "statusbar", "expand-settings"); err != nil {
-			return nil, wrapInputErr("quick_settings", stderr, err)
-		}
-	} else {
-		args := []string{"-s", serial, "shell", "input", "keyevent"}
-		if opts.LongPress {
-			args = append(args, "--longpress")
-		}
-		args = append(args, resolved)
-		if _, stderr, err := c.runADB(ctx, c.actionTimeout(), args...); err != nil {
-			return nil, wrapInputErr("keyevent", stderr, err)
-		}
+	args := append([]string{"-s", serial, "shell"}, ka.shellArgs...)
+	if _, stderr, err := c.runADB(ctx, c.actionTimeout(), args...); err != nil {
+		return nil, wrapInputErr(ka.errAction, stderr, err)
 	}
 
 	c.ClearRefs()
 	out := map[string]any{
 		"action":   "key",
 		"executed": true,
-		"key":      raw,
-		"keycode":  resolved,
+		"key":      ka.raw,
+		"keycode":  ka.keycode,
 	}
 	return c.observeAfterAction(ctx, out, opts.ObserveOptions), nil
 }
@@ -1697,17 +1759,13 @@ func (c *Controller) Manage(ctx context.Context, opts ManageOptions) (map[string
 		return out, nil
 
 	case "launch":
-		pkg := strings.TrimSpace(opts.Package)
-		if !packagePattern.MatchString(pkg) {
-			return nil, errs.New("INVALID_ARGUMENTS", "Valid Android package name is required for launch.", "Call app_manage with operation: \"list\" to find package names.", nil)
+		pkg, act, amArgs, _, err := resolveLaunchArgs(opts.Package, opts.Activity)
+		if err != nil {
+			return nil, err
 		}
-		act := strings.TrimSpace(opts.Activity)
-		if act != "" {
-			if !activityPattern.MatchString(act) {
-				return nil, errs.New("INVALID_ARGUMENTS", "Invalid Android activity name.", "Use a component class name such as .MainActivity or com.example.MainActivity.", nil)
-			}
-			comp := pkg + "/" + act
-			if _, stderr, err := c.runADB(ctx, c.actionTimeout(), "-s", serial, "shell", "am", "start", "-n", comp); err != nil {
+		if len(amArgs) > 0 {
+			args := append([]string{"-s", serial, "shell"}, amArgs...)
+			if _, stderr, err := c.runADB(ctx, c.actionTimeout(), args...); err != nil {
 				return nil, wrapInputErr("launch", stderr, err)
 			}
 		} else {
@@ -1740,18 +1798,11 @@ func (c *Controller) Manage(ctx context.Context, opts ManageOptions) (map[string
 		return c.observeAfterAction(ctx, res, opts.ObserveOptions), nil
 
 	case "open_uri":
-		rawURI := strings.TrimSpace(opts.URI)
-		parsed, uerr := url.Parse(rawURI)
-		if uerr != nil || parsed.Scheme == "" || len(rawURI) > 2048 {
-			return nil, errs.New("INVALID_ARGUMENTS", "Valid URI with scheme is required for open_uri.", "Example: https://example.com or tel:123456.", nil)
+		rawURI, amArgs, err := resolveOpenURIArgs(opts.URI, opts.Package)
+		if err != nil {
+			return nil, err
 		}
-		args := []string{"-s", serial, "shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", shellQuote(rawURI)}
-		if pkg := strings.TrimSpace(opts.Package); pkg != "" {
-			if !packagePattern.MatchString(pkg) {
-				return nil, errs.New("INVALID_ARGUMENTS", "Invalid Android package name.", "Use a valid Android package identifier.", nil)
-			}
-			args = append(args, "-p", pkg)
-		}
+		args := append([]string{"-s", serial, "shell"}, amArgs...)
 		if _, stderr, err := c.runADB(ctx, c.actionTimeout(), args...); err != nil {
 			return nil, wrapInputErr("open_uri", stderr, err)
 		}
@@ -1765,11 +1816,12 @@ func (c *Controller) Manage(ctx context.Context, opts ManageOptions) (map[string
 		return c.observeAfterAction(ctx, res, opts.ObserveOptions), nil
 
 	case "stop":
-		pkg := strings.TrimSpace(opts.Package)
-		if !packagePattern.MatchString(pkg) {
-			return nil, errs.New("INVALID_ARGUMENTS", "Valid Android package name is required for stop.", "Pass the package name from app_manage list or app_status.", nil)
+		pkg, amArgs, err := resolveStopArgs(opts.Package)
+		if err != nil {
+			return nil, err
 		}
-		if _, stderr, err := c.runADB(ctx, c.actionTimeout(), "-s", serial, "shell", "am", "force-stop", pkg); err != nil {
+		args := append([]string{"-s", serial, "shell"}, amArgs...)
+		if _, stderr, err := c.runADB(ctx, c.actionTimeout(), args...); err != nil {
 			return nil, wrapInputErr("stop", stderr, err)
 		}
 		c.ClearRefs()
@@ -1878,54 +1930,24 @@ func (c *Controller) compileBatchStep(ctx context.Context, step BatchStep, idx i
 		}, false, nil
 
 	case "swipe":
-		var x1, y1, x2, y2 int
-		if step.X1 != nil && step.Y1 != nil && step.X2 != nil && step.Y2 != nil {
-			x1, y1, x2, y2 = *step.X1, *step.Y1, *step.X2, *step.Y2
-		} else if step.Direction != "" {
-			dir := strings.ToLower(strings.TrimSpace(step.Direction))
-			if dir != "up" && dir != "down" && dir != "left" && dir != "right" {
-				return nil, false, errs.New("INVALID_ARGUMENTS", "direction must be up, down, left, or right.", "Pass a valid swipe direction or explicit x1,y1,x2,y2 coordinates.", nil)
-			}
-			var box Rect
+		x1, y1, x2, y2, err := resolveSwipeCoords(step.X1, step.Y1, step.X2, step.Y2, step.Direction, step.Distance, func() (Rect, error) {
 			if resolvedCoord != nil {
-				box = *resolvedCoord
-			} else {
-				c.mu.Lock()
-				w, h := c.screenW, c.screenH
-				c.mu.Unlock()
-				if w <= 0 || h <= 0 {
-					serial, err := c.ensureSerial(ctx, false)
-					if err != nil {
-						return nil, false, err
-					}
-					w, h = c.ensureScreenSize(ctx, serial)
+				return *resolvedCoord, nil
+			}
+			c.mu.Lock()
+			w, h := c.screenW, c.screenH
+			c.mu.Unlock()
+			if w <= 0 || h <= 0 {
+				serial, err := c.ensureSerial(ctx, false)
+				if err != nil {
+					return Rect{}, err
 				}
-				box = Rect{X: 0, Y: 0, Width: w, Height: h, CX: w / 2, CY: h / 2}
+				w, h = c.ensureScreenSize(ctx, serial)
 			}
-			dist := step.Distance
-			if dist <= 0 {
-				dist = 0.55
-			}
-			if dist < 0.1 {
-				dist = 0.1
-			}
-			if dist > 0.9 {
-				dist = 0.9
-			}
-			halfDX := int(float64(box.Width) * dist / 2)
-			halfDY := int(float64(box.Height) * dist / 2)
-			switch dir {
-			case "up":
-				x1, x2, y1, y2 = box.CX, box.CX, box.CY+halfDY, box.CY-halfDY
-			case "down":
-				x1, x2, y1, y2 = box.CX, box.CX, box.CY-halfDY, box.CY+halfDY
-			case "left":
-				y1, y2, x1, x2 = box.CY, box.CY, box.CX+halfDX, box.CX-halfDX
-			case "right":
-				y1, y2, x1, x2 = box.CY, box.CY, box.CX-halfDX, box.CX+halfDX
-			}
-		} else {
-			return nil, false, errs.New("INVALID_ARGUMENTS", "Provide direction or explicit x1, y1, x2, y2 coordinates.", "Example: direction: \"up\" to scroll down.", nil)
+			return Rect{X: 0, Y: 0, Width: w, Height: h, CX: w / 2, CY: h / 2}, nil
+		})
+		if err != nil {
+			return nil, false, err
 		}
 		dur := clampSwipeDuration(step.DurationMS)
 		meta := map[string]any{
@@ -1977,66 +1999,36 @@ func (c *Controller) compileBatchStep(ctx context.Context, step BatchStep, idx i
 		}, false, nil
 
 	case "key":
-		raw := strings.TrimSpace(step.Key)
-		if raw == "" {
-			return nil, false, errs.New("INVALID_ARGUMENTS", "key is required.", "Use a named key such as back, home, recents, enter, wakeup, or a KEYCODE_* name.", nil)
-		}
-		resolved, ok := namedKeys[strings.ToLower(raw)]
-		if !ok {
-			upper := strings.ToUpper(raw)
-			if keycodePattern.MatchString(upper) {
-				resolved = upper
-			} else {
-				return nil, false, errs.New("INVALID_ARGUMENTS", fmt.Sprintf("Unsupported Android key %q.", raw), "Use back, home, recents, enter, tab, delete, wakeup, volume_up, notifications, or a KEYCODE_* name.", nil)
-			}
-		}
-		var cmd, errAction string
-		switch resolved {
-		case "STATUSBAR_NOTIFICATIONS":
-			cmd = "cmd statusbar expand-notifications"
-			errAction = "notifications"
-		case "STATUSBAR_SETTINGS":
-			cmd = "cmd statusbar expand-settings"
-			errAction = "quick_settings"
-		default:
-			if step.LongPress {
-				cmd = "input keyevent --longpress " + resolved
-			} else {
-				cmd = "input keyevent " + resolved
-			}
-			errAction = "keyevent"
+		ka, err := resolveKeyAction(step.Key, step.LongPress)
+		if err != nil {
+			return nil, false, err
 		}
 		return &compiledBatchStep{
 			index:     idx,
 			action:    step.Action,
-			errAction: errAction,
-			cmds:      []shellCmd{{script: cmd, completedStepPos: -1}},
+			errAction: ka.errAction,
+			cmds:      []shellCmd{{script: strings.Join(ka.shellArgs, " "), completedStepPos: -1}},
 			meta: map[string]any{
-				"key":     raw,
-				"keycode": resolved,
+				"key":     ka.raw,
+				"keycode": ka.keycode,
 			},
 			clearsRefs: true,
 		}, false, nil
 
 	case "launch":
-		pkg := strings.TrimSpace(step.Package)
-		if !packagePattern.MatchString(pkg) {
-			return nil, false, errs.New("INVALID_ARGUMENTS", "Valid Android package name is required for launch.", "Call app_manage with operation: \"list\" to find package names.", nil)
+		pkg, act, _, batchScript, err := resolveLaunchArgs(step.Package, step.Activity)
+		if err != nil {
+			return nil, false, err
 		}
-		act := strings.TrimSpace(step.Activity)
 		if act == "" {
 			// Default-launcher launch uses monkey with stdout inspection and am start fallback.
 			return nil, true, nil
 		}
-		if !activityPattern.MatchString(act) {
-			return nil, false, errs.New("INVALID_ARGUMENTS", "Invalid Android activity name.", "Use a component class name such as .MainActivity or com.example.MainActivity.", nil)
-		}
-		comp := pkg + "/" + act
 		return &compiledBatchStep{
 			index:     idx,
 			action:    step.Action,
 			errAction: "launch",
-			cmds:      []shellCmd{{script: "am start -n " + shellQuote(comp), completedStepPos: -1}},
+			cmds:      []shellCmd{{script: batchScript, completedStepPos: -1}},
 			meta: map[string]any{
 				"operation": "launch",
 				"package":   pkg,
@@ -2046,23 +2038,15 @@ func (c *Controller) compileBatchStep(ctx context.Context, step BatchStep, idx i
 		}, false, nil
 
 	case "open_uri":
-		rawURI := strings.TrimSpace(step.URI)
-		parsed, uerr := url.Parse(rawURI)
-		if uerr != nil || parsed.Scheme == "" || len(rawURI) > 2048 {
-			return nil, false, errs.New("INVALID_ARGUMENTS", "Valid URI with scheme is required for open_uri.", "Example: https://example.com or tel:123456.", nil)
-		}
-		cmd := "am start -a android.intent.action.VIEW -d " + shellQuote(rawURI)
-		if pkg := strings.TrimSpace(step.Package); pkg != "" {
-			if !packagePattern.MatchString(pkg) {
-				return nil, false, errs.New("INVALID_ARGUMENTS", "Invalid Android package name.", "Use a valid Android package identifier.", nil)
-			}
-			cmd += " -p " + pkg
+		rawURI, amArgs, err := resolveOpenURIArgs(step.URI, step.Package)
+		if err != nil {
+			return nil, false, err
 		}
 		return &compiledBatchStep{
 			index:     idx,
 			action:    step.Action,
 			errAction: "open_uri",
-			cmds:      []shellCmd{{script: cmd, completedStepPos: -1}},
+			cmds:      []shellCmd{{script: strings.Join(amArgs, " "), completedStepPos: -1}},
 			meta: map[string]any{
 				"operation": "open_uri",
 				"uri":       rawURI,
@@ -2071,15 +2055,15 @@ func (c *Controller) compileBatchStep(ctx context.Context, step BatchStep, idx i
 		}, false, nil
 
 	case "stop":
-		pkg := strings.TrimSpace(step.Package)
-		if !packagePattern.MatchString(pkg) {
-			return nil, false, errs.New("INVALID_ARGUMENTS", "Valid Android package name is required for stop.", "Pass the package name from app_manage list or app_status.", nil)
+		pkg, amArgs, err := resolveStopArgs(step.Package)
+		if err != nil {
+			return nil, false, err
 		}
 		return &compiledBatchStep{
 			index:     idx,
 			action:    step.Action,
 			errAction: "stop",
-			cmds:      []shellCmd{{script: "am force-stop " + pkg, completedStepPos: -1}},
+			cmds:      []shellCmd{{script: strings.Join(amArgs, " "), completedStepPos: -1}},
 			meta: map[string]any{
 				"operation": "stop",
 				"package":   pkg,

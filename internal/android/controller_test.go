@@ -2386,3 +2386,378 @@ func BenchmarkControllerBatchSimulatedLatency(b *testing.B) {
 		b.ReportMetric(float64(shellCalls.Load())/float64(b.N), "adb_calls/op")
 	})
 }
+
+func TestStandaloneAndBatchActionParity(t *testing.T) {
+	cfg, _ := config.ReadConfig(func(string) (string, bool) { return "", false })
+	ctx := context.Background()
+
+	newCtrl := func(onShell func(args []string) (string, string, error)) (*Controller, *[][]string) {
+		var mu sync.Mutex
+		var shellCalls [][]string
+		runner := func(_ context.Context, _ string, args []string) (string, string, error) {
+			joined := strings.Join(args, " ")
+			switch {
+			case joined == "devices":
+				return "List of devices attached\nSERIAL123\tdevice\n", "", nil
+			case strings.Contains(joined, "wm size"):
+				mu.Lock()
+				shellCalls = append(shellCalls, append([]string(nil), args...))
+				mu.Unlock()
+				return "Physical size: 1080x2400\n", "", nil
+			case strings.Contains(joined, "monkey -p com.example.chat"):
+				mu.Lock()
+				shellCalls = append(shellCalls, append([]string(nil), args...))
+				mu.Unlock()
+				return "Events injected: 1\n", "", nil
+			default:
+				if len(args) >= 4 && args[2] == "shell" {
+					mu.Lock()
+					shellCalls = append(shellCalls, append([]string(nil), args...))
+					mu.Unlock()
+					if onShell != nil {
+						return onShell(args)
+					}
+				}
+				return "", "", nil
+			}
+		}
+		return NewController(cfg, Options{ADBRunner: runner}), &shellCalls
+	}
+
+	assertErrParity := func(t *testing.T, standaloneErr error, batchRes map[string]any, batchErr error, wantCode, wantSubstr string) {
+		t.Helper()
+		if standaloneErr == nil {
+			t.Fatalf("expected standalone error containing %q, got nil", wantSubstr)
+		}
+		if batchErr != nil {
+			t.Fatalf("expected batch error in stopped map, got top-level err: %v", batchErr)
+		}
+		var toolErr *errs.ControlError
+		if !errors.As(standaloneErr, &toolErr) {
+			t.Fatalf("expected *errs.ControlError, got %T: %v", standaloneErr, standaloneErr)
+		}
+		if toolErr.Code != wantCode || !strings.Contains(toolErr.Message, wantSubstr) {
+			t.Fatalf("standalone error mismatch: code=%q msg=%q wantCode=%q wantSubstr=%q", toolErr.Code, toolErr.Message, wantCode, wantSubstr)
+		}
+		stopped, ok := batchRes["stopped"].(map[string]any)
+		if !ok {
+			t.Fatalf("expected batch stopped entry, got %+v", batchRes)
+		}
+		errDesc, ok := stopped["error"].(errs.ErrorDescription)
+		if !ok {
+			t.Fatalf("expected stopped.error errs.ErrorDescription, got %T: %+v", stopped["error"], stopped)
+		}
+		if errDesc.Code != toolErr.Code || errDesc.Message != toolErr.Message || errDesc.Recovery != toolErr.Recovery {
+			t.Fatalf("batch vs standalone error mismatch:\n  standalone: code=%q msg=%q recovery=%q\n  batch:      code=%q msg=%q recovery=%q",
+				toolErr.Code, toolErr.Message, toolErr.Recovery, errDesc.Code, errDesc.Message, errDesc.Recovery)
+		}
+	}
+
+	t.Run("swipe_clamping_and_directions", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			dir      string
+			dist     float64
+			dur      int
+			wantCmd  string
+			wantFrom map[string]int
+			wantTo   map[string]int
+			wantDur  int
+		}{
+			{
+				name:     "default_distance_and_duration_up",
+				dir:      "up",
+				dist:     0,
+				dur:      0,
+				wantCmd:  "input swipe 540 1860 540 540 300",
+				wantFrom: map[string]int{"x": 540, "y": 1860},
+				wantTo:   map[string]int{"x": 540, "y": 540},
+				wantDur:  300,
+			},
+			{
+				name:     "min_clamped_distance_and_duration_down",
+				dir:      "down",
+				dist:     0.01,
+				dur:      10,
+				wantCmd:  "input swipe 540 1080 540 1320 50",
+				wantFrom: map[string]int{"x": 540, "y": 1080},
+				wantTo:   map[string]int{"x": 540, "y": 1320},
+				wantDur:  50,
+			},
+			{
+				name:     "max_clamped_distance_and_duration_left",
+				dir:      "left",
+				dist:     1.5,
+				dur:      9999,
+				wantCmd:  "input swipe 1026 1200 54 1200 5000",
+				wantFrom: map[string]int{"x": 1026, "y": 1200},
+				wantTo:   map[string]int{"x": 54, "y": 1200},
+				wantDur:  5000,
+			},
+			{
+				name:     "right_custom",
+				dir:      "right",
+				dist:     0.5,
+				dur:      400,
+				wantCmd:  "input swipe 270 1200 810 1200 400",
+				wantFrom: map[string]int{"x": 270, "y": 1200},
+				wantTo:   map[string]int{"x": 810, "y": 1200},
+				wantDur:  400,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				ctrl1, calls1 := newCtrl(nil)
+				sRes, err := ctrl1.Swipe(ctx, SwipeOptions{Direction: tc.dir, Distance: tc.dist, DurationMS: tc.dur})
+				if err != nil {
+					t.Fatalf("Swipe error: %v", err)
+				}
+				ctrl2, calls2 := newCtrl(nil)
+				bRes, err := ctrl2.Batch(ctx, BatchOptions{
+					Actions: []BatchStep{{Action: "swipe", Direction: tc.dir, Distance: tc.dist, DurationMS: tc.dur}},
+				})
+				if err != nil || bRes["completed"] != true {
+					t.Fatalf("Batch swipe failed: err=%v res=%+v", err, bRes)
+				}
+				bEntry := bRes["results"].([]map[string]any)[0]
+				if sRes["duration_ms"] != tc.wantDur || bEntry["duration_ms"] != tc.wantDur {
+					t.Fatalf("duration mismatch: standalone=%v batch=%v want=%d", sRes["duration_ms"], bEntry["duration_ms"], tc.wantDur)
+				}
+				sFrom := sRes["from"].(map[string]any)
+				bFrom := bEntry["from"].(map[string]any)
+				sTo := sRes["to"].(map[string]any)
+				bTo := bEntry["to"].(map[string]any)
+				if sFrom["x"] != tc.wantFrom["x"] || sFrom["y"] != tc.wantFrom["y"] ||
+					bFrom["x"] != tc.wantFrom["x"] || bFrom["y"] != tc.wantFrom["y"] ||
+					sTo["x"] != tc.wantTo["x"] || sTo["y"] != tc.wantTo["y"] ||
+					bTo["x"] != tc.wantTo["x"] || bTo["y"] != tc.wantTo["y"] {
+					t.Fatalf("coords mismatch: standalone=(%v->%v) batch=(%v->%v)", sFrom, sTo, bFrom, bTo)
+				}
+				last1 := strings.Join((*calls1)[len(*calls1)-1][3:], " ")
+				last2 := strings.Join((*calls2)[len(*calls2)-1][3:], " ")
+				if last1 != tc.wantCmd || last2 != tc.wantCmd {
+					t.Fatalf("adb command mismatch: standalone=%q batch=%q want=%q", last1, last2, tc.wantCmd)
+				}
+			})
+		}
+
+		// Invalid direction must match error and must not invoke wm size in batch mode.
+		ctrl1, _ := newCtrl(nil)
+		_, sErr := ctrl1.Swipe(ctx, SwipeOptions{Direction: "diagonal"})
+		ctrl2, calls2 := newCtrl(nil)
+		bRes, bErr := ctrl2.Batch(ctx, BatchOptions{Actions: []BatchStep{{Action: "swipe", Direction: "diagonal"}}})
+		assertErrParity(t, sErr, bRes, bErr, "INVALID_ARGUMENTS", "direction must be up, down, left, or right.")
+		if len(*calls2) != 0 {
+			t.Fatalf("expected no shell/wm size calls on invalid batch swipe direction, got %v", *calls2)
+		}
+
+		// Missing direction and coordinates.
+		_, sErr = ctrl1.Swipe(ctx, SwipeOptions{})
+		bRes, bErr = ctrl2.Batch(ctx, BatchOptions{Actions: []BatchStep{{Action: "swipe"}}})
+		assertErrParity(t, sErr, bRes, bErr, "INVALID_ARGUMENTS", "Provide direction or explicit x1, y1, x2, y2 coordinates.")
+	})
+
+	t.Run("key_dispatch_statusbar_and_errors", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			key         string
+			longPress   bool
+			wantKeycode string
+			wantCmd     string
+			wantErrAct  string
+		}{
+			{
+				name:        "statusbar_notifications",
+				key:         "notifications",
+				wantKeycode: "STATUSBAR_NOTIFICATIONS",
+				wantCmd:     "cmd statusbar expand-notifications",
+				wantErrAct:  "notifications",
+			},
+			{
+				name:        "statusbar_quick_settings",
+				key:         "quick_settings",
+				wantKeycode: "STATUSBAR_SETTINGS",
+				wantCmd:     "cmd statusbar expand-settings",
+				wantErrAct:  "quick_settings",
+			},
+			{
+				name:        "longpress_keycode_fallback",
+				key:         " keycode_menu ",
+				longPress:   true,
+				wantKeycode: "KEYCODE_MENU",
+				wantCmd:     "input keyevent --longpress KEYCODE_MENU",
+				wantErrAct:  "keyevent",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				ctrl1, calls1 := newCtrl(nil)
+				sRes, err := ctrl1.Key(ctx, KeyOptions{Key: tc.key, LongPress: tc.longPress})
+				if err != nil {
+					t.Fatalf("Key error: %v", err)
+				}
+				ctrl2, calls2 := newCtrl(nil)
+				bRes, err := ctrl2.Batch(ctx, BatchOptions{
+					Actions: []BatchStep{{Action: "key", Key: tc.key, LongPress: tc.longPress}},
+				})
+				if err != nil || bRes["completed"] != true {
+					t.Fatalf("Batch key failed: err=%v res=%+v", err, bRes)
+				}
+				bEntry := bRes["results"].([]map[string]any)[0]
+				if sRes["keycode"] != tc.wantKeycode || bEntry["keycode"] != tc.wantKeycode {
+					t.Fatalf("keycode mismatch: standalone=%v batch=%v want=%q", sRes["keycode"], bEntry["keycode"], tc.wantKeycode)
+				}
+				cmd1 := strings.Join((*calls1)[0][3:], " ")
+				cmd2 := strings.Join((*calls2)[0][3:], " ")
+				if cmd1 != tc.wantCmd || cmd2 != tc.wantCmd {
+					t.Fatalf("key command mismatch: standalone=%q batch=%q want=%q", cmd1, cmd2, tc.wantCmd)
+				}
+
+				// Verify identical wrapInputErr action name when ADB fails.
+				failShell := func([]string) (string, string, error) {
+					return "", "boom", errors.New("exit status 1")
+				}
+				fCtrl1, _ := newCtrl(failShell)
+				_, sFailErr := fCtrl1.Key(ctx, KeyOptions{Key: tc.key, LongPress: tc.longPress})
+				fCtrl2, _ := newCtrl(failShell)
+				bFailRes, bFailErr := fCtrl2.Batch(ctx, BatchOptions{
+					Actions: []BatchStep{{Action: "key", Key: tc.key, LongPress: tc.longPress}},
+				})
+				assertErrParity(t, sFailErr, bFailRes, bFailErr, "ADB_ACTION_FAILED", "Android "+tc.wantErrAct+" failed: boom")
+			})
+		}
+
+		ctrl1, _ := newCtrl(nil)
+		ctrl2, _ := newCtrl(nil)
+		_, sErr := ctrl1.Key(ctx, KeyOptions{Key: "   "})
+		bRes, bErr := ctrl2.Batch(ctx, BatchOptions{Actions: []BatchStep{{Action: "key", Key: "   "}}})
+		assertErrParity(t, sErr, bRes, bErr, "INVALID_ARGUMENTS", "key is required.")
+
+		_, sErr = ctrl1.Key(ctx, KeyOptions{Key: "not_a_key"})
+		bRes, bErr = ctrl2.Batch(ctx, BatchOptions{Actions: []BatchStep{{Action: "key", Key: "not_a_key"}}})
+		assertErrParity(t, sErr, bRes, bErr, "INVALID_ARGUMENTS", `Unsupported Android key "not_a_key".`)
+	})
+
+	t.Run("manage_launch_open_uri_stop_quoting_and_errors", func(t *testing.T) {
+		// Launch with inner-class activity: standalone passes unquoted argv, batch quotes component.
+		ctrl1, calls1 := newCtrl(nil)
+		if _, err := ctrl1.Manage(ctx, ManageOptions{Operation: "launch", Package: "com.example.chat", Activity: ".MainActivity$Inner"}); err != nil {
+			t.Fatalf("Manage launch error: %v", err)
+		}
+		ctrl2, calls2 := newCtrl(nil)
+		bRes, err := ctrl2.Batch(ctx, BatchOptions{
+			Actions: []BatchStep{{Action: "launch", Package: "com.example.chat", Activity: ".MainActivity$Inner"}},
+		})
+		if err != nil || bRes["completed"] != true {
+			t.Fatalf("Batch launch failed: err=%v res=%+v", err, bRes)
+		}
+		if got := (*calls1)[0][len((*calls1)[0])-1]; got != "com.example.chat/.MainActivity$Inner" {
+			t.Fatalf("expected unquoted standalone launch component arg, got %q", got)
+		}
+		if got := (*calls2)[0][3]; got != "am start -n 'com.example.chat/.MainActivity$Inner'" {
+			t.Fatalf("expected shell-quoted batch launch script, got %q", got)
+		}
+
+		// Activity-less launch stays a batch barrier invoking monkey.
+		ctrlBarrier, callsBarrier := newCtrl(nil)
+		bRes, err = ctrlBarrier.Batch(ctx, BatchOptions{
+			Actions: []BatchStep{{Action: "launch", Package: "com.example.chat"}},
+		})
+		if err != nil || bRes["completed"] != true {
+			t.Fatalf("Batch activity-less launch failed: err=%v res=%+v", err, bRes)
+		}
+		if len(*callsBarrier) != 1 || !strings.Contains(strings.Join((*callsBarrier)[0], " "), "monkey -p com.example.chat") {
+			t.Fatalf("expected monkey barrier call for activity-less launch, got %v", *callsBarrier)
+		}
+
+		// open_uri quotes URI in both standalone and batch.
+		uri := "https://example.com/?a=1&b=$2"
+		ctrl1, calls1 = newCtrl(nil)
+		if _, err := ctrl1.Manage(ctx, ManageOptions{Operation: "open_uri", URI: uri, Package: "com.example.chat"}); err != nil {
+			t.Fatalf("Manage open_uri error: %v", err)
+		}
+		ctrl2, calls2 = newCtrl(nil)
+		bRes, err = ctrl2.Batch(ctx, BatchOptions{
+			Actions: []BatchStep{{Action: "open_uri", URI: uri, Package: "com.example.chat"}},
+		})
+		if err != nil || bRes["completed"] != true {
+			t.Fatalf("Batch open_uri failed: err=%v res=%+v", err, bRes)
+		}
+		wantURI := "am start -a android.intent.action.VIEW -d 'https://example.com/?a=1&b=$2' -p com.example.chat"
+		if got1, got2 := strings.Join((*calls1)[0][3:], " "), strings.Join((*calls2)[0][3:], " "); got1 != wantURI || got2 != wantURI {
+			t.Fatalf("open_uri command mismatch:\n  standalone: %q\n  batch:      %q\n  want:       %q", got1, got2, wantURI)
+		}
+
+		// stop command parity.
+		ctrl1, calls1 = newCtrl(nil)
+		if _, err := ctrl1.Manage(ctx, ManageOptions{Operation: "stop", Package: "com.example.chat"}); err != nil {
+			t.Fatalf("Manage stop error: %v", err)
+		}
+		ctrl2, calls2 = newCtrl(nil)
+		bRes, err = ctrl2.Batch(ctx, BatchOptions{
+			Actions: []BatchStep{{Action: "stop", Package: "com.example.chat"}},
+		})
+		if err != nil || bRes["completed"] != true {
+			t.Fatalf("Batch stop failed: err=%v res=%+v", err, bRes)
+		}
+		if got1, got2 := strings.Join((*calls1)[0][3:], " "), strings.Join((*calls2)[0][3:], " "); got1 != "am force-stop com.example.chat" || got2 != "am force-stop com.example.chat" {
+			t.Fatalf("stop command mismatch: standalone=%q batch=%q", got1, got2)
+		}
+
+		// Validation error parity across launch, open_uri, and stop.
+		errCases := []struct {
+			name   string
+			manage ManageOptions
+			step   BatchStep
+			substr string
+		}{
+			{
+				name:   "launch_invalid_package",
+				manage: ManageOptions{Operation: "launch", Package: "bad pkg"},
+				step:   BatchStep{Action: "launch", Package: "bad pkg"},
+				substr: "Valid Android package name is required for launch.",
+			},
+			{
+				name:   "launch_invalid_activity",
+				manage: ManageOptions{Operation: "launch", Package: "com.example.chat", Activity: "bad;act"},
+				step:   BatchStep{Action: "launch", Package: "com.example.chat", Activity: "bad;act"},
+				substr: "Invalid Android activity name.",
+			},
+			{
+				name:   "open_uri_missing_scheme",
+				manage: ManageOptions{Operation: "open_uri", URI: "example.com/no-scheme"},
+				step:   BatchStep{Action: "open_uri", URI: "example.com/no-scheme"},
+				substr: "Valid URI with scheme is required for open_uri.",
+			},
+			{
+				name:   "open_uri_too_long",
+				manage: ManageOptions{Operation: "open_uri", URI: "https://example.com/" + strings.Repeat("a", 2040)},
+				step:   BatchStep{Action: "open_uri", URI: "https://example.com/" + strings.Repeat("a", 2040)},
+				substr: "Valid URI with scheme is required for open_uri.",
+			},
+			{
+				name:   "open_uri_invalid_package",
+				manage: ManageOptions{Operation: "open_uri", URI: "https://example.com", Package: "bad pkg"},
+				step:   BatchStep{Action: "open_uri", URI: "https://example.com", Package: "bad pkg"},
+				substr: "Invalid Android package name.",
+			},
+			{
+				name:   "stop_invalid_package",
+				manage: ManageOptions{Operation: "stop", Package: "bad pkg"},
+				step:   BatchStep{Action: "stop", Package: "bad pkg"},
+				substr: "Valid Android package name is required for stop.",
+			},
+		}
+		for _, tc := range errCases {
+			t.Run(tc.name, func(t *testing.T) {
+				c1, _ := newCtrl(nil)
+				_, sErr := c1.Manage(ctx, tc.manage)
+				c2, _ := newCtrl(nil)
+				bRes, bErr := c2.Batch(ctx, BatchOptions{Actions: []BatchStep{tc.step}})
+				assertErrParity(t, sErr, bRes, bErr, "INVALID_ARGUMENTS", tc.substr)
+			})
+		}
+	})
+}
