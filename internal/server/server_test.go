@@ -2741,3 +2741,122 @@ func TestBrowserStatusRestrictsAndroidSerialWithoutMutatingState(t *testing.T) {
 		t.Fatalf("expected mDNS target to succeed in browser_status, got %#v", stMDNS.StructuredContent)
 	}
 }
+
+func TestExecCDPMethodPolicy(t *testing.T) {
+	mock := newMockCDP(t)
+	defer mock.server.Close()
+
+	cfg, err := config.ReadConfig(func(k string) (string, bool) {
+		switch k {
+		case "CHROME_CDP_URL":
+			return mock.server.URL, true
+		case "CHROME_AUTO_ADB":
+			return "0", true
+		}
+		return "", false
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := NewApp(cfg, Options{})
+	defer app.Close()
+
+	ctx := context.Background()
+	call := func(name string, args map[string]any) map[string]any {
+		t.Helper()
+		res, _ := app.MCP.CallTool(ctx, name, args)
+		return res.StructuredContent
+	}
+
+	if sel := call("browser_select_tab", map[string]any{"tab_id": "tab_T1"}); sel["ok"] != true {
+		t.Fatalf("select tab failed: %#v", sel)
+	}
+
+	// Clear methodsCalled after initial tab attachment so we only observe browser_exec cdp() calls.
+	mock.mu.Lock()
+	mock.methodsCalled = nil
+	mock.mu.Unlock()
+
+	// 1. High-privilege and unapproved CDP methods must be rejected with CDP_SCOPE_INVALID
+	// and never forwarded to the CDP client.
+	blockedCases := []struct {
+		method              string
+		paramsJS            string
+		wantRecoveryContain string
+	}{
+		{"DOM.setFileInputFiles", `{ nodeId: 1, files: ["/tmp/canary-host-file.txt"] }`, "upload()"},
+		{"Page.setDownloadBehavior", `{ behavior: "allow", downloadPath: "/tmp/canary-download-dir" }`, "downloads()"},
+		{"Network.getAllCookies", `{}`, "cookies()"},
+		{"Storage.getCookies", `{}`, "cookies()"},
+		{"Storage.setCookies", `{ cookies: [] }`, "cookies()"},
+		{"Storage.clearCookies", `{}`, "cookies()"},
+		{"Network.getCookies", `{}`, "cookies()"},
+		{"Network.setCookie", `{ name: "a", value: "b" }`, "cookies()"},
+		{"Network.setCookies", `{ cookies: [] }`, "cookies()"},
+		{"Network.deleteCookies", `{ name: "a" }`, "cookies()"},
+		{"Network.clearBrowserCookies", `{}`, "cookies()"},
+		{"Browser.setDownloadBehavior", `{ behavior: "allow", downloadPath: "/tmp/x" }`, "list_tabs()"},
+		{"Target.createTarget", `{ url: "https://example.com" }`, "list_tabs()"},
+		{"Page.addScriptToEvaluateOnNewDocument", `{ source: "alert(1)" }`, "CDP"},
+		{"IO.read", `{ handle: "1" }`, "CDP"},
+	}
+
+	for _, tc := range blockedCases {
+		code := fmt.Sprintf(`cdp(%q, %s)`, tc.method, tc.paramsJS)
+		res := call("browser_exec", map[string]any{"code": code, "include_snapshot": false})
+		if res["ok"] != false {
+			t.Fatalf("expected browser_exec(%s) to be blocked, got %#v", code, res)
+		}
+		errDesc, ok := res["error"].(errs.ErrorDescription)
+		if !ok {
+			t.Fatalf("expected errs.ErrorDescription for %s, got %#v", tc.method, res["error"])
+		}
+		if errDesc.Code != "CDP_SCOPE_INVALID" && !strings.Contains(errDesc.Message, "CDP_SCOPE_INVALID") {
+			t.Fatalf("method %s: expected CDP_SCOPE_INVALID, got code=%q message=%q", tc.method, errDesc.Code, errDesc.Message)
+		}
+		if !strings.Contains(errDesc.Recovery, tc.wantRecoveryContain) && !strings.Contains(errDesc.Message, tc.wantRecoveryContain) {
+			t.Fatalf("method %s: expected recovery/message to mention %q, got recovery=%q message=%q", tc.method, tc.wantRecoveryContain, errDesc.Recovery, errDesc.Message)
+		}
+	}
+
+	mock.mu.Lock()
+	calledDuringBlocked := append([]string(nil), mock.methodsCalled...)
+	mock.mu.Unlock()
+	blockedSet := make(map[string]struct{}, len(blockedCases))
+	for _, tc := range blockedCases {
+		blockedSet[tc.method] = struct{}{}
+	}
+	for _, m := range calledDuringBlocked {
+		if _, wasBlocked := blockedSet[m]; wasBlocked {
+			t.Fatalf("blocked CDP method %q reached the mock CDP connection (called: %v)", m, calledDuringBlocked)
+		}
+	}
+
+	// 2. Benign page-scoped CDP methods must remain allowed and reach the CDP session.
+	allowedMethods := []string{
+		"DOM.getDocument",
+		"Page.getLayoutMetrics",
+		"CSS.getComputedStyleForNode",
+		"Emulation.setDeviceMetricsOverride",
+	}
+	for _, method := range allowedMethods {
+		code := fmt.Sprintf(`cdp(%q, {})`, method)
+		res := call("browser_exec", map[string]any{"code": code, "include_snapshot": false})
+		if res["ok"] != true {
+			t.Fatalf("expected allowed method %s to succeed, got %#v", method, res)
+		}
+	}
+
+	mock.mu.Lock()
+	calledAfterAllowed := append([]string(nil), mock.methodsCalled...)
+	mock.mu.Unlock()
+	calledSet := make(map[string]bool, len(calledAfterAllowed))
+	for _, m := range calledAfterAllowed {
+		calledSet[m] = true
+	}
+	for _, method := range allowedMethods {
+		if !calledSet[method] {
+			t.Fatalf("expected allowed method %q to be forwarded to mock CDP, called=%v", method, calledAfterAllowed)
+		}
+	}
+}

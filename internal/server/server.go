@@ -1585,6 +1585,9 @@ func (a *App) runExec(ctx context.Context, br *browser.BrowserController, args m
 					map[string]any{"method": method},
 				)
 			}
+			if err := browser.ValidateExecCDPMethod(method, a.cfg.AllowConsoleMessages); err != nil {
+				return nil, err
+			}
 			params := mapArg(posAt(pos, 1))
 			opts := mapArg(posAt(pos, 2))
 			tid := strVal(opts, "tab_id")
