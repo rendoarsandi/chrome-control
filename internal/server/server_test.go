@@ -2670,6 +2670,220 @@ func TestFileToolsPathContainment(t *testing.T) {
 	}
 }
 
+func TestAppStatusRestrictsAndroidSerialAndRespectsAutoADB(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		adbCalls [][]string
+	)
+	runner := func(_ context.Context, _ string, args []string) (string, string, error) {
+		mu.Lock()
+		adbCalls = append(adbCalls, append([]string(nil), args...))
+		mu.Unlock()
+		switch {
+		case len(args) > 0 && args[0] == "devices":
+			return "List of devices attached\nAUTHORIZED_USB_1\tdevice\n", "", nil
+		case len(args) >= 2 && args[0] == "mdns" && args[1] == "services":
+			return "List of discovered mdns services\nadb-phone\t_adb-tls-connect._tcp\t192.168.1.42:41234\n", "", nil
+		case len(args) >= 2 && args[0] == "connect":
+			return "connected to " + args[1], "", nil
+		case len(args) >= 5 && args[0] == "-s" && args[2] == "shell" && args[3] == "wm" && args[4] == "size":
+			return "Physical size: 1080x2400\n", "", nil
+		case len(args) >= 5 && args[0] == "-s" && args[2] == "shell" && args[3] == "dumpsys" && args[4] == "window":
+			return "mCurrentFocus=Window{1 u0 com.android.settings/com.android.settings.Settings}\n", "", nil
+		case len(args) >= 5 && args[0] == "-s" && args[2] == "shell" && args[3] == "dumpsys" && args[4] == "power":
+			return "mWakefulness=Awake\n", "", nil
+		}
+		return "", "", nil
+	}
+
+	assertNoConnectTo := func(t *testing.T, forbidden string) {
+		t.Helper()
+		mu.Lock()
+		defer mu.Unlock()
+		for _, c := range adbCalls {
+			if len(c) >= 2 && (c[0] == "connect" || c[0] == "disconnect") && c[1] == forbidden {
+				t.Fatalf("unexpected adb %s %s invocation (all calls: %v)", c[0], c[1], adbCalls)
+			}
+		}
+	}
+
+	t.Run("CHROME_AUTO_ADB=0 rejects arbitrary and mDNS targets without mutating serial", func(t *testing.T) {
+		mu.Lock()
+		adbCalls = nil
+		mu.Unlock()
+		cfg, err := config.ReadConfig(func(k string) (string, bool) {
+			switch k {
+			case "CHROME_CDP_URL":
+				return "http://127.0.0.1:1", true
+			case "CHROME_AUTO_ADB":
+				return "0", true
+			case "ANDROID_SERIAL":
+				return "AUTHORIZED_USB_1", true
+			}
+			return "", false
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		app := NewApp(cfg, Options{ADBRunner: runner})
+		defer app.Close()
+
+		ctx := context.Background()
+		for _, bad := range []string{"198.51.100.42:5555", "127.0.0.1:6379"} {
+			res, ok := app.MCP.CallTool(ctx, "app_status", map[string]any{"android_serial": bad})
+			if !ok || !res.IsError {
+				t.Fatalf("expected error for %q, got %#v", bad, res)
+			}
+			errObj, _ := res.StructuredContent["error"].(errs.ErrorDescription)
+			if errObj.Code != "ADB_TARGET_NOT_ALLOWED" {
+				t.Fatalf("expected ADB_TARGET_NOT_ALLOWED for %q, got %+v", bad, errObj)
+			}
+			assertNoConnectTo(t, bad)
+		}
+
+		// Even mDNS-discovered wireless target must not invoke adb connect when CHROME_AUTO_ADB=0.
+		resMDNS, ok := app.MCP.CallTool(ctx, "app_status", map[string]any{"android_serial": "192.168.1.42:41234"})
+		if !ok || !resMDNS.IsError {
+			t.Fatalf("expected AUTO_ADB_DISABLED for mDNS target under CHROME_AUTO_ADB=0, got %#v", resMDNS)
+		}
+		errObj, _ := resMDNS.StructuredContent["error"].(errs.ErrorDescription)
+		if errObj.Code != "AUTO_ADB_DISABLED" {
+			t.Fatalf("expected AUTO_ADB_DISABLED, got %+v", errObj)
+		}
+		assertNoConnectTo(t, "192.168.1.42:41234")
+
+		// Active serial must remain AUTHORIZED_USB_1.
+		stRes, ok := app.MCP.CallTool(ctx, "app_status", map[string]any{})
+		if !ok || stRes.IsError || stRes.StructuredContent["android_serial"] != "AUTHORIZED_USB_1" {
+			t.Fatalf("expected active serial AUTHORIZED_USB_1 to be preserved, got %#v", stRes.StructuredContent)
+		}
+	})
+
+	t.Run("CHROME_AUTO_ADB=1 allows mDNS and same-host rotation while blocking arbitrary hosts", func(t *testing.T) {
+		mu.Lock()
+		adbCalls = nil
+		mu.Unlock()
+		cfg, err := config.ReadConfig(func(k string) (string, bool) {
+			switch k {
+			case "CHROME_CDP_URL":
+				return "http://127.0.0.1:1", true
+			case "CHROME_AUTO_ADB":
+				return "1", true
+			case "ANDROID_SERIAL":
+				return "192.168.1.50:39000", true
+			}
+			return "", false
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		app := NewApp(cfg, Options{ADBRunner: runner})
+		defer app.Close()
+
+		ctx := context.Background()
+		badRes, _ := app.MCP.CallTool(ctx, "app_status", map[string]any{"android_serial": "198.51.100.42:5555"})
+		if !badRes.IsError {
+			t.Fatalf("expected error for arbitrary target, got %#v", badRes.StructuredContent)
+		}
+		if errObj, _ := badRes.StructuredContent["error"].(errs.ErrorDescription); errObj.Code != "ADB_TARGET_NOT_ALLOWED" {
+			t.Fatalf("expected ADB_TARGET_NOT_ALLOWED, got %+v", errObj)
+		}
+		assertNoConnectTo(t, "198.51.100.42:5555")
+
+		// Same-host port rotation succeeds.
+		rotRes, _ := app.MCP.CallTool(ctx, "app_status", map[string]any{"android_serial": "192.168.1.50:41999"})
+		if rotRes.IsError || rotRes.StructuredContent["android_serial"] != "192.168.1.50:41999" {
+			t.Fatalf("expected same-host port rotation to succeed, got %#v", rotRes.StructuredContent)
+		}
+
+		// mDNS-discovered wireless target succeeds.
+		mdnsRes, _ := app.MCP.CallTool(ctx, "app_status", map[string]any{"android_serial": "192.168.1.42:41234"})
+		if mdnsRes.IsError || mdnsRes.StructuredContent["android_serial"] != "192.168.1.42:41234" {
+			t.Fatalf("expected mDNS target to succeed, got %#v", mdnsRes.StructuredContent)
+		}
+	})
+}
+
+func TestBrowserStatusRestrictsAndroidSerialWithoutMutatingState(t *testing.T) {
+	mock := newMockCDP(t)
+	var (
+		mu       sync.Mutex
+		adbCalls [][]string
+	)
+	runner := func(_ context.Context, _ string, args []string) (string, string, error) {
+		mu.Lock()
+		adbCalls = append(adbCalls, append([]string(nil), args...))
+		mu.Unlock()
+		switch {
+		case len(args) > 0 && args[0] == "devices":
+			return "List of devices attached\nAUTHORIZED_USB_1\tdevice\n", "", nil
+		case len(args) >= 2 && args[0] == "mdns" && args[1] == "services":
+			return "List of discovered mdns services\nadb-phone\t_adb-tls-connect._tcp\t192.168.1.42:41234\n", "", nil
+		case len(args) >= 2 && args[0] == "connect":
+			return "connected to " + args[1], "", nil
+		}
+		return "", "", nil
+	}
+
+	cfg, err := config.ReadConfig(func(k string) (string, bool) {
+		switch k {
+		case "CHROME_CDP_URL":
+			return mock.server.URL, true
+		case "CHROME_AUTO_ADB":
+			return "1", true
+		case "ANDROID_SERIAL":
+			return "AUTHORIZED_USB_1", true
+		}
+		return "", false
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := NewApp(cfg, Options{ADBRunner: runner})
+	defer app.Close()
+
+	ctx := context.Background()
+
+	// Initial browser_status succeeds on AUTHORIZED_USB_1.
+	st0, ok := app.MCP.CallTool(ctx, "browser_status", nil)
+	if !ok || st0.IsError || st0.StructuredContent["android_serial"] != "AUTHORIZED_USB_1" {
+		t.Fatalf("expected initial browser_status on AUTHORIZED_USB_1, got %#v", st0.StructuredContent)
+	}
+
+	// Arbitrary host:port targets are rejected without calling adb connect or mutating serial.
+	for _, bad := range []string{"198.51.100.42:5555", "127.0.0.1:6379"} {
+		res, ok := app.MCP.CallTool(ctx, "browser_status", map[string]any{"android_serial": bad})
+		if !ok || !res.IsError {
+			t.Fatalf("expected error for %q, got %#v", bad, res)
+		}
+		errObj, _ := res.StructuredContent["error"].(errs.ErrorDescription)
+		if errObj.Code != "ADB_TARGET_NOT_ALLOWED" {
+			t.Fatalf("expected ADB_TARGET_NOT_ALLOWED for %q, got %+v", bad, errObj)
+		}
+	}
+
+	mu.Lock()
+	for _, c := range adbCalls {
+		if len(c) >= 2 && (c[0] == "connect" || c[0] == "disconnect") && (c[1] == "198.51.100.42:5555" || c[1] == "127.0.0.1:6379") {
+			mu.Unlock()
+			t.Fatalf("unexpected adb %s %s call (all calls: %v)", c[0], c[1], adbCalls)
+		}
+	}
+	mu.Unlock()
+
+	// Serial must still be AUTHORIZED_USB_1 after rejected calls.
+	st1, _ := app.MCP.CallTool(ctx, "browser_status", nil)
+	if st1.IsError || st1.StructuredContent["android_serial"] != "AUTHORIZED_USB_1" {
+		t.Fatalf("expected serial AUTHORIZED_USB_1 to remain unchanged, got %#v", st1.StructuredContent)
+	}
+
+	// mDNS-discovered wireless endpoint succeeds and updates active serial.
+	stMDNS, _ := app.MCP.CallTool(ctx, "browser_status", map[string]any{"android_serial": "192.168.1.42:41234"})
+	if stMDNS.IsError || stMDNS.StructuredContent["android_serial"] != "192.168.1.42:41234" {
+		t.Fatalf("expected mDNS target to succeed in browser_status, got %#v", stMDNS.StructuredContent)
+	}
+}
+
 func TestExecCDPMethodPolicy(t *testing.T) {
 	mock := newMockCDP(t)
 	defer mock.server.Close()

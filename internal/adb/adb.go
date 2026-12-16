@@ -93,9 +93,34 @@ type ForwardResult struct {
 	Port   int
 }
 
+// ResolveOptions controls ADB device selection, wireless target validation, and auto-connect behavior.
+type ResolveOptions struct {
+	// ConfiguredSerial is the operator-configured ANDROID_SERIAL baseline (trusted).
+	ConfiguredSerial string
+	// RequestedSerial is an untrusted client-supplied android_serial (e.g. from MCP tool args).
+	RequestedSerial string
+	// AllowedHosts is an operator-configured allowlist of wireless ADB hosts/IPs (CHROME_ALLOWED_ADB_HOSTS).
+	AllowedHosts []string
+	// AutoADB reports whether automatic adb disconnect/connect is enabled (CHROME_AUTO_ADB).
+	AutoADB bool
+	// Reconnect forces disconnect+connect for wireless targets.
+	Reconnect bool
+}
+
 // ResolveDevice locates and connects to an authorized ADB device (including mDNS wireless discovery
 // and port-rotation fallback when an explicit wireless IP:port goes stale).
 func ResolveDevice(ctx context.Context, configuredSerial string, run Runner, reconnect bool) (string, error) {
+	return ResolveDeviceWithOptions(ctx, ResolveOptions{
+		ConfiguredSerial: configuredSerial,
+		AutoADB:          true,
+		Reconnect:        reconnect,
+	}, run)
+}
+
+// ResolveDeviceWithOptions locates and connects to an authorized ADB device while validating
+// untrusted client-supplied android_serial targets against adb devices, mDNS services,
+// the operator-configured ANDROID_SERIAL host, and CHROME_ALLOWED_ADB_HOSTS.
+func ResolveDeviceWithOptions(ctx context.Context, opts ResolveOptions, run Runner) (string, error) {
 	if run == nil {
 		run = DefaultRunner
 	}
@@ -109,9 +134,30 @@ func ResolveDevice(ctx context.Context, configuredSerial string, run Runner, rec
 		return run(tctx, "adb", args)
 	}
 
-	serial := strings.TrimSpace(configuredSerial)
+	requested := strings.TrimSpace(opts.RequestedSerial)
+	configured := strings.TrimSpace(opts.ConfiguredSerial)
+	serial := configured
 	alreadyConnected := false
-	if serial == "" {
+
+	if requested != "" {
+		isWireless, inDevices, err := validateRequestedTarget(runADB, requested, configured, opts.AllowedHosts)
+		if err != nil {
+			return "", err
+		}
+		if isWireless && !opts.AutoADB {
+			if inDevices && !opts.Reconnect {
+				alreadyConnected = true
+			} else {
+				return "", errs.New(
+					"AUTO_ADB_DISABLED",
+					"Connecting or reconnecting wireless ADB targets requires CHROME_AUTO_ADB=1.",
+					"Enable CHROME_AUTO_ADB=1 or connect the device manually with adb connect.",
+					map[string]any{"target": requested},
+				)
+			}
+		}
+		serial = requested
+	} else if serial == "" {
 		stdout, _, err := runADB(5*time.Second, "devices")
 		if err != nil {
 			return "", wrapADBError(err)
@@ -124,7 +170,7 @@ func ResolveDevice(ctx context.Context, configuredSerial string, run Runner, rec
 				if mdnsOut, _, merr := runADB(2500*time.Millisecond, "mdns", "services"); merr == nil {
 					mdnsServices = parseMDNSServices(mdnsOut)
 					connectable = connectableMDNSServices(mdnsServices)
-					if len(connectable) > 0 && uniqueMDNSDevice(connectable) {
+					if opts.AutoADB && len(connectable) > 0 && uniqueMDNSDevice(connectable) {
 						for _, svc := range connectable {
 							cOut, cStderr, cErr := runADB(5*time.Second, "connect", svc.Address)
 							if adbConnectFailed(cOut, cStderr, cErr) {
@@ -171,10 +217,22 @@ func ResolveDevice(ctx context.Context, configuredSerial string, run Runner, rec
 		} else {
 			serial = devices[0]
 		}
+	} else {
+		_, _, isWireless, parseErr := parseWirelessTarget(serial)
+		if isWireless && parseErr != nil {
+			return "", parseErr
+		}
+		if isWireless && !opts.AutoADB {
+			alreadyConnected = true
+		}
 	}
 
-	if wirelessPattern.MatchString(serial) && !alreadyConnected {
-		if reconnect {
+	_, _, isWireless, parseErr := parseWirelessTarget(serial)
+	if isWireless && parseErr != nil {
+		return "", parseErr
+	}
+	if isWireless && !alreadyConnected {
+		if opts.Reconnect {
 			_, stderr, err := runADB(5*time.Second, "disconnect", serial)
 			if err != nil {
 				if ctx.Err() != nil || (!noDevicePattern.MatchString(stderr) && !noDevicePattern.MatchString(err.Error())) {
@@ -188,7 +246,7 @@ func ResolveDevice(ctx context.Context, configuredSerial string, run Runner, rec
 			if mdnsOut, _, merr := runADB(2500*time.Millisecond, "mdns", "services"); merr == nil {
 				var sameHostSvcs []MDNSService
 				for _, svc := range connectableMDNSServices(parseMDNSServices(mdnsOut)) {
-					if sameHost(svc.Address, serial) && svc.Address != serial {
+					if sameHost(svc.Address, serial) && !sameEndpoint(svc.Address, serial) {
 						sameHostSvcs = append(sameHostSvcs, svc)
 					}
 				}
@@ -220,6 +278,17 @@ func ResolveDevice(ctx context.Context, configuredSerial string, run Runner, rec
 
 // ForwardChrome wakes Chrome on the target Android device and establishes local ADB port forwarding.
 func ForwardChrome(ctx context.Context, cfg config.Config, run Runner, reconnect bool) (ForwardResult, error) {
+	return ForwardChromeWithOptions(ctx, cfg, ResolveOptions{
+		ConfiguredSerial: cfg.Serial,
+		AllowedHosts:     cfg.AllowedADBHosts,
+		AutoADB:          cfg.AutoADB,
+		Reconnect:        reconnect,
+	}, run)
+}
+
+// ForwardChromeWithOptions wakes Chrome on the target Android device using explicit ResolveOptions
+// and establishes local ADB port forwarding.
+func ForwardChromeWithOptions(ctx context.Context, cfg config.Config, opts ResolveOptions, run Runner) (ForwardResult, error) {
 	if run == nil {
 		run = DefaultRunner
 	}
@@ -233,7 +302,7 @@ func ForwardChrome(ctx context.Context, cfg config.Config, run Runner, reconnect
 	}
 	u, _ := url.Parse(cfg.Endpoint)
 
-	serial, err := ResolveDevice(ctx, cfg.Serial, run, reconnect)
+	serial, err := ResolveDeviceWithOptions(ctx, opts, run)
 	if err != nil {
 		return ForwardResult{}, err
 	}
@@ -335,13 +404,141 @@ func adbConnectFailed(stdout, stderr string, err error) bool {
 	return connectFailPattern.MatchString(stdout) || connectFailPattern.MatchString(stderr)
 }
 
+func targetNotAllowedError(target, reason string) error {
+	msg := fmt.Sprintf("ADB target %q is not allowed.", target)
+	if reason != "" {
+		msg = fmt.Sprintf("ADB target %q is not allowed: %s", target, reason)
+	}
+	return errs.New(
+		"ADB_TARGET_NOT_ALLOWED",
+		msg,
+		"Use an already authorized device from adb devices, an endpoint advertised by adb mdns services, or configure ANDROID_SERIAL / CHROME_ALLOWED_ADB_HOSTS in the MCP server environment.",
+		map[string]any{"target": target},
+	)
+}
+
+func parseWirelessTarget(serial string) (host string, port int, isWireless bool, err error) {
+	s := strings.TrimSpace(serial)
+	if s == "" {
+		return "", 0, false, nil
+	}
+	h, pStr, splitErr := net.SplitHostPort(s)
+	if splitErr != nil {
+		if wirelessPattern.MatchString(s) {
+			return "", 0, true, targetNotAllowedError(s, "invalid host:port format.")
+		}
+		return "", 0, false, nil
+	}
+	if h == "" || strings.ContainsAny(h, " \t\r\n") {
+		return "", 0, true, targetNotAllowedError(s, "invalid host.")
+	}
+	p, perr := strconv.ParseUint(pStr, 10, 16)
+	if perr != nil || p < 1 || p > 65535 {
+		return "", 0, true, targetNotAllowedError(s, "port must be between 1 and 65535.")
+	}
+	return h, int(p), true, nil
+}
+
+func validateRequestedTarget(
+	runADB func(timeout time.Duration, args ...string) (string, string, error),
+	requested, configured string,
+	allowedHosts []string,
+) (isWireless bool, inDevices bool, err error) {
+	host, _, wireless, parseErr := parseWirelessTarget(requested)
+	if parseErr != nil {
+		return true, false, parseErr
+	}
+
+	if !wireless {
+		if configured != "" && requested == configured {
+			return false, true, nil
+		}
+		stdout, _, derr := runADB(5*time.Second, "devices")
+		if derr != nil {
+			return false, false, wrapADBError(derr)
+		}
+		for _, dev := range parseAuthorizedDevices(stdout) {
+			if dev == requested {
+				return false, true, nil
+			}
+		}
+		return false, false, targetNotAllowedError(requested, "device is not an authorized entry in adb devices.")
+	}
+
+	// Wireless target: check adb devices first so we also know if it is already connected.
+	if stdout, _, derr := runADB(5*time.Second, "devices"); derr == nil {
+		for _, dev := range parseAuthorizedDevices(stdout) {
+			if dev == requested || sameEndpoint(dev, requested) {
+				return true, true, nil
+			}
+		}
+	}
+
+	// Allow same host as operator-configured ANDROID_SERIAL (wireless port rotation).
+	if configured != "" && sameHost(requested, configured) {
+		return true, false, nil
+	}
+
+	// Allow explicit operator-configured host allowlist (CHROME_ALLOWED_ADB_HOSTS).
+	if hostAllowed(host, allowedHosts) {
+		return true, false, nil
+	}
+
+	// Allow connectable endpoints advertised by adb mdns services.
+	if mdnsOut, _, merr := runADB(2500*time.Millisecond, "mdns", "services"); merr == nil {
+		for _, svc := range connectableMDNSServices(parseMDNSServices(mdnsOut)) {
+			if svc.Address == requested || sameEndpoint(svc.Address, requested) {
+				return true, false, nil
+			}
+		}
+	}
+
+	return true, false, targetNotAllowedError(requested, "not an authorized ADB device, mDNS-discovered wireless endpoint, or allowlisted host.")
+}
+
+func hostsEqual(a, b string) bool {
+	ha := strings.TrimSpace(a)
+	hb := strings.TrimSpace(b)
+	if strings.HasPrefix(ha, "[") && strings.HasSuffix(ha, "]") {
+		ha = ha[1 : len(ha)-1]
+	}
+	if strings.HasPrefix(hb, "[") && strings.HasSuffix(hb, "]") {
+		hb = hb[1 : len(hb)-1]
+	}
+	if ha == "" || hb == "" {
+		return false
+	}
+	if ipA, ipB := net.ParseIP(ha), net.ParseIP(hb); ipA != nil && ipB != nil {
+		return ipA.Equal(ipB)
+	}
+	return strings.EqualFold(ha, hb)
+}
+
+func hostAllowed(host string, allowedHosts []string) bool {
+	for _, allowed := range allowedHosts {
+		if hostsEqual(host, allowed) {
+			return true
+		}
+	}
+	return false
+}
+
 func sameHost(a, b string) bool {
 	ha, _, errA := net.SplitHostPort(strings.TrimSpace(a))
 	hb, _, errB := net.SplitHostPort(strings.TrimSpace(b))
 	if errA != nil || errB != nil {
 		return false
 	}
-	return strings.EqualFold(ha, hb)
+	return hostsEqual(ha, hb)
+}
+
+func sameEndpoint(a, b string) bool {
+	ha, pa, okA, errA := parseWirelessTarget(a)
+	hb, pb, okB, errB := parseWirelessTarget(b)
+	if errA != nil || errB != nil || !okA || !okB {
+		return false
+	}
+	return pa == pb && hostsEqual(ha, hb)
 }
 
 func uniqueMDNSDevice(services []MDNSService) bool {

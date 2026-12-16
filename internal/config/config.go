@@ -15,6 +15,7 @@ type Config struct {
 	Endpoint             string
 	AutoADB              bool
 	Serial               string
+	AllowedADBHosts      []string
 	Package              string
 	Socket               string
 	ToolMode             string
@@ -180,10 +181,31 @@ func ReadConfig(lookup func(string) (string, bool)) (Config, error) {
 	}
 	serial, _ := get("ANDROID_SERIAL")
 
+	var allowedADBHosts []string
+	if raw, ok := get("CHROME_ALLOWED_ADB_HOSTS"); ok {
+		for _, part := range strings.Split(raw, ",") {
+			h := strings.TrimSpace(part)
+			if h == "" {
+				continue
+			}
+			if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
+				h = h[1 : len(h)-1]
+			}
+			if h == "" || strings.ContainsAny(h, " \t\r\n/") {
+				return Config{}, fmt.Errorf("CHROME_ALLOWED_ADB_HOSTS must be a comma-separated list of hostnames or IP addresses.")
+			}
+			allowedADBHosts = append(allowedADBHosts, h)
+		}
+		if len(allowedADBHosts) == 0 {
+			return Config{}, fmt.Errorf("CHROME_ALLOWED_ADB_HOSTS must be a comma-separated list of hostnames or IP addresses.")
+		}
+	}
+
 	return Config{
 		Endpoint:             endpoint,
 		AutoADB:              autoADB,
 		Serial:               serial,
+		AllowedADBHosts:      allowedADBHosts,
 		Package:              pkg,
 		Socket:               socket,
 		ToolMode:             toolMode,

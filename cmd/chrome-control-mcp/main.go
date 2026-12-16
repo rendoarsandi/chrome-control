@@ -23,6 +23,7 @@ Configuration:
   CHROME_CDP_URL             Default: http://127.0.0.1:9222
   CHROME_AUTO_ADB            1 (default) or 0 to disable Android recovery
   ANDROID_SERIAL             Explicit ADB device when multiple devices exist
+  CHROME_ALLOWED_ADB_HOSTS   Optional comma-separated allowlist of wireless ADB hosts/IPs
   CHROME_ANDROID_PACKAGE     Default: com.android.chrome
   CHROME_DEVTOOLS_SOCKET     Default: chrome_devtools_remote
   CHROME_ACTION_TIMEOUT_MS   Default: 8000
