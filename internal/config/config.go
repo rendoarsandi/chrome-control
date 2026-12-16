@@ -19,6 +19,7 @@ type Config struct {
 	ToolMode       string
 	SnapshotFormat       string
 	AllowConsoleMessages bool
+	AllowLocalHTTP       bool
 	HelperFiles          []string
 	FlowDir        string
 	ActionTimeout  int // milliseconds
@@ -91,6 +92,14 @@ func ReadConfig(lookup func(string) (string, bool)) (Config, error) {
 		allowConsoleMessages = v == "1"
 	}
 
+	allowLocalHTTP := false
+	if v, ok := get("CHROME_ALLOW_LOCAL_HTTP"); ok {
+		if v != "0" && v != "1" {
+			return Config{}, fmt.Errorf("CHROME_ALLOW_LOCAL_HTTP must be 0 or 1.")
+		}
+		allowLocalHTTP = v == "1"
+	}
+
 	var helperFiles []string
 	if raw, ok := get("CHROME_HELPER_FILES"); ok {
 		if err := json.Unmarshal([]byte(raw), &helperFiles); err != nil {
@@ -137,6 +146,7 @@ func ReadConfig(lookup func(string) (string, bool)) (Config, error) {
 		ToolMode:             toolMode,
 		SnapshotFormat:       snapshotFormat,
 		AllowConsoleMessages: allowConsoleMessages,
+		AllowLocalHTTP:       allowLocalHTTP,
 		HelperFiles:          helperFiles,
 		FlowDir:        flowDir,
 		ActionTimeout:  actionTimeout,
