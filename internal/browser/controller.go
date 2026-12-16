@@ -262,18 +262,22 @@ type snapshotFrameEntry struct {
 
 // Options configures a BrowserController.
 type Options struct {
-	RepairForward bool
-	SelectedTab   string
-	FlowStore     *flow.Store
-	ADBRunner     adb.Runner
+	RepairForward   bool
+	SelectedTab     string
+	FlowStore       *flow.Store
+	ADBRunner       adb.Runner
+	OperatorSerial  string
+	RequestedSerial string
 }
 
 // BrowserController manages a direct CDP connection to Chrome, tabs, snapshots, actions, and auxiliary tools.
 type BrowserController struct {
-	Config        config.Config
-	FlowStore     *flow.Store
-	adbRunner     adb.Runner
-	repairForward bool
+	Config          config.Config
+	FlowStore       *flow.Store
+	adbRunner       adb.Runner
+	repairForward   bool
+	operatorSerial  string
+	requestedSerial string
 
 	prefix   string
 	sequence atomic.Int64
@@ -312,11 +316,17 @@ func NewController(cfg config.Config, opts Options) *BrowserController {
 	if fs == nil {
 		fs = flow.NewStore(cfg.FlowDir)
 	}
+	opSerial := strings.TrimSpace(opts.OperatorSerial)
+	if opSerial == "" {
+		opSerial = strings.TrimSpace(cfg.Serial)
+	}
 	return &BrowserController{
 		Config:            cfg,
 		FlowStore:         fs,
 		adbRunner:         opts.ADBRunner,
 		repairForward:     opts.RepairForward,
+		operatorSerial:    opSerial,
+		requestedSerial:   strings.TrimSpace(opts.RequestedSerial),
 		prefix:            hex.EncodeToString(b[:]),
 		selected:          opts.SelectedTab,
 		pages:             make(map[string]*PageState),
@@ -478,17 +488,39 @@ func (c *BrowserController) Connect(ctx context.Context) (*cdp.Client, error) {
 		return cdp.Dial(dctx, c.Config.Endpoint)
 	}
 
+	resolveOpts := func(reconnect bool) adb.ResolveOptions {
+		c.mu.Lock()
+		req := c.requestedSerial
+		cfgSerial := c.Config.Serial
+		opSerial := c.operatorSerial
+		allowed := append([]string(nil), c.Config.AllowedADBHosts...)
+		autoADB := c.Config.AutoADB
+		c.mu.Unlock()
+		baseline := cfgSerial
+		if req != "" {
+			baseline = opSerial
+		}
+		return adb.ResolveOptions{
+			ConfiguredSerial: baseline,
+			RequestedSerial:  req,
+			AllowedHosts:     allowed,
+			AutoADB:          autoADB,
+			Reconnect:        reconnect,
+		}
+	}
+
 	forwarded := false
 	if c.repairForward && c.Config.AutoADB && adb.CanForward(c.Config.Endpoint) {
-		res, err := adb.ForwardChrome(ctx, c.Config, c.adbRunner, true)
+		res, err := adb.ForwardChromeWithOptions(ctx, c.Config, resolveOpts(true), c.adbRunner)
 		if err != nil {
 			return nil, err
 		}
 		if res.Serial != "" {
 			c.mu.Lock()
-			if c.Config.Serial != "" && c.Config.Serial != res.Serial {
+			if c.requestedSerial != "" || (c.Config.Serial != "" && c.Config.Serial != res.Serial) {
 				c.Config.Serial = res.Serial
 			}
+			c.requestedSerial = ""
 			c.mu.Unlock()
 		}
 		forwarded = true
@@ -509,15 +541,16 @@ func (c *BrowserController) Connect(ctx context.Context) (*cdp.Client, error) {
 			)
 		}
 		if !forwarded {
-			res, ferr := adb.ForwardChrome(ctx, c.Config, c.adbRunner, false)
+			res, ferr := adb.ForwardChromeWithOptions(ctx, c.Config, resolveOpts(false), c.adbRunner)
 			if ferr != nil {
 				return nil, ferr
 			}
 			if res.Serial != "" {
 				c.mu.Lock()
-				if c.Config.Serial != "" && c.Config.Serial != res.Serial {
+				if c.requestedSerial != "" || (c.Config.Serial != "" && c.Config.Serial != res.Serial) {
 					c.Config.Serial = res.Serial
 				}
+				c.requestedSerial = ""
 				c.mu.Unlock()
 			}
 		}

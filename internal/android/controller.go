@@ -31,18 +31,19 @@ type Options struct {
 
 // Controller manages native Android app automation over ADB without requiring Chrome CDP.
 type Controller struct {
-	mu           sync.Mutex
-	cfg          config.Config
-	run          adb.Runner
-	runBytes     adb.BytesRunner
-	serial       string
-	screenW      int
-	screenH      int
-	snapSeq      int
-	lastSnapID   string
-	lastSnapshot map[string]any
-	refs         map[string]Element
-	lastElements []Element
+	mu             sync.Mutex
+	cfg            config.Config
+	operatorSerial string
+	run            adb.Runner
+	runBytes       adb.BytesRunner
+	serial         string
+	screenW        int
+	screenH        int
+	snapSeq        int
+	lastSnapID     string
+	lastSnapshot   map[string]any
+	refs           map[string]Element
+	lastElements   []Element
 }
 
 // NewController creates a new Android app controller.
@@ -64,10 +65,11 @@ func NewController(cfg config.Config, opts Options) *Controller {
 		}
 	}
 	return &Controller{
-		cfg:      cfg,
-		run:      run,
-		runBytes: runBytes,
-		refs:     make(map[string]Element),
+		cfg:            cfg,
+		operatorSerial: strings.TrimSpace(cfg.Serial),
+		run:            run,
+		runBytes:       runBytes,
+		refs:           make(map[string]Element),
 	}
 }
 
@@ -102,23 +104,48 @@ func (c *Controller) ClearRefs() {
 }
 
 func (c *Controller) ensureSerial(ctx context.Context, reconnect bool) (string, error) {
+	return c.resolveSerial(ctx, "", reconnect)
+}
+
+func (c *Controller) resolveSerial(ctx context.Context, requestedSerial string, reconnect bool) (string, error) {
+	req := strings.TrimSpace(requestedSerial)
 	c.mu.Lock()
 	cached := c.serial
 	configured := c.cfg.Serial
+	operatorSerial := c.operatorSerial
+	allowedHosts := append([]string(nil), c.cfg.AllowedADBHosts...)
+	autoADB := c.cfg.AutoADB
 	run := c.run
 	c.mu.Unlock()
 
-	if cached != "" && !reconnect {
+	if req == "" && cached != "" && !reconnect {
 		return cached, nil
 	}
-	serial, err := adb.ResolveDevice(ctx, configured, run, reconnect)
+
+	baseline := configured
+	if req != "" {
+		baseline = operatorSerial
+	}
+	serial, err := adb.ResolveDeviceWithOptions(ctx, adb.ResolveOptions{
+		ConfiguredSerial: baseline,
+		RequestedSerial:  req,
+		AllowedHosts:     allowedHosts,
+		AutoADB:          autoADB,
+		Reconnect:        reconnect,
+	}, run)
 	if err != nil {
 		return "", err
 	}
 	c.mu.Lock()
+	changed := c.serial != serial
 	c.serial = serial
-	if c.cfg.Serial != "" && c.cfg.Serial != serial {
+	if req != "" || (c.cfg.Serial != "" && c.cfg.Serial != serial) {
 		c.cfg.Serial = serial
+	}
+	if changed {
+		c.screenW = 0
+		c.screenH = 0
+		c.clearRefsLocked()
 	}
 	c.mu.Unlock()
 	return serial, nil
@@ -193,10 +220,7 @@ type StatusOptions struct {
 
 // Status checks ADB connectivity and inspects foreground app, screen size, and power/lock state.
 func (c *Controller) Status(ctx context.Context, opts StatusOptions) (map[string]any, error) {
-	if strings.TrimSpace(opts.AndroidSerial) != "" {
-		c.SetSerial(opts.AndroidSerial)
-	}
-	serial, err := c.ensureSerial(ctx, opts.Reconnect || strings.TrimSpace(opts.AndroidSerial) != "")
+	serial, err := c.resolveSerial(ctx, opts.AndroidSerial, opts.Reconnect)
 	if err != nil {
 		return nil, err
 	}

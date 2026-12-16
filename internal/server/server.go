@@ -41,28 +41,31 @@ type App struct {
 	MCP       *mcp.Server
 	FlowStore *flow.Store
 
-	mu         sync.Mutex
-	cfg        config.Config
-	adbRunner  adb.Runner
-	controller *browser.BrowserController
-	android    *android.Controller
-	executor   *execjs.BrowserExecutor
-	ops        map[string]opSpec
+	mu             sync.Mutex
+	cfg            config.Config
+	operatorSerial string
+	adbRunner      adb.Runner
+	controller     *browser.BrowserController
+	android        *android.Controller
+	executor       *execjs.BrowserExecutor
+	ops            map[string]opSpec
 }
 
 // NewApp initializes the chrome-control MCP server with all browser and Android app tools registered.
 func NewApp(cfg config.Config, opts Options) *App {
 	fs := flow.NewStore(cfg.FlowDir)
 	app := &App{
-		MCP:       mcp.NewServer("chrome-control", "3.1.0", serverInstructions),
-		FlowStore: fs,
-		cfg:       cfg,
-		adbRunner: opts.ADBRunner,
-		ops:       make(map[string]opSpec),
+		MCP:            mcp.NewServer("chrome-control", "3.1.0", serverInstructions),
+		FlowStore:      fs,
+		cfg:            cfg,
+		operatorSerial: strings.TrimSpace(cfg.Serial),
+		adbRunner:      opts.ADBRunner,
+		ops:            make(map[string]opSpec),
 	}
 	app.controller = browser.NewController(cfg, browser.Options{
-		FlowStore: fs,
-		ADBRunner: opts.ADBRunner,
+		FlowStore:      fs,
+		ADBRunner:      opts.ADBRunner,
+		OperatorSerial: app.operatorSerial,
 	})
 	app.android = android.NewController(cfg, android.Options{
 		ADBRunner:      opts.ADBRunner,
@@ -94,11 +97,13 @@ func (a *App) resetController(repairForward bool) *browser.BrowserController {
 		prevSelected = prev.SelectedTab()
 	}
 	cfg := a.cfg
+	opSerial := a.operatorSerial
 	next := browser.NewController(cfg, browser.Options{
-		RepairForward: repairForward,
-		SelectedTab:   prevSelected,
-		FlowStore:     a.FlowStore,
-		ADBRunner:     a.adbRunner,
+		RepairForward:  repairForward,
+		SelectedTab:    prevSelected,
+		FlowStore:      a.FlowStore,
+		ADBRunner:      a.adbRunner,
+		OperatorSerial: opSerial,
 	})
 	a.controller = next
 	a.mu.Unlock()
@@ -106,6 +111,42 @@ func (a *App) resetController(repairForward bool) *browser.BrowserController {
 		go prev.Disconnect()
 	}
 	return next
+}
+
+func (a *App) newCandidateController(repairForward bool, requestedSerial string) *browser.BrowserController {
+	a.mu.Lock()
+	prev := a.controller
+	prevSelected := ""
+	if prev != nil {
+		prevSelected = prev.SelectedTab()
+	}
+	cfg := a.cfg
+	opSerial := a.operatorSerial
+	a.mu.Unlock()
+	return browser.NewController(cfg, browser.Options{
+		RepairForward:   repairForward,
+		SelectedTab:     prevSelected,
+		FlowStore:       a.FlowStore,
+		ADBRunner:       a.adbRunner,
+		OperatorSerial:  opSerial,
+		RequestedSerial: requestedSerial,
+	})
+}
+
+func (a *App) promoteController(next *browser.BrowserController, resolvedSerial string) {
+	a.mu.Lock()
+	prev := a.controller
+	a.controller = next
+	if resolvedSerial != "" {
+		a.cfg.Serial = resolvedSerial
+	}
+	a.mu.Unlock()
+	if resolvedSerial != "" {
+		a.android.SetSerial(resolvedSerial)
+	}
+	if prev != nil && prev != next {
+		go prev.Disconnect()
+	}
 }
 
 func isSessionTimeout(err error) bool {
@@ -292,9 +333,11 @@ func (a *App) runTool(ctx context.Context, name string, args map[string]any, fn 
 		err    error
 	)
 
+	usingCandidate := false
 	if name == "browser_status" {
 		reconnect := argBool(args, "reconnect", false)
 		androidSerial, hasSerial := argString(args, "android_serial")
+		androidSerial = strings.TrimSpace(androidSerial)
 		if reconnect || (hasSerial && androidSerial != "") {
 			a.mu.Lock()
 			activeCfg := a.cfg
@@ -303,13 +346,10 @@ func (a *App) runTool(ctx context.Context, name string, args map[string]any, fn 
 				err = errs.New("AUTO_ADB_DISABLED", "Device selection requires automatic ADB forwarding.", "Enable CHROME_AUTO_ADB or manage the configured CDP tunnel yourself.", nil)
 			} else if hasSerial && androidSerial != "" && !adb.CanForward(activeCfg.Endpoint) {
 				err = errs.New("REMOTE_CDP_DEVICE_SELECTION", "android_serial cannot select a device for a remote CDP endpoint.", "Use a local HTTP or WebSocket ADB forwarding endpoint, or select the device through your remote tunnel.", nil)
+			} else if hasSerial && androidSerial != "" {
+				current = a.newCandidateController(true, androidSerial)
+				usingCandidate = true
 			} else {
-				if hasSerial && androidSerial != "" {
-					a.mu.Lock()
-					a.cfg.Serial = androidSerial
-					a.mu.Unlock()
-					a.android.SetSerial(androidSerial)
-				}
 				current = a.resetController(true)
 			}
 		}
@@ -343,13 +383,19 @@ func (a *App) runTool(ctx context.Context, name string, args map[string]any, fn 
 	}
 
 	if err == nil {
-		if rs := current.ResolvedSerial(); rs != "" {
+		rs := current.ResolvedSerial()
+		if usingCandidate {
+			a.promoteController(current, rs)
+		} else if rs != "" {
 			a.mu.Lock()
-			if a.cfg.Serial != "" && a.cfg.Serial != rs {
+			changed := a.cfg.Serial != "" && a.cfg.Serial != rs
+			if changed {
 				a.cfg.Serial = rs
-				a.android.SetSerial(rs)
 			}
 			a.mu.Unlock()
+			if changed {
+				a.android.SetSerial(rs)
+			}
 		}
 		if obsRaw, ok := output.StructuredContent["observation_error"].(errs.ErrorDescription); ok {
 			if errs.NeedsReconnectCode(obsRaw.Code, obsRaw.Message) {
@@ -374,7 +420,9 @@ func (a *App) runTool(ctx context.Context, name string, args map[string]any, fn 
 			}
 		}
 	}
-	if errs.NeedsReconnect(err) {
+	if usingCandidate {
+		go current.Disconnect()
+	} else if errs.NeedsReconnect(err) {
 		a.resetController(false)
 	}
 	val := map[string]any{"ok": false}
@@ -407,8 +455,12 @@ func (a *App) registerTools() {
 				"endpoint":  cfg.Endpoint,
 				"tabs":      tabs,
 			}
-			if cfg.Serial != "" {
-				out["android_serial"] = cfg.Serial
+			serial := br.ResolvedSerial()
+			if serial == "" {
+				serial = cfg.Serial
+			}
+			if serial != "" {
+				out["android_serial"] = serial
 			}
 			return okResult(out), nil
 		},
