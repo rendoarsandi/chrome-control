@@ -493,7 +493,7 @@ func TestFetchMediaHTTPBlocksSSRFByDefault(t *testing.T) {
 
 	for _, path := range []string{"/internal-probe", "/redirect-probe"} {
 		t.Run(path, func(t *testing.T) {
-			_, _, err := media.FetchMediaHTTP(context.Background(), srv.URL+path, "", 5*time.Second, media.MaxMediaBytes)
+			_, _, err := media.FetchMediaHTTPWithOptions(context.Background(), srv.URL+path, "", 5*time.Second, media.MaxMediaBytes, media.FetchOptions{})
 			if err == nil {
 				t.Fatalf("expected %s to be blocked by SSRF filter", path)
 			}

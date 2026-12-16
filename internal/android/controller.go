@@ -1521,22 +1521,6 @@ func buildShellChunks(cmds []shellCmd, maxBytes int) []shellChunk {
 	return chunks
 }
 
-func batchTypeShellScripts(cmds []string, maxBytes int) []string {
-	if len(cmds) == 0 {
-		return nil
-	}
-	wrapped := make([]shellCmd, len(cmds))
-	for i, c := range cmds {
-		wrapped[i] = shellCmd{script: c, completedStepPos: -1}
-	}
-	chunks := buildShellChunks(wrapped, maxBytes)
-	out := make([]string, len(chunks))
-	for i, ch := range chunks {
-		out[i] = ch.script
-	}
-	return out
-}
-
 // encodeInputText formats printable ASCII for `adb shell input text` safely through /system/bin/sh.
 func encodeInputText(s string) string {
 	// Android's `input text` interprets `%s` as space. Single-quoting prevents /system/bin/sh expansion.

@@ -107,16 +107,6 @@ type ResolveOptions struct {
 	Reconnect bool
 }
 
-// ResolveDevice locates and connects to an authorized ADB device (including mDNS wireless discovery
-// and port-rotation fallback when an explicit wireless IP:port goes stale).
-func ResolveDevice(ctx context.Context, configuredSerial string, run Runner, reconnect bool) (string, error) {
-	return ResolveDeviceWithOptions(ctx, ResolveOptions{
-		ConfiguredSerial: configuredSerial,
-		AutoADB:          true,
-		Reconnect:        reconnect,
-	}, run)
-}
-
 // ResolveDeviceWithOptions locates and connects to an authorized ADB device while validating
 // untrusted client-supplied android_serial targets against adb devices, mDNS services,
 // the operator-configured ANDROID_SERIAL host, and CHROME_ALLOWED_ADB_HOSTS.
@@ -274,16 +264,6 @@ func ResolveDeviceWithOptions(ctx context.Context, opts ResolveOptions, run Runn
 		}
 	}
 	return serial, nil
-}
-
-// ForwardChrome wakes Chrome on the target Android device and establishes local ADB port forwarding.
-func ForwardChrome(ctx context.Context, cfg config.Config, run Runner, reconnect bool) (ForwardResult, error) {
-	return ForwardChromeWithOptions(ctx, cfg, ResolveOptions{
-		ConfiguredSerial: cfg.Serial,
-		AllowedHosts:     cfg.AllowedADBHosts,
-		AutoADB:          cfg.AutoADB,
-		Reconnect:        reconnect,
-	}, run)
 }
 
 // ForwardChromeWithOptions wakes Chrome on the target Android device using explicit ResolveOptions
