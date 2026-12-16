@@ -1306,14 +1306,179 @@ func (c *BrowserController) Evaluate(ctx context.Context, tabID, frameID, expres
 	return out, nil
 }
 
+var safeExecCDPMethods = map[string]struct{}{
+	// DOM (read-only inspection and viewport scrolling)
+	"DOM.enable":                 {},
+	"DOM.disable":                {},
+	"DOM.getDocument":            {},
+	"DOM.describeNode":           {},
+	"DOM.querySelector":          {},
+	"DOM.querySelectorAll":       {},
+	"DOM.getAttributes":          {},
+	"DOM.getOuterHTML":           {},
+	"DOM.getBoxModel":            {},
+	"DOM.getContentQuads":        {},
+	"DOM.getNodeForLocation":     {},
+	"DOM.getFrameOwner":          {},
+	"DOM.resolveNode":            {},
+	"DOM.requestNode":            {},
+	"DOM.requestChildNodes":      {},
+	"DOM.scrollIntoViewIfNeeded": {},
+	"DOM.performSearch":          {},
+	"DOM.getSearchResults":       {},
+	"DOM.discardSearchResults":   {},
+	"DOM.getContainerForNode":    {},
+	"DOM.getTopLayerElements":    {},
+
+	// CSS (read-only style inspection)
+	"CSS.enable":                  {},
+	"CSS.disable":                 {},
+	"CSS.getComputedStyleForNode": {},
+	"CSS.getMatchedStylesForNode": {},
+	"CSS.getInlineStylesForNode":  {},
+	"CSS.getStyleSheetText":       {},
+	"CSS.getBackgroundColors":     {},
+	"CSS.getPlatformFontsForNode": {},
+	"CSS.getMediaQueries":         {},
+	"CSS.getLayersForNode":        {},
+
+	// Page (read-only page metadata, layout, and screenshots)
+	"Page.getLayoutMetrics":     {},
+	"Page.getFrameTree":         {},
+	"Page.getNavigationHistory": {},
+	"Page.getResourceTree":      {},
+	"Page.getAppManifest":       {},
+	"Page.getManifestIcons":     {},
+	"Page.bringToFront":         {},
+	"Page.captureScreenshot":    {},
+
+	// Accessibility (read-only AX tree inspection)
+	"Accessibility.enable":           {},
+	"Accessibility.disable":          {},
+	"Accessibility.getFullAXTree":    {},
+	"Accessibility.getPartialAXTree": {},
+	"Accessibility.getRootAXNode":    {},
+	"Accessibility.getChildAXNodes":  {},
+	"Accessibility.queryAXTree":      {},
+
+	// DOMSnapshot (read-only DOM snapshots)
+	"DOMSnapshot.captureSnapshot": {},
+	"DOMSnapshot.getSnapshot":     {},
+
+	// Performance (read-only runtime metrics)
+	"Performance.enable":     {},
+	"Performance.disable":    {},
+	"Performance.getMetrics": {},
+
+	// Overlay (visual debugging highlights on page)
+	"Overlay.enable":        {},
+	"Overlay.disable":       {},
+	"Overlay.highlightNode": {},
+	"Overlay.highlightRect": {},
+	"Overlay.highlightQuad": {},
+	"Overlay.hideHighlight": {},
+
+	// Network (safe page-scoped emulation/cache controls, no cookie/credential access)
+	"Network.emulateNetworkConditions": {},
+	"Network.setCacheDisabled":         {},
+}
+
+var execCDPCookieMethods = map[string]struct{}{
+	"Network.getAllCookies":       {},
+	"Network.getCookies":          {},
+	"Network.setCookie":           {},
+	"Network.setCookies":          {},
+	"Network.deleteCookies":       {},
+	"Network.clearBrowserCookies": {},
+	"Storage.getCookies":          {},
+	"Storage.setCookies":          {},
+	"Storage.clearCookies":        {},
+}
+
+func isASCIIAlpha(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidateExecCDPMethod enforces the explicit safe page-scoped CDP method policy
+// for ExecCDP and browser_exec's cdp() helper.
+func ValidateExecCDPMethod(method string, allowConsoleMessages bool) error {
+	if strings.HasPrefix(method, "Browser.") || strings.HasPrefix(method, "Target.") {
+		return errs.New(
+			"CDP_SCOPE_INVALID",
+			"CDP commands are scoped to the selected web page.",
+			"Use list_tabs(), new_tab(), select_tab() and close_tab() for tab management.",
+			map[string]any{"method": method},
+		)
+	}
+	if method == "DOM.setFileInputFiles" {
+		return errs.New(
+			"CDP_SCOPE_INVALID",
+			"CDP method DOM.setFileInputFiles is not permitted via cdp().",
+			"Use upload() (or browser_upload) for local file uploads.",
+			map[string]any{"method": method},
+		)
+	}
+	if method == "Page.setDownloadBehavior" {
+		return errs.New(
+			"CDP_SCOPE_INVALID",
+			"CDP method Page.setDownloadBehavior is not permitted via cdp().",
+			"Use downloads() (or browser_downloads) for managed downloads.",
+			map[string]any{"method": method},
+		)
+	}
+	if _, isCookie := execCDPCookieMethods[method]; isCookie {
+		return errs.New(
+			"CDP_SCOPE_INVALID",
+			fmt.Sprintf("CDP method %s is not permitted via cdp().", method),
+			"Use cookies() (or browser_cookies) for page-scoped cookie inspection and management.",
+			map[string]any{"method": method},
+		)
+	}
+	if method == "Runtime.enable" || method == "Debugger.enable" {
+		if !allowConsoleMessages {
+			return errs.New(
+				"CONSOLE_MESSAGES_DISABLED",
+				fmt.Sprintf("CDP %s is disabled by default because it can trigger website anti-DevTools scripts (such as redirecting tabs to about:blank).", method),
+				"Do not enable Runtime or Debugger unless the user explicitly asks for console/debugger inspection and sets CHROME_ALLOW_CONSOLE_MESSAGES=1 in the MCP server environment.",
+				map[string]any{"method": method},
+			)
+		}
+		return nil
+	}
+	if allowConsoleMessages && (method == "Runtime.disable" || method == "Debugger.disable") {
+		return nil
+	}
+	if suffix, ok := strings.CutPrefix(method, "Emulation."); ok && isASCIIAlpha(suffix) {
+		return nil
+	}
+	if _, ok := safeExecCDPMethods[method]; ok {
+		return nil
+	}
+	return errs.New(
+		"CDP_SCOPE_INVALID",
+		fmt.Sprintf("CDP method %s is not permitted by the safe page-scoped CDP policy.", method),
+		"Use a permitted read-only or Emulation.* page-scoped CDP method, or use managed tools such as upload(), downloads(), cookies(), route(), pdf(), or js().",
+		map[string]any{"method": method},
+	)
+}
+
 // ExecCDP sends a page-scoped CDP command directly on the selected tab's session.
 func (c *BrowserController) ExecCDP(ctx context.Context, tabID, frameID, method string, params map[string]any) (any, error) {
+	if err := ValidateExecCDPMethod(method, c.Config.AllowConsoleMessages); err != nil {
+		return nil, err
+	}
 	ps, id, err := c.Page(ctx, tabID, false)
 	if err != nil {
 		return nil, err
-	}
-	if strings.HasPrefix(method, "Browser.") || strings.HasPrefix(method, "Target.") {
-		return nil, errs.New("CDP_SCOPE_INVALID", "CDP commands are scoped to the selected web page.", "Use list_tabs(), new_tab(), select_tab() and close_tab() for tab management.", nil)
 	}
 	if frameID != "" && frameID != "frame_0" {
 		return nil, errs.New("FRAME_CDP_UNAVAILABLE", "This iframe shares its parent CDP session.", "Use js(expression, {frame_id}) for this iframe, or leave frame_id unset for page-scoped CDP commands.", nil)
