@@ -1,13 +1,21 @@
 package media_test
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/dop251/goja"
+	"github.com/rendoarsandi/chrome-control/internal/errs"
 	"github.com/rendoarsandi/chrome-control/internal/media"
+	"github.com/rendoarsandi/chrome-control/internal/safehttp"
 )
 
 func TestCountAndFindFrameMediaElementAt(t *testing.T) {
@@ -463,4 +471,50 @@ func TestInspectElementMediaJS(t *testing.T) {
 			t.Fatalf("unexpected playback flags: %+v", got)
 		}
 	})
+}
+
+func TestFetchMediaHTTPBlocksSSRFByDefault(t *testing.T) {
+	var internalHits atomic.Int32
+	var redirectHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/internal-probe":
+			internalHits.Add(1)
+			w.Header().Set("Content-Type", "audio/mpeg")
+			_, _ = w.Write([]byte("internal-secret-bytes"))
+		case "/redirect-probe":
+			redirectHits.Add(1)
+			http.Redirect(w, r, "/internal-probe", http.StatusFound)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	for _, path := range []string{"/internal-probe", "/redirect-probe"} {
+		t.Run(path, func(t *testing.T) {
+			_, _, err := media.FetchMediaHTTP(context.Background(), srv.URL+path, "", 5*time.Second, media.MaxMediaBytes)
+			if err == nil {
+				t.Fatalf("expected %s to be blocked by SSRF filter", path)
+			}
+			var ce *errs.ControlError
+			if !errors.As(err, &ce) || ce.Code != safehttp.ErrCodeTargetBlocked {
+				t.Fatalf("expected ControlError %s, got %v", safehttp.ErrCodeTargetBlocked, err)
+			}
+		})
+	}
+	if internalHits.Load() != 0 || redirectHits.Load() != 0 {
+		t.Fatalf("expected 0 hits on loopback server, got internal=%d redirect=%d", internalHits.Load(), redirectHits.Load())
+	}
+
+	// Explicit AllowLocalHTTP opt-in permits local fetches (including redirects within local server).
+	data, mimeType, err := media.FetchMediaHTTPWithOptions(context.Background(), srv.URL+"/redirect-probe", "", 5*time.Second, media.MaxMediaBytes, media.FetchOptions{
+		AllowLocalHTTP: true,
+	})
+	if err != nil {
+		t.Fatalf("expected AllowLocalHTTP fetch to succeed, got %v", err)
+	}
+	if string(data) != "internal-secret-bytes" || mimeType != "audio/mpeg" {
+		t.Fatalf("unexpected response: data=%q mime=%q", string(data), mimeType)
+	}
 }

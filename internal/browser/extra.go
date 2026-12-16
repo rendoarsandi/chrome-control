@@ -1404,14 +1404,15 @@ func (c *BrowserController) Flow(ctx context.Context, args FlowArgs) (map[string
 			}
 		}
 		return c.FlowStore.Run(ctx, flow.RunOptions{
-			Name:        args.Name,
-			Params:      args.Params,
-			Fields:      args.Fields,
-			Limit:       args.Limit,
-			Mode:        args.Mode,
-			PageFetcher: fetcher,
-			Timeout:     time.Duration(c.Config.ActionTimeout) * time.Millisecond,
-			Path:        args.Path,
+			Name:           args.Name,
+			Params:         args.Params,
+			Fields:         args.Fields,
+			Limit:          args.Limit,
+			Mode:           args.Mode,
+			PageFetcher:    fetcher,
+			Timeout:        time.Duration(c.Config.ActionTimeout) * time.Millisecond,
+			Path:           args.Path,
+			AllowLocalHTTP: c.Config.AllowLocalHTTP,
 		})
 	}
 
@@ -1981,7 +1982,9 @@ func (c *BrowserController) Media(ctx context.Context, args MediaArgs) (map[stri
 		}
 		if buf == nil {
 			timeoutMS := minInt(20000, maxInt(2000, c.Config.RequestTimeout-2000))
-			b, mt, err := media.FetchMediaHTTP(ctx, mediaURL, ps.currentURL(), time.Duration(timeoutMS)*time.Millisecond, media.MaxMediaBytes)
+			b, mt, err := media.FetchMediaHTTPWithOptions(ctx, mediaURL, ps.currentURL(), time.Duration(timeoutMS)*time.Millisecond, media.MaxMediaBytes, media.FetchOptions{
+				AllowLocalHTTP: c.Config.AllowLocalHTTP,
+			})
 			if err != nil {
 				return nil, err
 			}

@@ -3,12 +3,16 @@ package flow
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 
 	"github.com/rendoarsandi/chrome-control/internal/cdp"
+	"github.com/rendoarsandi/chrome-control/internal/errs"
+	"github.com/rendoarsandi/chrome-control/internal/safehttp"
 )
 
 func TestFlowSaveReplayAndDrift(t *testing.T) {
@@ -61,14 +65,15 @@ func TestFlowSaveReplayAndDrift(t *testing.T) {
 		t.Fatalf("expected had_credentials true")
 	}
 
-	// Reload from disk in a fresh store and replay via HTTP
+	// Reload from disk in a fresh store and replay via HTTP (explicitly allowing local httptest server).
 	store2 := NewStore(dir)
 	res, err := store2.Run(context.Background(), RunOptions{
-		Name:   "search",
-		Params: map[string]string{"q": "go"},
-		Fields: []string{"name", "downloads"},
-		Limit:  1,
-		Mode:   "http",
+		Name:           "search",
+		Params:         map[string]string{"q": "go"},
+		Fields:         []string{"name", "downloads"},
+		Limit:          1,
+		Mode:           "http",
+		AllowLocalHTTP: true,
 	})
 	if err != nil {
 		t.Fatalf("replay failed: %v", err)
@@ -191,5 +196,63 @@ func TestFlowCaptureFilteringEvictionAndCandidates(t *testing.T) {
 	}
 	if cands[0].RequestID != firstPartyID || cands[0].URL != fmt.Sprintf("https://api.example.com/v1/items?page=%d", total-1) {
 		t.Fatalf("unexpected candidate: %#v", cands[0])
+	}
+}
+
+func TestFlowRunBlocksSSRFByDefault(t *testing.T) {
+	var internalHits atomic.Int32
+	var redirectHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/internal-probe":
+			internalHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"secret":"leaked"}`))
+		case "/redirect-probe":
+			redirectHits.Add(1)
+			http.Redirect(w, r, "/internal-probe", http.StatusFound)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	store := NewStore(dir)
+	status := 200
+	saveFlow := func(name, path string) {
+		t.Helper()
+		cand := &CapturedRequest{
+			ID:           "r-" + name,
+			Method:       "GET",
+			URL:          srv.URL + path,
+			Status:       &status,
+			ResponseJSON: map[string]any{"secret": "leaked"},
+			HasJSON:      true,
+		}
+		if _, err := store.BuildAndSave(name, "probe", srv.URL, []*CapturedRequest{cand}, nil, "", nil, ""); err != nil {
+			t.Fatalf("save %s failed: %v", name, err)
+		}
+	}
+	saveFlow("direct-probe", "/internal-probe")
+	saveFlow("redirect-probe", "/redirect-probe")
+
+	for _, name := range []string{"direct-probe", "redirect-probe"} {
+		t.Run(name, func(t *testing.T) {
+			_, err := store.Run(context.Background(), RunOptions{
+				Name: name,
+				Mode: "http",
+			})
+			if err == nil {
+				t.Fatalf("expected %s to be blocked by SSRF filter", name)
+			}
+			var ce *errs.ControlError
+			if !errors.As(err, &ce) || ce.Code != safehttp.ErrCodeTargetBlocked {
+				t.Fatalf("expected ControlError %s, got %v", safehttp.ErrCodeTargetBlocked, err)
+			}
+		})
+	}
+	if internalHits.Load() != 0 || redirectHits.Load() != 0 {
+		t.Fatalf("expected 0 hits on loopback server, got internal=%d redirect=%d", internalHits.Load(), redirectHits.Load())
 	}
 }
