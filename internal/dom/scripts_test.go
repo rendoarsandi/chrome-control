@@ -218,7 +218,7 @@ type instrumentedCollectResult struct {
 		ScopeMatched      *bool            `json:"scope_matched"`
 	} `json:"result"`
 	ObsStamp string `json:"obsStamp"`
-	Counts struct {
+	Counts   struct {
 		GetBoundingClientRect   int            `json:"getBoundingClientRect"`
 		GetComputedStyle        int            `json:"getComputedStyle"`
 		MaxRectCallsPerElement  int            `json:"maxRectCallsPerElement"`
@@ -226,6 +226,8 @@ type instrumentedCollectResult struct {
 		BodyInnerText           int            `json:"bodyInnerText"`
 		ShadowInnerText         int            `json:"shadowInnerText"`
 		EmptyInnerText          int            `json:"emptyInnerText"`
+		QuerySelectorAllStar    int            `json:"querySelectorAllStar"`
+		ScrollPropReads         int            `json:"scrollPropReads"`
 		ScrollReadsByID         map[string]int `json:"scrollReadsById"`
 		StyleCallsByID          map[string]int `json:"styleCallsById"`
 	} `json:"counts"`
@@ -246,6 +248,8 @@ func (p *chromeTestPage) runInstrumentedCollect(t *testing.T, opts map[string]an
 			bodyInnerText: 0,
 			shadowInnerText: 0,
 			emptyInnerText: 0,
+			querySelectorAllStar: 0,
+			scrollPropReads: 0,
 			scrollReadsById: {},
 			styleCallsById: {},
 		};
@@ -253,9 +257,24 @@ func (p *chromeTestPage) runInstrumentedCollect(t *testing.T, opts map[string]an
 		const styleByEl = new Map();
 		const origRect = Element.prototype.getBoundingClientRect;
 		const origStyle = window.getComputedStyle;
+		const origDocQSA = Document.prototype.querySelectorAll;
+		const origElQSA = Element.prototype.querySelectorAll;
+		const origShadowQSA = ShadowRoot.prototype.querySelectorAll;
 		const bodyDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'innerText');
 		const scrollProps = ['scrollHeight', 'clientHeight', 'scrollWidth', 'clientWidth'];
 		const origScrollDescs = Object.fromEntries(scrollProps.map(prop => [prop, Object.getOwnPropertyDescriptor(Element.prototype, prop)]));
+		Document.prototype.querySelectorAll = function(sel) {
+			if (sel === '*') counts.querySelectorAllStar++;
+			return origDocQSA.apply(this, arguments);
+		};
+		Element.prototype.querySelectorAll = function(sel) {
+			if (sel === '*') counts.querySelectorAllStar++;
+			return origElQSA.apply(this, arguments);
+		};
+		ShadowRoot.prototype.querySelectorAll = function(sel) {
+			if (sel === '*') counts.querySelectorAllStar++;
+			return origShadowQSA.apply(this, arguments);
+		};
 		Element.prototype.getBoundingClientRect = function() {
 			counts.getBoundingClientRect++;
 			const n = (rectByEl.get(this) || 0) + 1;
@@ -276,6 +295,7 @@ func (p *chromeTestPage) runInstrumentedCollect(t *testing.T, opts map[string]an
 			Object.defineProperty(Element.prototype, prop, {
 				configurable: true,
 				get() {
+					counts.scrollPropReads++;
 					if (this.id) counts.scrollReadsById[this.id] = (counts.scrollReadsById[this.id] || 0) + 1;
 					return desc.get.call(this);
 				},
@@ -305,6 +325,9 @@ func (p *chromeTestPage) runInstrumentedCollect(t *testing.T, opts map[string]an
 		} finally {
 			Element.prototype.getBoundingClientRect = origRect;
 			window.getComputedStyle = origStyle;
+			Document.prototype.querySelectorAll = origDocQSA;
+			Element.prototype.querySelectorAll = origElQSA;
+			ShadowRoot.prototype.querySelectorAll = origShadowQSA;
 			for (const prop of scrollProps) {
 				Object.defineProperty(Element.prototype, prop, origScrollDescs[prop]);
 			}
@@ -700,6 +723,289 @@ func TestCollectDOMChromeParityAndReuse(t *testing.T) {
 			t.Fatalf("cap2 stamp mismatch: CollectDOMJS=%q ObservationStampJS=%q", cap2.Result.Stamp, cap2.ObsStamp)
 		}
 	})
+
+	t.Run("roles_button_zero_stage3_qsa_star_and_scroll_reads", func(t *testing.T) {
+		html := buildStage3BenchHTML(5000)
+		page := startHeadlessChromePage(t, html)
+
+		// Cold run: 1 querySelectorAll('*') for shadow-root discovery, 0 for Stage 3.
+		cold := page.runInstrumentedCollect(t, map[string]any{
+			"maxElements": 80,
+			"roles":       []string{"button"},
+		})
+		if len(cold.Result.Elements) != 30 {
+			t.Fatalf("expected 30 buttons, got %d", len(cold.Result.Elements))
+		}
+		if cold.Result.Stamp != cold.ObsStamp {
+			t.Fatalf("cold roles button stamp mismatch: %q != %q", cold.Result.Stamp, cold.ObsStamp)
+		}
+		if cold.Counts.QuerySelectorAllStar != 1 {
+			t.Fatalf("expected 1 cold querySelectorAll('*') (shadow discovery only, 0 in Stage 3), got %d", cold.Counts.QuerySelectorAllStar)
+		}
+		for _, id := range []string{"sp0", "sp1", "sp2"} {
+			if cold.Counts.ScrollReadsByID[id] != 0 {
+				t.Fatalf("expected 0 scroll reads on non-button container #%s, got %d", id, cold.Counts.ScrollReadsByID[id])
+			}
+		}
+
+		// Warm run: 0 querySelectorAll('*') calls and 0 scroll reads on non-button containers.
+		warm := page.runInstrumentedCollect(t, map[string]any{
+			"maxElements": 80,
+			"roles":       []string{"button"},
+		})
+		if len(warm.Result.Elements) != 30 {
+			t.Fatalf("expected 30 buttons on warm run, got %d", len(warm.Result.Elements))
+		}
+		if warm.Counts.QuerySelectorAllStar != 0 {
+			t.Fatalf("expected 0 warm querySelectorAll('*') calls for roles=[button], got %d", warm.Counts.QuerySelectorAllStar)
+		}
+		if warm.Counts.GetComputedStyle != 0 {
+			t.Fatalf("expected 0 getComputedStyle calls for roles=[button], got %d", warm.Counts.GetComputedStyle)
+		}
+		for _, id := range []string{"sp0", "sp1", "sp2"} {
+			if warm.Counts.ScrollReadsByID[id] != 0 {
+				t.Fatalf("expected 0 warm scroll reads on non-button container #%s, got %d", id, warm.Counts.ScrollReadsByID[id])
+			}
+		}
+	})
+
+	t.Run("large_dom_stage3_bounded_candidates_across_modes", func(t *testing.T) {
+		html := buildStage3BenchHTML(5000)
+		page := startHeadlessChromePage(t, html)
+
+		// Unfiltered sparse: discovers all 30 buttons + 3 scrollable panels with bounded scroll reads.
+		coldSparse := page.runInstrumentedCollect(t, map[string]any{"maxElements": 80})
+		if len(coldSparse.Result.Elements) != 33 {
+			t.Fatalf("expected 33 elements (30 buttons + 3 scroll panels), got %d", len(coldSparse.Result.Elements))
+		}
+		if coldSparse.Result.Stamp != coldSparse.ObsStamp {
+			t.Fatalf("cold sparse stamp mismatch: %q != %q", coldSparse.Result.Stamp, coldSparse.ObsStamp)
+		}
+		if coldSparse.Counts.QuerySelectorAllStar != 1 {
+			t.Fatalf("expected 1 cold querySelectorAll('*') (shadow discovery), got %d", coldSparse.Counts.QuerySelectorAllStar)
+		}
+		if coldSparse.Counts.ScrollPropReads > 500 {
+			t.Fatalf("expected O(K_candidates) scroll property reads (<=500), got %d", coldSparse.Counts.ScrollPropReads)
+		}
+
+		warmSparse := page.runInstrumentedCollect(t, map[string]any{"maxElements": 80})
+		if len(warmSparse.Result.Elements) != 33 {
+			t.Fatalf("expected 33 elements on warm sparse, got %d", len(warmSparse.Result.Elements))
+		}
+		if warmSparse.Counts.QuerySelectorAllStar != 0 {
+			t.Fatalf("expected 0 warm querySelectorAll('*') calls, got %d", warmSparse.Counts.QuerySelectorAllStar)
+		}
+		if warmSparse.Counts.ScrollPropReads > 500 {
+			t.Fatalf("expected O(K_candidates) warm scroll property reads (<=500), got %d", warmSparse.Counts.ScrollPropReads)
+		}
+
+		// viewport_only: discovers 10 viewport buttons + 3 viewport scroll panels.
+		vp := page.runInstrumentedCollect(t, map[string]any{"maxElements": 80, "viewportOnly": true})
+		if len(vp.Result.Elements) != 13 {
+			t.Fatalf("expected 13 viewport-only elements (10 buttons + 3 scroll panels), got %d", len(vp.Result.Elements))
+		}
+		if vp.Result.Stamp != vp.ObsStamp {
+			t.Fatalf("viewport_only stamp mismatch: %q != %q", vp.Result.Stamp, vp.ObsStamp)
+		}
+		if vp.Counts.QuerySelectorAllStar != 0 {
+			t.Fatalf("expected 0 querySelectorAll('*') calls for viewport_only, got %d", vp.Counts.QuerySelectorAllStar)
+		}
+		if vp.Counts.ScrollPropReads > 250 {
+			t.Fatalf("expected O(K_candidates) scroll reads for viewport_only (<=250), got %d", vp.Counts.ScrollPropReads)
+		}
+
+		// filter: "Save" must skip scrollable() on non-matching scroll panels (#sp0, #sp1, #sp2).
+		filtered := page.runInstrumentedCollect(t, map[string]any{"maxElements": 80, "filter": "Save"})
+		if len(filtered.Result.Elements) != 2 {
+			t.Fatalf("expected 2 filtered elements matching 'Save', got %d (%#v)", len(filtered.Result.Elements), filtered.Result.Elements)
+		}
+		if filtered.Result.Stamp != filtered.ObsStamp {
+			t.Fatalf("filter stamp mismatch: %q != %q", filtered.Result.Stamp, filtered.ObsStamp)
+		}
+		if filtered.Counts.QuerySelectorAllStar != 0 {
+			t.Fatalf("expected 0 querySelectorAll('*') calls for filter, got %d", filtered.Counts.QuerySelectorAllStar)
+		}
+		for _, id := range []string{"sp0", "sp1", "sp2"} {
+			if filtered.Counts.ScrollReadsByID[id] != 0 {
+				t.Fatalf("expected 0 scroll reads on filter-rejected container #%s, got %d", id, filtered.Counts.ScrollReadsByID[id])
+			}
+		}
+
+		// filter matching a scrollable container's text still discovers it.
+		panelFilter := page.runInstrumentedCollect(t, map[string]any{"maxElements": 80, "filter": "Scroll Panel 1"})
+		if len(panelFilter.Result.Elements) != 1 || panelFilter.Result.Elements[0]["name"] != "Scroll Panel 1 content" {
+			t.Fatalf("expected Scroll Panel 1 to be discovered, got %#v", panelFilter.Result.Elements)
+		}
+		if panelFilter.Result.Elements[0]["scroll"] == nil {
+			t.Fatalf("expected scroll metadata on matched panel")
+		}
+	})
+
+	t.Run("cssom_inline_media_layer_nested_and_shadow_adopted_stylesheets", func(t *testing.T) {
+		html := `<!doctype html><html><head><title>CSSOM Sources</title><style>
+			:root { --ov: auto; }
+			.inner-v { height: 120px; }
+			.inner-h { width: 400px; white-space: nowrap; }
+			@media screen and (min-width: 1px) {
+				.media-scroll { width: 120px; height: 28px; overflow-y: auto; }
+			}
+			@layer components {
+				.layer-scroll::before { content: ""; }
+				.layer-scroll { width: 120px; height: 28px; overflow-y: scroll; }
+				.var-scroll { width: 120px; height: 28px; overflow: var(--ov); }
+			}
+			.parent-box {
+				width: 120px;
+				& .nested-scroll { height: 28px; overflow-y: auto; }
+			}
+		</style></head><body>
+			<div id="inline-v" style="width:120px;height:28px;overflow:auto;"><div class="inner-v">Inline Vertical</div></div>
+			<div id="inline-h" style="width:100px;height:28px;overflow-x:scroll;"><div class="inner-h">Inline Horizontal Overflow Content</div></div>
+			<div id="media-box" class="media-scroll"><div class="inner-v">Media Scroll</div></div>
+			<div id="layer-box" class="layer-scroll"><div class="inner-v">Layer Scroll</div></div>
+			<div id="var-box" class="var-scroll"><div class="inner-v">Var Scroll</div></div>
+			<div class="parent-box"><div id="nested-box" class="nested-scroll"><div class="inner-v">Nested Scroll</div></div></div>
+			<div id="shadow-host"></div>
+			<script>
+				const sr = document.getElementById('shadow-host').attachShadow({ mode: 'open' });
+				const sheet = new CSSStyleSheet();
+				sheet.replaceSync('.adopted-scroll { width: 120px; height: 28px; overflow-y: auto; } .inner { height: 120px; }');
+				sr.adoptedStyleSheets = [sheet];
+				sr.innerHTML = '<div id="shadow-sc" class="adopted-scroll"><div class="inner">Shadow Adopted Scroll</div></div>';
+			</script>
+		</body></html>`
+
+		page := startHeadlessChromePage(t, html)
+		res := page.runInstrumentedCollect(t, map[string]any{"maxElements": 50})
+		if res.Result.Stamp != res.ObsStamp {
+			t.Fatalf("CSSOM sources stamp mismatch: %q != %q", res.Result.Stamp, res.ObsStamp)
+		}
+		gotNames := make([]string, 0, len(res.Result.Elements))
+		for _, el := range res.Result.Elements {
+			if el["scroll"] == nil {
+				t.Fatalf("expected scroll metadata on %#v", el)
+			}
+			gotNames = append(gotNames, fmt.Sprint(el["name"]))
+		}
+		wantNames := []string{
+			"Inline Vertical",
+			"Inline Horizontal Overflow Content",
+			"Media Scroll",
+			"Layer Scroll",
+			"Var Scroll",
+			"Nested Scroll",
+			"Shadow Adopted Scroll",
+		}
+		if !slices.Equal(gotNames, wantNames) {
+			t.Fatalf("discovered scrollable containers = %v, want %v", gotNames, wantNames)
+		}
+
+		// Warm snapshot should run zero querySelectorAll('*').
+		warm := page.runInstrumentedCollect(t, map[string]any{"maxElements": 50})
+		if warm.Counts.QuerySelectorAllStar != 0 {
+			t.Fatalf("expected 0 warm querySelectorAll('*') calls, got %d", warm.Counts.QuerySelectorAllStar)
+		}
+
+		// Dynamically append a <style> tag and a new scrollable container -> cache must invalidate.
+		page.eval(t, `(() => {
+			const st = document.createElement('style');
+			st.textContent = '.dyn-scroll { width: 120px; height: 28px; overflow-y: auto; }';
+			document.head.appendChild(st);
+			const el = document.createElement('div');
+			el.className = 'dyn-scroll';
+			el.innerHTML = '<div style="height:120px;">Dynamic Style Scroll</div>';
+			document.body.appendChild(el);
+		})()`, nil)
+		afterDyn := page.runInstrumentedCollect(t, map[string]any{"maxElements": 50})
+		foundDyn := false
+		for _, el := range afterDyn.Result.Elements {
+			if el["name"] == "Dynamic Style Scroll" && el["scroll"] != nil {
+				foundDyn = true
+				break
+			}
+		}
+		if !foundDyn {
+			t.Fatalf("expected dynamically styled scrollable container to be discovered after <style> mutation, got %#v", afterDyn.Result.Elements)
+		}
+	})
+
+	t.Run("cross_origin_stylesheet_fallback_and_mutation_cache", func(t *testing.T) {
+		// Serve stylesheet from a separate httptest.Server (different port => cross-origin => SecurityError on cssRules).
+		cssSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/css; charset=utf-8")
+			_, _ = w.Write([]byte(`
+				.xo-scroll { width: 140px; height: 28px; overflow-y: auto; }
+				.xo-inner { height: 120px; }
+			`))
+		}))
+		t.Cleanup(cssSrv.Close)
+
+		var sb strings.Builder
+		fmt.Fprintf(&sb, `<!doctype html><html><head><title>Cross Origin CSS</title><link rel="stylesheet" href="%s/ext.css"></head><body>`, cssSrv.URL)
+		sb.WriteString(`<button id="b1">Action</button>`)
+		sb.WriteString(`<div id="xo1" role="region" class="xo-scroll"><div class="xo-inner">Cross Origin Region</div></div>`)
+		sb.WriteString(`<div id="xo2" class="xo-scroll"><div class="xo-inner">Cross Origin Div</div></div>`)
+		for i := 0; i < 100; i++ {
+			sb.WriteString(`<div class="empty"></div>`)
+		}
+		sb.WriteString(`</body></html>`)
+
+		page := startHeadlessChromePage(t, sb.String())
+
+		// Verify Chrome really throws SecurityError on sheet.cssRules for the cross-origin link.
+		var threwSecurityErr bool
+		page.eval(t, `(() => {
+			try { void document.styleSheets[0].cssRules; return false; }
+			catch (e) { return e && e.name === 'SecurityError'; }
+		})()`, &threwSecurityErr)
+		if !threwSecurityErr {
+			t.Fatalf("expected cross-origin stylesheet to throw SecurityError on cssRules")
+		}
+
+		// Cold fallback discovers both cross-origin scrollable containers.
+		cold := page.runInstrumentedCollect(t, map[string]any{"maxElements": 50})
+		if cold.Result.Stamp != cold.ObsStamp {
+			t.Fatalf("cross-origin cold stamp mismatch: %q != %q", cold.Result.Stamp, cold.ObsStamp)
+		}
+		if len(cold.Result.Elements) != 3 {
+			t.Fatalf("expected 3 elements (1 button + 2 cross-origin scrollables), got %d (%#v)", len(cold.Result.Elements), cold.Result.Elements)
+		}
+		if cold.Result.Elements[1]["name"] != "Cross Origin Region" || cold.Result.Elements[2]["name"] != "Cross Origin Div" {
+			t.Fatalf("unexpected cross-origin elements: %#v", cold.Result.Elements)
+		}
+
+		// Warm fallback reuses mutation-cached scrollable set: 0 querySelectorAll('*') calls!
+		warm := page.runInstrumentedCollect(t, map[string]any{"maxElements": 50})
+		if len(warm.Result.Elements) != 3 {
+			t.Fatalf("expected 3 elements on warm cross-origin fallback, got %d", len(warm.Result.Elements))
+		}
+		if warm.Counts.QuerySelectorAllStar != 0 {
+			t.Fatalf("expected 0 querySelectorAll('*') calls on warm cross-origin fallback, got %d", warm.Counts.QuerySelectorAllStar)
+		}
+
+		// Role-targeted query on cross-origin page (roles: ["region"]) avoids '*' even after cache reset.
+		page.eval(t, `delete globalThis[Symbol.for('chrome-control.observation')]`, nil)
+		_ = page.runInstrumentedCollect(t, map[string]any{"maxElements": 50, "roles": []string{"button"}}) // prime shadow cache
+		regionRes := page.runInstrumentedCollect(t, map[string]any{"maxElements": 50, "roles": []string{"region"}})
+		if len(regionRes.Result.Elements) != 1 || regionRes.Result.Elements[0]["name"] != "Cross Origin Region" {
+			t.Fatalf("expected Cross Origin Region for roles=[region], got %#v", regionRes.Result.Elements)
+		}
+		if regionRes.Counts.QuerySelectorAllStar != 0 {
+			t.Fatalf("expected 0 querySelectorAll('*') calls for roles=[region] on cross-origin page, got %d", regionRes.Counts.QuerySelectorAllStar)
+		}
+
+		// Mutate DOM to add a new cross-origin scrollable -> fallback cache invalidates and discovers it.
+		page.eval(t, `(() => {
+			const d = document.createElement('div');
+			d.className = 'xo-scroll';
+			d.innerHTML = '<div class="xo-inner">Cross Origin Added</div>';
+			document.body.appendChild(d);
+		})()`, nil)
+		afterMut := page.runInstrumentedCollect(t, map[string]any{"maxElements": 50})
+		if len(afterMut.Result.Elements) != 4 {
+			t.Fatalf("expected 4 elements after cross-origin DOM mutation, got %d (%#v)", len(afterMut.Result.Elements), afterMut.Result.Elements)
+		}
+	})
 }
 
 func TestCollectDOMChromeBenchmark(t *testing.T) {
@@ -757,6 +1063,102 @@ func TestCollectDOMChromeBenchmark(t *testing.T) {
 				countRes.Counts.GetBoundingClientRect, countRes.Counts.GetComputedStyle,
 				countRes.Counts.BodyInnerText, countRes.Counts.ShadowInnerText)
 		})
+	}
+}
+
+func buildStage3BenchHTML(totalNodes int) string {
+	var sb strings.Builder
+	sb.WriteString(`<!doctype html><html><head><title>Stage 3 Bench</title><style>
+		body { margin: 0; font: 12px/1.2 sans-serif; }
+		.row { padding: 1px 4px; }
+		.scroll-panel { width: 220px; height: 40px; overflow-y: auto; border: 1px solid #ccc; }
+		.scroll-inner { height: 140px; }
+		.offscreen-btn { position: absolute; top: 5000px; left: 0; }
+	</style></head><body><main id="app">`)
+	for i := 0; i < 30; i++ {
+		cls := ""
+		if i >= 10 {
+			cls = ` class="offscreen-btn"`
+		}
+		label := fmt.Sprintf("Action %d", i)
+		if i == 2 || i == 5 {
+			label = fmt.Sprintf("Save Item %d", i)
+		}
+		fmt.Fprintf(&sb, `<button id="b%d"%s>%s</button>`, i, cls, label)
+	}
+	for i := 0; i < 3; i++ {
+		fmt.Fprintf(&sb, `<div id="sp%d" class="scroll-panel"><div class="scroll-inner">Scroll Panel %d content</div></div>`, i, i)
+	}
+	remaining := totalNodes - 45
+	if remaining < 0 {
+		remaining = 0
+	}
+	for i := 0; i < remaining; i++ {
+		fmt.Fprintf(&sb, `<div class="row">Row %d text</div>`, i)
+	}
+	sb.WriteString(`</main></body></html>`)
+	return sb.String()
+}
+
+func TestCollectDOMStage3Benchmark(t *testing.T) {
+	if os.Getenv("CHROME_DOM_BENCH") != "1" {
+		t.Skip("set CHROME_DOM_BENCH=1 to run headless Chrome Stage 3 scaling benchmark")
+	}
+
+	sizes := []int{5000, 15000}
+	scenarios := []struct {
+		name string
+		opts map[string]any
+	}{
+		{"unfiltered_30btn", map[string]any{"maxElements": 80}},
+		{"viewport_only", map[string]any{"maxElements": 80, "viewportOnly": true}},
+		{"filter_save", map[string]any{"maxElements": 80, "filter": "Save"}},
+		{"roles_button", map[string]any{"maxElements": 80, "roles": []string{"button"}}},
+	}
+
+	for _, n := range sizes {
+		html := buildStage3BenchHTML(n)
+		page := startHeadlessChromePage(t, html)
+		var actualNodes int
+		page.eval(t, `document.querySelectorAll('*').length`, &actualNodes)
+
+		for _, sc := range scenarios {
+			t.Run(fmt.Sprintf("nodes_%d/%s", n, sc.name), func(t *testing.T) {
+				page.eval(t, `delete globalThis[Symbol.for('chrome-control.observation')]`, nil)
+				cold := page.runInstrumentedCollect(t, sc.opts)
+				if cold.Result.Stamp != cold.ObsStamp {
+					t.Fatalf("cold stamp mismatch: %q != %q", cold.Result.Stamp, cold.ObsStamp)
+				}
+				warm := page.runInstrumentedCollect(t, sc.opts)
+				if warm.Result.Stamp != warm.ObsStamp {
+					t.Fatalf("warm stamp mismatch: %q != %q", warm.Result.Stamp, warm.ObsStamp)
+				}
+
+				optsJSON, _ := json.Marshal(sc.opts)
+				benchExpr := fmt.Sprintf(`(() => {
+					const fn = %s;
+					const opts = %s;
+					for (let i = 0; i < 2; i++) fn(opts);
+					const times = [];
+					for (let i = 0; i < 7; i++) {
+						const t0 = performance.now();
+						fn(opts);
+						times.push(performance.now() - t0);
+					}
+					return times;
+				})()`, dom.CollectDOMJS, string(optsJSON))
+				var times []float64
+				page.eval(t, benchExpr, &times)
+				slices.Sort(times)
+				median := times[len(times)/2]
+
+				t.Logf("nodes=%d scenario=%s median=%.2fms elements=%d cold_qsaStar=%d cold_scrollReads=%d warm_qsaStar=%d warm_scrollReads=%d styleCalls=%d",
+					actualNodes, sc.name, median, len(warm.Result.Elements),
+					cold.Counts.QuerySelectorAllStar, cold.Counts.ScrollPropReads,
+					warm.Counts.QuerySelectorAllStar, warm.Counts.ScrollPropReads,
+					warm.Counts.GetComputedStyle)
+			})
+		}
 	}
 }
 
@@ -1177,4 +1579,3 @@ func TestWaitForCheckJSChromeBenchmark(t *testing.T) {
 		t.Errorf("unattached selector avg=%.4f ms/poll exceeds 0.10 ms/poll target", unattachedSelMS)
 	}
 }
-
