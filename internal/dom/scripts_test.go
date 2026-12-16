@@ -217,7 +217,12 @@ type instrumentedCollectResult struct {
 		ElementsTruncated bool             `json:"elements_truncated"`
 		ScopeMatched      *bool            `json:"scope_matched"`
 	} `json:"result"`
-	ObsStamp string `json:"obsStamp"`
+	ObsStamp  string `json:"obsStamp"`
+	ObsCounts struct {
+		GetBoundingClientRect int `json:"getBoundingClientRect"`
+		BodyInnerText         int `json:"bodyInnerText"`
+		ShadowInnerText       int `json:"shadowInnerText"`
+	} `json:"obsCounts"`
 	Counts struct {
 		GetBoundingClientRect   int            `json:"getBoundingClientRect"`
 		GetComputedStyle        int            `json:"getComputedStyle"`
@@ -300,8 +305,16 @@ func (p *chromeTestPage) runInstrumentedCollect(t *testing.T, opts map[string]an
 				scrollReadsById: { ...counts.scrollReadsById },
 				styleCallsById: { ...counts.styleCallsById },
 			};
+			const beforeObsRect = counts.getBoundingClientRect;
+			const beforeObsBody = counts.bodyInnerText;
+			const beforeObsShadow = counts.shadowInnerText;
 			const obsStamp = (%s)();
-			return { result, obsStamp, counts: collectCounts };
+			const obsCounts = {
+				getBoundingClientRect: counts.getBoundingClientRect - beforeObsRect,
+				bodyInnerText: counts.bodyInnerText - beforeObsBody,
+				shadowInnerText: counts.shadowInnerText - beforeObsShadow,
+			};
+			return { result, obsStamp, obsCounts, counts: collectCounts };
 		} finally {
 			Element.prototype.getBoundingClientRect = origRect;
 			window.getComputedStyle = origStyle;
@@ -1178,3 +1191,320 @@ func TestWaitForCheckJSChromeBenchmark(t *testing.T) {
 	}
 }
 
+func TestObservationStampTextHashCaching(t *testing.T) {
+	t.Run("zero_text_reads_on_unchanged_full_document_and_compact_tracker", func(t *testing.T) {
+		var sb strings.Builder
+		sb.WriteString(`<!doctype html><html><head><title>Stamp Cache</title></head><body><main>`)
+		for i := 0; i < 60; i++ {
+			fmt.Fprintf(&sb, `<p>Paragraph %d with repeated prose content for full document text hashing verification.</p>`, i)
+		}
+		sb.WriteString(`<button id="b1">Action</button><div id="host"></div><script>
+			const sr = document.getElementById('host').attachShadow({ mode: 'open' });
+			sr.innerHTML = '<p>Shadow paragraph one</p><button id="sb1">Shadow Action</button>';
+		</script></main></body></html>`)
+
+		page := startHeadlessChromePage(t, sb.String())
+		res := page.runInstrumentedCollect(t, map[string]any{"maxElements": 50})
+		if res.Result.Stamp != res.ObsStamp {
+			t.Fatalf("stamp mismatch: CollectDOMJS=%q ObservationStampJS=%q", res.Result.Stamp, res.ObsStamp)
+		}
+		if res.ObsCounts.BodyInnerText != 0 {
+			t.Fatalf("expected 0 document.body.innerText reads during unchanged ObservationStampJS, got %d", res.ObsCounts.BodyInnerText)
+		}
+		if res.ObsCounts.ShadowInnerText != 0 {
+			t.Fatalf("expected 0 shadow innerText reads during unchanged ObservationStampJS, got %d", res.ObsCounts.ShadowInnerText)
+		}
+
+		// Verify tracker does not retain large raw page text strings.
+		var trackerInfo struct {
+			HasDigest bool `json:"hasDigest"`
+			DigestLen int  `json:"digestLen"`
+			FullDoc   bool `json:"fullDoc"`
+			MaxStrLen int  `json:"maxStrLen"`
+		}
+		page.eval(t, `(() => {
+			const tracker = globalThis[Symbol.for('chrome-control.observation')];
+			let maxStrLen = 0;
+			for (const v of Object.values(tracker || {})) {
+				if (typeof v === 'string' && v.length > maxStrLen) maxStrLen = v.length;
+			}
+			return {
+				hasDigest: typeof tracker?.textDigest === 'string' && tracker.textDigest.length > 0,
+				digestLen: typeof tracker?.textDigest === 'string' ? tracker.textDigest.length : 0,
+				fullDoc: Boolean(tracker?.fullDocument),
+				maxStrLen,
+			};
+		})()`, &trackerInfo)
+		if !trackerInfo.HasDigest || trackerInfo.DigestLen > 16 {
+			t.Fatalf("expected compact textDigest on tracker, got %+v", trackerInfo)
+		}
+		if !trackerInfo.FullDoc {
+			t.Fatalf("expected tracker.fullDocument=true for full-document capture")
+		}
+		if trackerInfo.MaxStrLen > 64 {
+			t.Fatalf("tracker retained a large string of length %d; expected O(1) metadata only", trackerInfo.MaxStrLen)
+		}
+	})
+
+	t.Run("dom_mutation_returns_mismatch_without_text_reads", func(t *testing.T) {
+		html := `<!doctype html><html><head><title>Mutate</title></head><body>
+			<p id="p1">Initial text</p>
+			<button id="b1">Click</button>
+			<div id="host"></div>
+			<script>
+				const sr = document.getElementById('host').attachShadow({ mode: 'open' });
+				sr.innerHTML = '<p id="sp">Shadow text</p><button>Shadow Btn</button>';
+			</script>
+		</body></html>`
+		page := startHeadlessChromePage(t, html)
+		init := page.runInstrumentedCollect(t, map[string]any{"maxElements": 20})
+
+		var mutRes struct {
+			Stamp           string `json:"stamp"`
+			BodyInnerText   int    `json:"bodyInnerText"`
+			ShadowInnerText int    `json:"shadowInnerText"`
+		}
+		// Synchronous DOM mutation followed immediately by ObservationStampJS (relies on takeRecords flush).
+		page.eval(t, fmt.Sprintf(`(() => {
+			let bodyInnerText = 0, shadowInnerText = 0;
+			const desc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'innerText');
+			Object.defineProperty(HTMLElement.prototype, 'innerText', {
+				configurable: true,
+				get() {
+					if (this === document.body) bodyInnerText++;
+					if (this.getRootNode() instanceof ShadowRoot) shadowInnerText++;
+					return desc.get.call(this);
+				},
+				set(v) { return desc.set.call(this, v); }
+			});
+			try {
+				document.getElementById('p1').textContent = 'Mutated text';
+				const stamp = (%s)();
+				return { stamp, bodyInnerText, shadowInnerText };
+			} finally {
+				Object.defineProperty(HTMLElement.prototype, 'innerText', desc);
+			}
+		})()`, dom.ObservationStampJS), &mutRes)
+		if mutRes.Stamp == "" || mutRes.Stamp == init.Result.Stamp {
+			t.Fatalf("expected distinct non-empty stamp after DOM mutation, got %q (initial %q)", mutRes.Stamp, init.Result.Stamp)
+		}
+		if mutRes.BodyInnerText != 0 {
+			t.Fatalf("expected 0 document.body.innerText reads on mutated revision, got %d", mutRes.BodyInnerText)
+		}
+		if mutRes.ShadowInnerText != 0 {
+			t.Fatalf("expected 0 shadow innerText reads on mutated revision, got %d", mutRes.ShadowInnerText)
+		}
+
+		// Re-collect and verify shadow DOM mutation also invalidates with zero text reads.
+		re := page.runInstrumentedCollect(t, map[string]any{"maxElements": 20})
+		page.eval(t, fmt.Sprintf(`(() => {
+			let bodyInnerText = 0, shadowInnerText = 0;
+			const desc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'innerText');
+			Object.defineProperty(HTMLElement.prototype, 'innerText', {
+				configurable: true,
+				get() {
+					if (this === document.body) bodyInnerText++;
+					if (this.getRootNode() instanceof ShadowRoot) shadowInnerText++;
+					return desc.get.call(this);
+				},
+				set(v) { return desc.set.call(this, v); }
+			});
+			try {
+				document.getElementById('host').shadowRoot.getElementById('sp').textContent = 'Shadow mutated';
+				const stamp = (%s)();
+				return { stamp, bodyInnerText, shadowInnerText };
+			} finally {
+				Object.defineProperty(HTMLElement.prototype, 'innerText', desc);
+			}
+		})()`, dom.ObservationStampJS), &mutRes)
+		if mutRes.Stamp == "" || mutRes.Stamp == re.Result.Stamp {
+			t.Fatalf("expected distinct non-empty stamp after shadow DOM mutation, got %q (initial %q)", mutRes.Stamp, re.Result.Stamp)
+		}
+		if mutRes.BodyInnerText != 0 || mutRes.ShadowInnerText != 0 {
+			t.Fatalf("expected 0 text reads after shadow mutation, got body=%d shadow=%d", mutRes.BodyInnerText, mutRes.ShadowInnerText)
+		}
+	})
+
+	t.Run("non_dom_mutation_live_state_changes_detected_without_text_reads", func(t *testing.T) {
+		html := `<!doctype html><html><head><title>Live State</title><style>
+			body { height: 3000px; }
+		</style></head><body>
+			<input id="inp" type="text" value="alpha" />
+			<input id="cb" type="checkbox" />
+			<button id="btn">Go</button>
+		</body></html>`
+		page := startHeadlessChromePage(t, html)
+		init := page.runInstrumentedCollect(t, map[string]any{"maxElements": 20})
+		if init.Result.Stamp != init.ObsStamp {
+			t.Fatalf("initial stamp mismatch: %q vs %q", init.Result.Stamp, init.ObsStamp)
+		}
+
+		evalStampWithCounts := func(setupJS string) (string, int) {
+			var res struct {
+				Stamp         string `json:"stamp"`
+				BodyInnerText int    `json:"bodyInnerText"`
+			}
+			page.eval(t, fmt.Sprintf(`(() => {
+				let bodyInnerText = 0;
+				const desc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'innerText');
+				Object.defineProperty(HTMLElement.prototype, 'innerText', {
+					configurable: true,
+					get() {
+						if (this === document.body) bodyInnerText++;
+						return desc.get.call(this);
+					},
+					set(v) { return desc.set.call(this, v); }
+				});
+				try {
+					%s
+					return { stamp: (%s)(), bodyInnerText };
+				} finally {
+					Object.defineProperty(HTMLElement.prototype, 'innerText', desc);
+				}
+			})()`, setupJS, dom.ObservationStampJS), &res)
+			return res.Stamp, res.BodyInnerText
+		}
+
+		// 1. Programmatic input.value change
+		s1, reads := evalStampWithCounts(`document.getElementById('inp').value = 'beta';`)
+		if s1 == init.Result.Stamp {
+			t.Fatalf("expected stamp change after programmatic input.value update")
+		}
+		if reads != 0 {
+			t.Fatalf("expected 0 body.innerText reads on input.value update, got %d", reads)
+		}
+
+		// 2. Programmatic checkbox.checked change
+		s2, reads := evalStampWithCounts(`document.getElementById('cb').checked = true;`)
+		if s2 == s1 {
+			t.Fatalf("expected stamp change after programmatic checkbox.checked update")
+		}
+		if reads != 0 {
+			t.Fatalf("expected 0 body.innerText reads on checkbox.checked update, got %d", reads)
+		}
+
+		// 3. Window scroll change
+		s3, reads := evalStampWithCounts(`window.scrollTo(0, 400);`)
+		if s3 == s2 {
+			t.Fatalf("expected stamp change after window.scrollTo")
+		}
+		if reads != 0 {
+			t.Fatalf("expected 0 body.innerText reads on window scroll, got %d", reads)
+		}
+
+		// 4. Viewport resize via CDP Emulation.setDeviceMetricsOverride
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := page.client.Call(ctx, page.sessionID, "Emulation.setDeviceMetricsOverride", map[string]any{
+			"width":             640,
+			"height":            480,
+			"deviceScaleFactor": 1,
+			"mobile":            false,
+		}, nil); err != nil {
+			t.Fatalf("Emulation.setDeviceMetricsOverride: %v", err)
+		}
+		s4, reads := evalStampWithCounts(``)
+		if s4 == s3 {
+			t.Fatalf("expected stamp change after viewport resize")
+		}
+		if reads != 0 {
+			t.Fatalf("expected 0 body.innerText reads on viewport resize, got %d", reads)
+		}
+	})
+
+	t.Run("scoped_capture_detects_outside_body_text_change", func(t *testing.T) {
+		html := `<!doctype html><html><body>
+			<p id="outside">Outside original</p>
+			<section id="panel"><p>Inside</p><button>Panel Btn</button></section>
+		</body></html>`
+		page := startHeadlessChromePage(t, html)
+		res := page.runInstrumentedCollect(t, map[string]any{
+			"maxElements": 20,
+			"scope":       "#panel",
+		})
+		if res.Result.Stamp != res.ObsStamp {
+			t.Fatalf("scoped stamp mismatch: %q vs %q", res.Result.Stamp, res.ObsStamp)
+		}
+
+		var afterOutside string
+		page.eval(t, fmt.Sprintf(`(() => {
+			document.getElementById('outside').textContent = 'Outside changed';
+			return (%s)();
+		})()`, dom.ObservationStampJS), &afterOutside)
+		if afterOutside == res.Result.Stamp {
+			t.Fatalf("expected scoped ObservationStampJS to detect text change outside scopedRoot")
+		}
+	})
+}
+
+func TestObservationStampChromeBenchmark(t *testing.T) {
+	if os.Getenv("CHROME_DOM_BENCH") != "1" {
+		t.Skip("set CHROME_DOM_BENCH=1 to run headless Chrome ObservationStampJS benchmark")
+	}
+
+	// Build text fixtures of ~18 KB, ~200 KB, and ~1,240 KB.
+	targetsKB := []int{18, 200, 1240}
+	chunk := "The quick brown fox jumps over the lazy dog while observing DOM state across frames. "
+	for _, kb := range targetsKB {
+		t.Run(fmt.Sprintf("text_%dKB", kb), func(t *testing.T) {
+			var sb strings.Builder
+			sb.WriteString(`<!doctype html><html><head><title>Stamp Bench</title></head><body><div id="controls">`)
+			for i := 0; i < 80; i++ {
+				fmt.Fprintf(&sb, `<button id="b%d">Button %d</button>`, i, i)
+			}
+			sb.WriteString(`</div><article id="content">`)
+			targetBytes := kb * 1024
+			para := strings.Repeat(chunk, 12) // ~1 KB per paragraph
+			for written := 0; written < targetBytes; written += len(para) {
+				sb.WriteString("<p>")
+				sb.WriteString(para)
+				sb.WriteString("</p>\n")
+			}
+			sb.WriteString(`</article><div id="host"></div><script>
+				const sr = document.getElementById('host').attachShadow({ mode: 'open' });
+				sr.innerHTML = '<p>Shadow benchmark text</p><button>Shadow Btn</button>';
+			</script></body></html>`)
+
+			page := startHeadlessChromePage(t, sb.String())
+			res := page.runInstrumentedCollect(t, map[string]any{"maxElements": 160})
+			if res.Result.Stamp != res.ObsStamp {
+				t.Fatalf("stamp mismatch: %q vs %q", res.Result.Stamp, res.ObsStamp)
+			}
+
+			benchExpr := fmt.Sprintf(`(() => {
+				const collect = %s;
+				const stamp = %s;
+				collect({ maxElements: 160 });
+				for (let i = 0; i < 3; i++) stamp();
+				const stampTimes = [];
+				for (let i = 0; i < 15; i++) {
+					const t0 = performance.now();
+					stamp();
+					stampTimes.push(performance.now() - t0);
+				}
+				const collectTimes = [];
+				for (let i = 0; i < 5; i++) {
+					const t0 = performance.now();
+					collect({ maxElements: 160 });
+					collectTimes.push(performance.now() - t0);
+				}
+				return { stampTimes, collectTimes, textLen: document.body.innerText.length };
+			})()`, dom.CollectDOMJS, dom.ObservationStampJS)
+			var bench struct {
+				StampTimes   []float64 `json:"stampTimes"`
+				CollectTimes []float64 `json:"collectTimes"`
+				TextLen      int       `json:"textLen"`
+			}
+			page.eval(t, benchExpr, &bench)
+			slices.Sort(bench.StampTimes)
+			slices.Sort(bench.CollectTimes)
+			stampMedian := bench.StampTimes[len(bench.StampTimes)/2]
+			collectMedian := bench.CollectTimes[len(bench.CollectTimes)/2]
+			t.Logf("textLen=%dB (~%dKB): ObservationStampJS median=%.3fms CollectDOMJS median=%.3fms obsBodyInnerText=%d obsShadowInnerText=%d",
+				bench.TextLen, bench.TextLen/1024, stampMedian, collectMedian, res.ObsCounts.BodyInnerText, res.ObsCounts.ShadowInnerText)
+			if kb == 1240 && stampMedian >= 1.5 {
+				t.Errorf("1240KB ObservationStampJS median=%.3fms exceeds 1.5ms target", stampMedian)
+			}
+		})
+	}
+}

@@ -21,6 +21,7 @@ type Config struct {
 	SnapshotFormat       string
 	AllowConsoleMessages bool
 	AllowedDirs          []string
+	AllowLocalHTTP       bool
 	HelperFiles          []string
 	HelperDir            string
 	FlowDir              string
@@ -120,6 +121,14 @@ func ReadConfig(lookup func(string) (string, bool)) (Config, error) {
 		}
 	}
 
+	allowLocalHTTP := false
+	if v, ok := get("CHROME_ALLOW_LOCAL_HTTP"); ok {
+		if v != "0" && v != "1" {
+			return Config{}, fmt.Errorf("CHROME_ALLOW_LOCAL_HTTP must be 0 or 1.")
+		}
+		allowLocalHTTP = v == "1"
+	}
+
 	var helperFiles []string
 	if raw, ok := get("CHROME_HELPER_FILES"); ok {
 		if err := json.Unmarshal([]byte(raw), &helperFiles); err != nil {
@@ -181,6 +190,7 @@ func ReadConfig(lookup func(string) (string, bool)) (Config, error) {
 		SnapshotFormat:       snapshotFormat,
 		AllowConsoleMessages: allowConsoleMessages,
 		AllowedDirs:          allowedDirs,
+		AllowLocalHTTP:       allowLocalHTTP,
 		HelperFiles:          helperFiles,
 		HelperDir:            helperDir,
 		FlowDir:              flowDir,

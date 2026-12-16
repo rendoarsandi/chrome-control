@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/rendoarsandi/chrome-control/internal/errs"
+	"github.com/rendoarsandi/chrome-control/internal/safehttp"
 	"github.com/rendoarsandi/chrome-control/internal/safepath"
 )
 
@@ -155,8 +156,20 @@ func ParseDataURL(dataURL string, maxBytes int) ([]byte, string, error) {
 	return data, mimeType, nil
 }
 
-// FetchMediaHTTP downloads an HTTP/HTTPS media resource with strict byte bounds.
+// FetchOptions configures host-side HTTP media fetches.
+type FetchOptions struct {
+	AllowLocalHTTP bool
+}
+
+// FetchMediaHTTP downloads an HTTP/HTTPS media resource with strict byte bounds
+// and SSRF protection (private and local network targets are blocked).
 func FetchMediaHTTP(ctx context.Context, mediaURL, pageURL string, timeout time.Duration, maxBytes int) ([]byte, string, error) {
+	return FetchMediaHTTPWithOptions(ctx, mediaURL, pageURL, timeout, maxBytes, FetchOptions{})
+}
+
+// FetchMediaHTTPWithOptions downloads an HTTP/HTTPS media resource with strict byte bounds
+// and configurable SSRF policy.
+func FetchMediaHTTPWithOptions(ctx context.Context, mediaURL, pageURL string, timeout time.Duration, maxBytes int, opts FetchOptions) ([]byte, string, error) {
 	if maxBytes <= 0 {
 		maxBytes = MaxMediaBytes
 	}
@@ -180,8 +193,13 @@ func FetchMediaHTTP(ctx context.Context, mediaURL, pageURL string, timeout time.
 	if strings.HasPrefix(strings.ToLower(pageURL), "http://") || strings.HasPrefix(strings.ToLower(pageURL), "https://") {
 		req.Header.Set("Referer", pageURL)
 	}
-	resp, err := (&http.Client{}).Do(req)
+	client := safehttp.NewClient(safehttp.Options{AllowLocal: opts.AllowLocalHTTP})
+	defer client.CloseIdleConnections()
+	resp, err := client.Do(req)
 	if err != nil {
+		if ce, ok := safehttp.ExtractControlError(err); ok {
+			return nil, "", ce
+		}
 		return nil, "", errs.New("MEDIA_DOWNLOAD_FAILED", "Failed to fetch media URL: "+err.Error(), `Verify the media URL is reachable or try mode: "page" or operation: "record".`, nil)
 	}
 	defer resp.Body.Close()

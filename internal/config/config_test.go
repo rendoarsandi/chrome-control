@@ -14,7 +14,7 @@ func TestReadConfigDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if cfg.Endpoint != "http://127.0.0.1:9222" || !cfg.AutoADB || cfg.ToolMode != "full" || cfg.SnapshotFormat != "compact" || cfg.AllowConsoleMessages || cfg.ActionTimeout != 8000 || cfg.RequestTimeout != 30000 {
+	if cfg.Endpoint != "http://127.0.0.1:9222" || !cfg.AutoADB || cfg.ToolMode != "full" || cfg.SnapshotFormat != "compact" || cfg.AllowConsoleMessages || cfg.AllowLocalHTTP || cfg.ActionTimeout != 8000 || cfg.RequestTimeout != 30000 {
 		t.Fatalf("unexpected defaults: %+v", cfg)
 	}
 }
@@ -28,6 +28,7 @@ func TestReadConfigCustomAndValidation(t *testing.T) {
 		"CHROME_SNAPSHOT_FORMAT":        "json",
 		"CHROME_ALLOW_CONSOLE_MESSAGES": "1",
 		"CHROME_ALLOWED_DIRS":           `["/tmp/exports","/tmp/uploads"]`,
+		"CHROME_ALLOW_LOCAL_HTTP":       "1",
 		"CHROME_HELPER_FILES":           `["/tmp/a.js"]`,
 		"CHROME_HELPER_DIR":             "/tmp/helpers",
 		"CHROME_FLOW_DIR":               "/tmp/flows",
@@ -37,7 +38,7 @@ func TestReadConfigCustomAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if cfg.AutoADB || cfg.ToolMode != "compact" || cfg.SnapshotFormat != "json" || !cfg.AllowConsoleMessages || cfg.FlowDir != "/tmp/flows" || cfg.HelperDir != "/tmp/helpers" || len(cfg.HelperFiles) != 1 || len(cfg.AllowedDirs) != 2 {
+	if cfg.AutoADB || cfg.ToolMode != "compact" || cfg.SnapshotFormat != "json" || !cfg.AllowConsoleMessages || !cfg.AllowLocalHTTP || cfg.FlowDir != "/tmp/flows" || cfg.HelperDir != "/tmp/helpers" || len(cfg.HelperFiles) != 1 || len(cfg.AllowedDirs) != 2 {
 		t.Fatalf("unexpected custom config: %+v", cfg)
 	}
 
@@ -58,6 +59,7 @@ func TestReadConfigCustomAndValidation(t *testing.T) {
 		{"CHROME_ALLOWED_DIRS": `["relative/dir"]`},
 		{"CHROME_ALLOWED_DIRS": "relative/dir"},
 		{"CHROME_ALLOWED_DIRS": "[not-json"},
+		{"CHROME_ALLOW_LOCAL_HTTP": "yes"},
 		{"CHROME_HELPER_FILES": "not-json"},
 		{"CHROME_HELPER_FILES": `["relative.js"]`},
 		{"CHROME_HELPER_DIR": "relative/helpers"},

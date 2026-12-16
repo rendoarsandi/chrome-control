@@ -1087,32 +1087,24 @@ func (c *Controller) Tap(ctx context.Context, opts TapOptions) (map[string]any, 
 	}
 
 	if opts.LongPress {
-		dur := opts.DurationMS
-		if dur <= 0 {
-			dur = 700
-		}
-		if dur > 5000 {
-			dur = 5000
-		}
-		if _, stderr, err := c.runADB(ctx, c.actionTimeout(), "-s", serial, "shell", "input", "swipe",
+		dur := clampLongPressDuration(opts.DurationMS)
+		if _, stderr, err := c.runADB(ctx, c.actionTimeout()+time.Duration(dur)*time.Millisecond, "-s", serial, "shell", "input", "swipe",
 			strconv.Itoa(x), strconv.Itoa(y), strconv.Itoa(x), strconv.Itoa(y), strconv.Itoa(dur)); err != nil {
 			return nil, wrapInputErr("long_press", stderr, err)
 		}
 	} else {
-		count := opts.TapCount
-		if count < 1 {
-			count = 1
-		}
-		if count > 3 {
-			count = 3
-		}
-		for i := 0; i < count; i++ {
+		count := clampTapCount(opts.TapCount)
+		if count == 1 {
 			if _, stderr, err := c.runADB(ctx, c.actionTimeout(), "-s", serial, "shell", "input", "tap",
 				strconv.Itoa(x), strconv.Itoa(y)); err != nil {
 				return nil, wrapInputErr("tap", stderr, err)
 			}
-			if i+1 < count {
-				time.Sleep(80 * time.Millisecond)
+		} else {
+			cmds := buildTapCommands(x, y, false, 0, count)
+			for _, chunk := range buildShellChunks(cmds, maxTypeShellBytes) {
+				if _, stderr, err := c.runADB(ctx, c.actionTimeout()+chunk.extraTimeout, "-s", serial, "shell", chunk.script); err != nil {
+					return nil, wrapInputErr("tap", stderr, err)
+				}
 			}
 		}
 	}
@@ -1241,65 +1233,29 @@ func (c *Controller) Type(ctx context.Context, opts TypeOptions) (map[string]any
 	if err != nil {
 		return nil, err
 	}
-	// Validate ASCII before sending any keystrokes (Android `input text` only accepts printable ASCII).
-	for _, r := range opts.Text {
-		if r == '\n' || r == '\r' || r == '\t' {
-			continue
-		}
-		if r < 32 || r > 126 {
-			return nil, errs.New(
-				"UNSUPPORTED_CHARACTERS",
-				fmt.Sprintf("Android adb input text only supports printable ASCII characters (found %q).", r),
-				"Use ASCII characters, or paste Unicode text through an app/clipboard workflow.",
-				nil,
-			)
-		}
+	if err := validateASCII(opts.Text); err != nil {
+		return nil, err
 	}
 
+	var cmds []shellCmd
 	if opts.Ref != "" {
 		el, err := c.resolveTarget(ctx, opts.Ref, "", "")
 		if err != nil {
 			return nil, err
 		}
-		if _, stderr, err := c.runADB(ctx, c.actionTimeout(), "-s", serial, "shell", "input", "tap",
-			strconv.Itoa(el.Bounds.CX), strconv.Itoa(el.Bounds.CY)); err != nil {
-			return nil, wrapInputErr("tap_before_type", stderr, err)
+		if el.Bounds.CX < 0 || el.Bounds.CY < 0 {
+			return nil, errs.New("INVALID_ARGUMENTS", "Tap coordinates must be non-negative.", "Use valid screen pixel coordinates.", nil)
 		}
-		time.Sleep(150 * time.Millisecond)
-	}
-
-	var cmds []string
-	if opts.Clear {
-		// Move to end, select all (Ctrl+A via keycombination on API 33+ or fallback DEL); ignore clear errors on older APIs.
 		cmds = append(cmds,
-			"(input keycombination 113 29 || true)",
-			"(input keyevent KEYCODE_DEL || true)",
+			shellCmd{script: fmt.Sprintf("input tap %d %d", el.Bounds.CX, el.Bounds.CY), completedStepPos: -1},
+			shellCmd{script: sleepShellCmd(150), extraTimeout: 150 * time.Millisecond, completedStepPos: -1},
 		)
 	}
 
-	normalized := strings.ReplaceAll(opts.Text, "\r\n", "\n")
-	lines := strings.Split(normalized, "\n")
-	for li, line := range lines {
-		segments := strings.Split(line, "\t")
-		for si, seg := range segments {
-			if seg != "" {
-				cmds = appendInputTextCommands(cmds, seg, maxTypeShellBytes)
-			}
-			if si+1 < len(segments) {
-				cmds = append(cmds, "input keyevent KEYCODE_TAB")
-			}
-		}
-		if li+1 < len(lines) {
-			cmds = append(cmds, "input keyevent KEYCODE_ENTER")
-		}
-	}
+	cmds = appendTypeShellCommands(cmds, opts.Text, opts.Clear, opts.PressEnter, maxTypeShellBytes)
 
-	if opts.PressEnter {
-		cmds = append(cmds, "input keyevent KEYCODE_ENTER")
-	}
-
-	for _, chunk := range batchTypeShellScripts(cmds, maxTypeShellBytes) {
-		if _, stderr, err := c.runADB(ctx, c.actionTimeout(), "-s", serial, "shell", chunk); err != nil {
+	for _, chunk := range buildShellChunks(cmds, maxTypeShellBytes) {
+		if _, stderr, err := c.runADB(ctx, c.actionTimeout()+chunk.extraTimeout, "-s", serial, "shell", chunk.script); err != nil {
 			return nil, wrapInputErr("type", stderr, err)
 		}
 	}
@@ -1318,6 +1274,153 @@ func (c *Controller) Type(ctx context.Context, opts TypeOptions) (map[string]any
 }
 
 const maxTypeShellBytes = 4096
+
+type shellCmd struct {
+	script           string
+	extraTimeout     time.Duration
+	completedStepPos int // >= 0 for batch step completion markers, -1 otherwise
+}
+
+type shellChunk struct {
+	script                 string
+	extraTimeout           time.Duration
+	completedStepPositions []int
+}
+
+func validateASCII(text string) error {
+	// Validate ASCII before sending any keystrokes (Android `input text` only accepts printable ASCII).
+	for _, r := range text {
+		if r == '\n' || r == '\r' || r == '\t' {
+			continue
+		}
+		if r < 32 || r > 126 {
+			return errs.New(
+				"UNSUPPORTED_CHARACTERS",
+				fmt.Sprintf("Android adb input text only supports printable ASCII characters (found %q).", r),
+				"Use ASCII characters, or paste Unicode text through an app/clipboard workflow.",
+				nil,
+			)
+		}
+	}
+	return nil
+}
+
+func sleepShellCmd(ms int) string {
+	if ms <= 0 {
+		return ""
+	}
+	if ms%1000 == 0 {
+		return "sleep " + strconv.Itoa(ms/1000)
+	}
+	return "sleep " + strconv.FormatFloat(float64(ms)/1000.0, 'f', -1, 64)
+}
+
+func clampLongPressDuration(dur int) int {
+	if dur <= 0 {
+		return 700
+	}
+	if dur > 5000 {
+		return 5000
+	}
+	return dur
+}
+
+func clampTapCount(count int) int {
+	if count < 1 {
+		return 1
+	}
+	if count > 3 {
+		return 3
+	}
+	return count
+}
+
+func clampSwipeDuration(dur int) int {
+	if dur <= 0 {
+		return 300
+	}
+	if dur < 50 {
+		return 50
+	}
+	if dur > 5000 {
+		return 5000
+	}
+	return dur
+}
+
+func clampWaitMS(ms int) int {
+	if ms <= 0 {
+		return 500
+	}
+	if ms > 5000 {
+		return 5000
+	}
+	return ms
+}
+
+func buildTapCommands(x, y int, longPress bool, durationMS, tapCount int) []shellCmd {
+	if longPress {
+		dur := clampLongPressDuration(durationMS)
+		return []shellCmd{{
+			script:           fmt.Sprintf("input swipe %d %d %d %d %d", x, y, x, y, dur),
+			extraTimeout:     time.Duration(dur) * time.Millisecond,
+			completedStepPos: -1,
+		}}
+	}
+	count := clampTapCount(tapCount)
+	cmds := make([]shellCmd, 0, count*2-1)
+	for i := 0; i < count; i++ {
+		cmds = append(cmds, shellCmd{
+			script:           fmt.Sprintf("input tap %d %d", x, y),
+			completedStepPos: -1,
+		})
+		if i+1 < count {
+			cmds = append(cmds, shellCmd{
+				script:           sleepShellCmd(80),
+				extraTimeout:     80 * time.Millisecond,
+				completedStepPos: -1,
+			})
+		}
+	}
+	return cmds
+}
+
+func appendTypeShellCommands(cmds []shellCmd, text string, clear, pressEnter bool, maxBytes int) []shellCmd {
+	var rawCmds []string
+	if clear {
+		// Move to end, select all (Ctrl+A via keycombination on API 33+ or fallback DEL); ignore clear errors on older APIs.
+		rawCmds = append(rawCmds,
+			"(input keycombination 113 29 || true)",
+			"(input keyevent KEYCODE_DEL || true)",
+		)
+	}
+
+	normalized := strings.ReplaceAll(text, "\r\n", "\n")
+	lines := strings.Split(normalized, "\n")
+	for li, line := range lines {
+		segments := strings.Split(line, "\t")
+		for si, seg := range segments {
+			if seg != "" {
+				rawCmds = appendInputTextCommands(rawCmds, seg, maxBytes)
+			}
+			if si+1 < len(segments) {
+				rawCmds = append(rawCmds, "input keyevent KEYCODE_TAB")
+			}
+		}
+		if li+1 < len(lines) {
+			rawCmds = append(rawCmds, "input keyevent KEYCODE_ENTER")
+		}
+	}
+
+	if pressEnter {
+		rawCmds = append(rawCmds, "input keyevent KEYCODE_ENTER")
+	}
+
+	for _, raw := range rawCmds {
+		cmds = append(cmds, shellCmd{script: raw, completedStepPos: -1})
+	}
+	return cmds
+}
 
 func appendInputTextCommands(cmds []string, seg string, maxBytes int) []string {
 	const prefix = "input text "
@@ -1350,27 +1453,64 @@ func appendInputTextCommands(cmds []string, seg string, maxBytes int) []string {
 	return cmds
 }
 
-func batchTypeShellScripts(cmds []string, maxBytes int) []string {
+func buildShellChunks(cmds []shellCmd, maxBytes int) []shellChunk {
 	if len(cmds) == 0 {
 		return nil
 	}
 	const sep = " && "
-	var chunks []string
+	var chunks []shellChunk
 	var cur strings.Builder
+	var curExtra time.Duration
+	var curCompleted []int
+
+	flush := func() {
+		if cur.Len() == 0 {
+			return
+		}
+		chunks = append(chunks, shellChunk{
+			script:                 cur.String(),
+			extraTimeout:           curExtra,
+			completedStepPositions: curCompleted,
+		})
+		cur.Reset()
+		curExtra = 0
+		curCompleted = nil
+	}
+
 	for _, cmd := range cmds {
-		if cur.Len() > 0 && cur.Len()+len(sep)+len(cmd) > maxBytes {
-			chunks = append(chunks, cur.String())
-			cur.Reset()
+		if cmd.script == "" {
+			continue
+		}
+		if cur.Len() > 0 && cur.Len()+len(sep)+len(cmd.script) > maxBytes {
+			flush()
 		}
 		if cur.Len() > 0 {
 			cur.WriteString(sep)
 		}
-		cur.WriteString(cmd)
+		cur.WriteString(cmd.script)
+		curExtra += cmd.extraTimeout
+		if cmd.completedStepPos >= 0 {
+			curCompleted = append(curCompleted, cmd.completedStepPos)
+		}
 	}
-	if cur.Len() > 0 {
-		chunks = append(chunks, cur.String())
-	}
+	flush()
 	return chunks
+}
+
+func batchTypeShellScripts(cmds []string, maxBytes int) []string {
+	if len(cmds) == 0 {
+		return nil
+	}
+	wrapped := make([]shellCmd, len(cmds))
+	for i, c := range cmds {
+		wrapped[i] = shellCmd{script: c, completedStepPos: -1}
+	}
+	chunks := buildShellChunks(wrapped, maxBytes)
+	out := make([]string, len(chunks))
+	for i, ch := range chunks {
+		out[i] = ch.script
+	}
+	return out
 }
 
 // encodeInputText formats printable ASCII for `adb shell input text` safely through /system/bin/sh.
@@ -1667,6 +1807,411 @@ type BatchOptions struct {
 	ObserveOptions
 }
 
+type compiledBatchStep struct {
+	index      int
+	action     string
+	errAction  string
+	cmds       []shellCmd
+	meta       map[string]any
+	clearsRefs bool
+}
+
+func batchStepMarker(index int) string {
+	return fmt.Sprintf("__cc_step_%d__", index)
+}
+
+func makeBatchStepEntry(index int, action string, meta map[string]any) map[string]any {
+	entry := map[string]any{
+		"index":    index,
+		"action":   action,
+		"executed": true,
+	}
+	for k, v := range meta {
+		if k != "action" && k != "executed" && k != "snapshot" {
+			entry[k] = v
+		}
+	}
+	return entry
+}
+
+func (c *Controller) compileBatchStep(ctx context.Context, step BatchStep, idx int, resolvedCoord *Rect) (*compiledBatchStep, bool, error) {
+	action := strings.ToLower(strings.TrimSpace(step.Action))
+	switch action {
+	case "tap":
+		if resolvedCoord == nil && (step.Text != "" || step.ResourceID != "") {
+			return nil, true, nil
+		}
+		var x, y int
+		if resolvedCoord != nil {
+			x, y = resolvedCoord.CX, resolvedCoord.CY
+		} else if step.X != nil && step.Y != nil {
+			x, y = *step.X, *step.Y
+		} else {
+			return nil, false, errs.New("INVALID_ARGUMENTS", "Provide ref, text, resource_id, or both x and y coordinates.", "Inspect app_snapshot for refs or app_screenshot for coordinates.", nil)
+		}
+		if x < 0 || y < 0 {
+			return nil, false, errs.New("INVALID_ARGUMENTS", "Tap coordinates must be non-negative.", "Use valid screen pixel coordinates.", nil)
+		}
+		errAction := "tap"
+		if step.LongPress {
+			errAction = "long_press"
+		}
+		return &compiledBatchStep{
+			index:     idx,
+			action:    step.Action,
+			errAction: errAction,
+			cmds:      buildTapCommands(x, y, step.LongPress, step.DurationMS, step.TapCount),
+			meta: map[string]any{
+				"x":          x,
+				"y":          y,
+				"long_press": step.LongPress,
+			},
+			clearsRefs: true,
+		}, false, nil
+
+	case "swipe":
+		var x1, y1, x2, y2 int
+		if step.X1 != nil && step.Y1 != nil && step.X2 != nil && step.Y2 != nil {
+			x1, y1, x2, y2 = *step.X1, *step.Y1, *step.X2, *step.Y2
+		} else if step.Direction != "" {
+			dir := strings.ToLower(strings.TrimSpace(step.Direction))
+			if dir != "up" && dir != "down" && dir != "left" && dir != "right" {
+				return nil, false, errs.New("INVALID_ARGUMENTS", "direction must be up, down, left, or right.", "Pass a valid swipe direction or explicit x1,y1,x2,y2 coordinates.", nil)
+			}
+			var box Rect
+			if resolvedCoord != nil {
+				box = *resolvedCoord
+			} else {
+				c.mu.Lock()
+				w, h := c.screenW, c.screenH
+				c.mu.Unlock()
+				if w <= 0 || h <= 0 {
+					serial, err := c.ensureSerial(ctx, false)
+					if err != nil {
+						return nil, false, err
+					}
+					w, h = c.ensureScreenSize(ctx, serial)
+				}
+				box = Rect{X: 0, Y: 0, Width: w, Height: h, CX: w / 2, CY: h / 2}
+			}
+			dist := step.Distance
+			if dist <= 0 {
+				dist = 0.55
+			}
+			if dist < 0.1 {
+				dist = 0.1
+			}
+			if dist > 0.9 {
+				dist = 0.9
+			}
+			halfDX := int(float64(box.Width) * dist / 2)
+			halfDY := int(float64(box.Height) * dist / 2)
+			switch dir {
+			case "up":
+				x1, x2, y1, y2 = box.CX, box.CX, box.CY+halfDY, box.CY-halfDY
+			case "down":
+				x1, x2, y1, y2 = box.CX, box.CX, box.CY-halfDY, box.CY+halfDY
+			case "left":
+				y1, y2, x1, x2 = box.CY, box.CY, box.CX+halfDX, box.CX-halfDX
+			case "right":
+				y1, y2, x1, x2 = box.CY, box.CY, box.CX-halfDX, box.CX+halfDX
+			}
+		} else {
+			return nil, false, errs.New("INVALID_ARGUMENTS", "Provide direction or explicit x1, y1, x2, y2 coordinates.", "Example: direction: \"up\" to scroll down.", nil)
+		}
+		dur := clampSwipeDuration(step.DurationMS)
+		meta := map[string]any{
+			"from":        map[string]any{"x": x1, "y": y1},
+			"to":          map[string]any{"x": x2, "y": y2},
+			"duration_ms": dur,
+		}
+		if step.Direction != "" {
+			meta["direction"] = step.Direction
+		}
+		return &compiledBatchStep{
+			index:     idx,
+			action:    step.Action,
+			errAction: "swipe",
+			cmds: []shellCmd{{
+				script:           fmt.Sprintf("input swipe %d %d %d %d %d", x1, y1, x2, y2, dur),
+				extraTimeout:     time.Duration(dur) * time.Millisecond,
+				completedStepPos: -1,
+			}},
+			meta:       meta,
+			clearsRefs: true,
+		}, false, nil
+
+	case "type":
+		if err := validateASCII(step.Text); err != nil {
+			return nil, false, err
+		}
+		var cmds []shellCmd
+		if resolvedCoord != nil {
+			if resolvedCoord.CX < 0 || resolvedCoord.CY < 0 {
+				return nil, false, errs.New("INVALID_ARGUMENTS", "Tap coordinates must be non-negative.", "Use valid screen pixel coordinates.", nil)
+			}
+			cmds = append(cmds,
+				shellCmd{script: fmt.Sprintf("input tap %d %d", resolvedCoord.CX, resolvedCoord.CY), completedStepPos: -1},
+				shellCmd{script: sleepShellCmd(150), extraTimeout: 150 * time.Millisecond, completedStepPos: -1},
+			)
+		}
+		cmds = appendTypeShellCommands(cmds, step.Text, step.Clear, step.PressEnter, maxTypeShellBytes)
+		return &compiledBatchStep{
+			index:     idx,
+			action:    step.Action,
+			errAction: "type",
+			cmds:      cmds,
+			meta: map[string]any{
+				"length":      len(step.Text),
+				"press_enter": step.PressEnter,
+			},
+			clearsRefs: true,
+		}, false, nil
+
+	case "key":
+		raw := strings.TrimSpace(step.Key)
+		if raw == "" {
+			return nil, false, errs.New("INVALID_ARGUMENTS", "key is required.", "Use a named key such as back, home, recents, enter, wakeup, or a KEYCODE_* name.", nil)
+		}
+		resolved, ok := namedKeys[strings.ToLower(raw)]
+		if !ok {
+			upper := strings.ToUpper(raw)
+			if keycodePattern.MatchString(upper) {
+				resolved = upper
+			} else {
+				return nil, false, errs.New("INVALID_ARGUMENTS", fmt.Sprintf("Unsupported Android key %q.", raw), "Use back, home, recents, enter, tab, delete, wakeup, volume_up, notifications, or a KEYCODE_* name.", nil)
+			}
+		}
+		var cmd, errAction string
+		switch resolved {
+		case "STATUSBAR_NOTIFICATIONS":
+			cmd = "cmd statusbar expand-notifications"
+			errAction = "notifications"
+		case "STATUSBAR_SETTINGS":
+			cmd = "cmd statusbar expand-settings"
+			errAction = "quick_settings"
+		default:
+			if step.LongPress {
+				cmd = "input keyevent --longpress " + resolved
+			} else {
+				cmd = "input keyevent " + resolved
+			}
+			errAction = "keyevent"
+		}
+		return &compiledBatchStep{
+			index:     idx,
+			action:    step.Action,
+			errAction: errAction,
+			cmds:      []shellCmd{{script: cmd, completedStepPos: -1}},
+			meta: map[string]any{
+				"key":     raw,
+				"keycode": resolved,
+			},
+			clearsRefs: true,
+		}, false, nil
+
+	case "launch":
+		pkg := strings.TrimSpace(step.Package)
+		if !packagePattern.MatchString(pkg) {
+			return nil, false, errs.New("INVALID_ARGUMENTS", "Valid Android package name is required for launch.", "Call app_manage with operation: \"list\" to find package names.", nil)
+		}
+		act := strings.TrimSpace(step.Activity)
+		if act == "" {
+			// Default-launcher launch uses monkey with stdout inspection and am start fallback.
+			return nil, true, nil
+		}
+		if !activityPattern.MatchString(act) {
+			return nil, false, errs.New("INVALID_ARGUMENTS", "Invalid Android activity name.", "Use a component class name such as .MainActivity or com.example.MainActivity.", nil)
+		}
+		comp := pkg + "/" + act
+		return &compiledBatchStep{
+			index:     idx,
+			action:    step.Action,
+			errAction: "launch",
+			cmds:      []shellCmd{{script: "am start -n " + shellQuote(comp), completedStepPos: -1}},
+			meta: map[string]any{
+				"operation": "launch",
+				"package":   pkg,
+				"activity":  act,
+			},
+			clearsRefs: true,
+		}, false, nil
+
+	case "open_uri":
+		rawURI := strings.TrimSpace(step.URI)
+		parsed, uerr := url.Parse(rawURI)
+		if uerr != nil || parsed.Scheme == "" || len(rawURI) > 2048 {
+			return nil, false, errs.New("INVALID_ARGUMENTS", "Valid URI with scheme is required for open_uri.", "Example: https://example.com or tel:123456.", nil)
+		}
+		cmd := "am start -a android.intent.action.VIEW -d " + shellQuote(rawURI)
+		if pkg := strings.TrimSpace(step.Package); pkg != "" {
+			if !packagePattern.MatchString(pkg) {
+				return nil, false, errs.New("INVALID_ARGUMENTS", "Invalid Android package name.", "Use a valid Android package identifier.", nil)
+			}
+			cmd += " -p " + pkg
+		}
+		return &compiledBatchStep{
+			index:     idx,
+			action:    step.Action,
+			errAction: "open_uri",
+			cmds:      []shellCmd{{script: cmd, completedStepPos: -1}},
+			meta: map[string]any{
+				"operation": "open_uri",
+				"uri":       rawURI,
+			},
+			clearsRefs: true,
+		}, false, nil
+
+	case "stop":
+		pkg := strings.TrimSpace(step.Package)
+		if !packagePattern.MatchString(pkg) {
+			return nil, false, errs.New("INVALID_ARGUMENTS", "Valid Android package name is required for stop.", "Pass the package name from app_manage list or app_status.", nil)
+		}
+		return &compiledBatchStep{
+			index:     idx,
+			action:    step.Action,
+			errAction: "stop",
+			cmds:      []shellCmd{{script: "am force-stop " + pkg, completedStepPos: -1}},
+			meta: map[string]any{
+				"operation": "stop",
+				"package":   pkg,
+			},
+			clearsRefs: true,
+		}, false, nil
+
+	case "wait":
+		wOpts := WaitOptions{MS: 500}
+		if step.Wait != nil {
+			wOpts = *step.Wait
+		}
+		hasCond := wOpts.Text != "" || wOpts.TextAbsent != "" || wOpts.ResourceID != "" || wOpts.Package != "" || wOpts.PackageAbsent != ""
+		if hasCond {
+			return nil, true, nil
+		}
+		ms := clampWaitMS(wOpts.MS)
+		return &compiledBatchStep{
+			index:     idx,
+			action:    step.Action,
+			errAction: "wait",
+			cmds: []shellCmd{{
+				script:           sleepShellCmd(ms),
+				extraTimeout:     time.Duration(ms) * time.Millisecond,
+				completedStepPos: -1,
+			}},
+			meta: map[string]any{
+				"waited_ms": ms,
+				"matched":   true,
+			},
+			clearsRefs: false,
+		}, false, nil
+
+	default:
+		return nil, false, errs.New("INVALID_ARGUMENTS", fmt.Sprintf("Unsupported app_batch action %q at index %d.", step.Action, idx), "Use tap, swipe, type, key, launch, open_uri, stop, or wait.", nil)
+	}
+}
+
+func (c *Controller) flushCompiledBatchSteps(ctx context.Context, queued []*compiledBatchStep, results *[]map[string]any) map[string]any {
+	if len(queued) == 0 {
+		return nil
+	}
+
+	// Check if any step has commands to execute.
+	hasAnyCmd := false
+	for _, s := range queued {
+		if len(s.cmds) > 0 {
+			hasAnyCmd = true
+			break
+		}
+	}
+	if !hasAnyCmd {
+		clearsRefs := false
+		for _, s := range queued {
+			*results = append(*results, makeBatchStepEntry(s.index, s.action, s.meta))
+			if s.clearsRefs {
+				clearsRefs = true
+			}
+		}
+		if clearsRefs {
+			c.ClearRefs()
+		}
+		return nil
+	}
+
+	serial, err := c.ensureSerial(ctx, false)
+	if err != nil {
+		first := queued[0]
+		return map[string]any{
+			"index":  first.index,
+			"action": first.action,
+			"error":  errs.Describe(err),
+		}
+	}
+
+	var allCmds []shellCmd
+	for pos, s := range queued {
+		allCmds = append(allCmds, s.cmds...)
+		// Emit completion markers between steps so mid-chunk failures attribute exact step indices.
+		if pos+1 < len(queued) {
+			allCmds = append(allCmds, shellCmd{
+				script:           "echo " + batchStepMarker(s.index),
+				completedStepPos: pos,
+			})
+		}
+	}
+
+	chunks := buildShellChunks(allCmds, maxTypeShellBytes)
+	nextStepPos := 0
+	clearsRefs := false
+
+	recordUpTo := func(inclusivePos int) {
+		for nextStepPos <= inclusivePos && nextStepPos < len(queued) {
+			s := queued[nextStepPos]
+			*results = append(*results, makeBatchStepEntry(s.index, s.action, s.meta))
+			if s.clearsRefs {
+				clearsRefs = true
+			}
+			nextStepPos++
+		}
+	}
+
+	var stopped map[string]any
+	for ci, chunk := range chunks {
+		stdout, stderr, runErr := c.runADB(ctx, c.actionTimeout()+chunk.extraTimeout, "-s", serial, "shell", chunk.script)
+		if runErr != nil {
+			for _, pos := range chunk.completedStepPositions {
+				if pos >= nextStepPos && strings.Contains(stdout, batchStepMarker(queued[pos].index)) {
+					recordUpTo(pos)
+				} else if pos >= nextStepPos {
+					break
+				}
+			}
+			if nextStepPos < len(queued) {
+				failing := queued[nextStepPos]
+				if ci > 0 && failing.clearsRefs {
+					clearsRefs = true
+				}
+				stopped = map[string]any{
+					"index":  failing.index,
+					"action": failing.action,
+					"error":  errs.Describe(wrapInputErr(failing.errAction, stderr, runErr)),
+				}
+			}
+			break
+		}
+		if len(chunk.completedStepPositions) > 0 {
+			recordUpTo(chunk.completedStepPositions[len(chunk.completedStepPositions)-1])
+		}
+		if ci == len(chunks)-1 {
+			recordUpTo(len(queued) - 1)
+		}
+	}
+
+	if clearsRefs {
+		c.ClearRefs()
+	}
+	return stopped
+}
+
 // Batch runs up to 10 sequential Android actions and takes a single UI snapshot at the end.
 func (c *Controller) Batch(ctx context.Context, opts BatchOptions) (map[string]any, error) {
 	if len(opts.Actions) == 0 || len(opts.Actions) > 10 {
@@ -1686,16 +2231,44 @@ func (c *Controller) Batch(ctx context.Context, opts BatchOptions) (map[string]a
 	}
 
 	results := make([]map[string]any, 0, len(opts.Actions))
+	var queued []*compiledBatchStep
 	var stopped map[string]any
 
 	for i, step := range opts.Actions {
-		var (
-			stepRes map[string]any
-			err     error
-		)
+		compiled, isBarrier, err := c.compileBatchStep(ctx, step, i, resolvedCoords[i])
+		if err != nil {
+			if len(queued) > 0 {
+				if flushStopped := c.flushCompiledBatchSteps(ctx, queued, &results); flushStopped != nil {
+					stopped = flushStopped
+					break
+				}
+				queued = queued[:0]
+			}
+			stopped = map[string]any{
+				"index":  i,
+				"action": step.Action,
+				"error":  errs.Describe(err),
+			}
+			break
+		}
+		if !isBarrier {
+			queued = append(queued, compiled)
+			continue
+		}
+
+		// Flush any previously queued deterministic steps before running a live-inspection barrier.
+		if len(queued) > 0 {
+			if flushStopped := c.flushCompiledBatchSteps(ctx, queued, &results); flushStopped != nil {
+				stopped = flushStopped
+				break
+			}
+			queued = queued[:0]
+		}
+
+		var stepRes map[string]any
 		switch strings.ToLower(strings.TrimSpace(step.Action)) {
 		case "tap":
-			tOpts := TapOptions{
+			stepRes, err = c.Tap(ctx, TapOptions{
 				Text:       step.Text,
 				ResourceID: step.ResourceID,
 				X:          step.X,
@@ -1703,90 +2276,12 @@ func (c *Controller) Batch(ctx context.Context, opts BatchOptions) (map[string]a
 				LongPress:  step.LongPress,
 				DurationMS: step.DurationMS,
 				TapCount:   step.TapCount,
-			}
-			if b := resolvedCoords[i]; b != nil {
-				cx, cy := b.CX, b.CY
-				tOpts.X, tOpts.Y = &cx, &cy
-			}
-			stepRes, err = c.Tap(ctx, tOpts)
-		case "swipe":
-			sOpts := SwipeOptions{
-				Direction:  step.Direction,
-				Distance:   step.Distance,
-				X1:         step.X1,
-				Y1:         step.Y1,
-				X2:         step.X2,
-				Y2:         step.Y2,
-				DurationMS: step.DurationMS,
-			}
-			if b := resolvedCoords[i]; b != nil && sOpts.Direction != "" && sOpts.X1 == nil {
-				// Compute coordinates from the pre-resolved ref container.
-				dist := sOpts.Distance
-				if dist <= 0 {
-					dist = 0.55
-				}
-				if dist < 0.1 {
-					dist = 0.1
-				}
-				if dist > 0.9 {
-					dist = 0.9
-				}
-				halfDX := int(float64(b.Width) * dist / 2)
-				halfDY := int(float64(b.Height) * dist / 2)
-				var x1, y1, x2, y2 int
-				validDir := true
-				switch strings.ToLower(strings.TrimSpace(sOpts.Direction)) {
-				case "up":
-					x1, x2, y1, y2 = b.CX, b.CX, b.CY+halfDY, b.CY-halfDY
-				case "down":
-					x1, x2, y1, y2 = b.CX, b.CX, b.CY-halfDY, b.CY+halfDY
-				case "left":
-					y1, y2, x1, x2 = b.CY, b.CY, b.CX+halfDX, b.CX-halfDX
-				case "right":
-					y1, y2, x1, x2 = b.CY, b.CY, b.CX-halfDX, b.CX+halfDX
-				default:
-					validDir = false
-				}
-				if validDir {
-					sOpts.X1, sOpts.Y1, sOpts.X2, sOpts.Y2 = &x1, &y1, &x2, &y2
-				}
-			}
-			stepRes, err = c.Swipe(ctx, sOpts)
-		case "type":
-			if b := resolvedCoords[i]; b != nil {
-				cx, cy := b.CX, b.CY
-				if _, terr := c.Tap(ctx, TapOptions{X: &cx, Y: &cy}); terr != nil {
-					err = terr
-					break
-				}
-				time.Sleep(150 * time.Millisecond)
-			}
-			stepRes, err = c.Type(ctx, TypeOptions{
-				Text:       step.Text,
-				Clear:      step.Clear,
-				PressEnter: step.PressEnter,
-			})
-		case "key":
-			stepRes, err = c.Key(ctx, KeyOptions{
-				Key:       step.Key,
-				LongPress: step.LongPress,
 			})
 		case "launch":
 			stepRes, err = c.Manage(ctx, ManageOptions{
 				Operation: "launch",
 				Package:   step.Package,
 				Activity:  step.Activity,
-			})
-		case "open_uri":
-			stepRes, err = c.Manage(ctx, ManageOptions{
-				Operation: "open_uri",
-				URI:       step.URI,
-				Package:   step.Package,
-			})
-		case "stop":
-			stepRes, err = c.Manage(ctx, ManageOptions{
-				Operation: "stop",
-				Package:   step.Package,
 			})
 		case "wait":
 			wOpts := WaitOptions{MS: 500}
@@ -1797,8 +2292,6 @@ func (c *Controller) Batch(ctx context.Context, opts BatchOptions) (map[string]a
 			if stepRes != nil {
 				delete(stepRes, "snapshot")
 			}
-		default:
-			err = errs.New("INVALID_ARGUMENTS", fmt.Sprintf("Unsupported app_batch action %q at index %d.", step.Action, i), "Use tap, swipe, type, key, launch, open_uri, stop, or wait.", nil)
 		}
 
 		if err != nil {
@@ -1809,19 +2302,11 @@ func (c *Controller) Batch(ctx context.Context, opts BatchOptions) (map[string]a
 			}
 			break
 		}
-		entry := map[string]any{
-			"index":    i,
-			"action":   step.Action,
-			"executed": true,
-		}
-		if stepRes != nil {
-			for k, v := range stepRes {
-				if k != "action" && k != "executed" && k != "snapshot" {
-					entry[k] = v
-				}
-			}
-		}
-		results = append(results, entry)
+		results = append(results, makeBatchStepEntry(i, step.Action, stepRes))
+	}
+
+	if stopped == nil && len(queued) > 0 {
+		stopped = c.flushCompiledBatchSteps(ctx, queued, &results)
 	}
 
 	out := map[string]any{
