@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -24,11 +25,12 @@ import (
 )
 
 const (
-	FlowVersion         = 1
-	MaxCapturedRequests = 64
-	MaxCaptureBodyBytes = 524288
-	MaxReplayBodyBytes  = 2 * 1024 * 1024
-	MaxFlowFileBytes    = 2 * 1024 * 1024
+	FlowVersion              = 1
+	MaxCapturedRequests      = 64
+	MaxCaptureBodyBytes      = 524288
+	MaxConcurrentBodyFetches = 4
+	MaxReplayBodyBytes       = 2 * 1024 * 1024
+	MaxFlowFileBytes         = 2 * 1024 * 1024
 )
 
 var (
@@ -456,6 +458,7 @@ type CapturedRequest struct {
 	RequestBody    *string
 	Status         *int
 	MimeType       string
+	ContentLength  int64
 	ResponseJSON   any
 	HasJSON        bool
 }
@@ -464,6 +467,10 @@ type CapturedRequest struct {
 type FlowCapture struct {
 	client    *cdp.Client
 	sessionID string
+	pageURL   func() string
+	ctx       context.Context
+	cancel    context.CancelFunc
+	bodySem   chan struct{}
 
 	mu         sync.Mutex
 	requests   map[string]*CapturedRequest
@@ -477,10 +484,16 @@ type FlowCapture struct {
 }
 
 // NewCapture attaches Network listeners to a CDP page session.
-func NewCapture(client *cdp.Client, sessionID string) *FlowCapture {
+// If pageURL is non-nil and returns a non-empty URL, non-first-party requests are skipped before fetching bodies.
+func NewCapture(client *cdp.Client, sessionID string, pageURL func() string) *FlowCapture {
+	ctx, cancel := context.WithCancel(context.Background())
 	fc := &FlowCapture{
 		client:    client,
 		sessionID: sessionID,
+		pageURL:   pageURL,
+		ctx:       ctx,
+		cancel:    cancel,
+		bodySem:   make(chan struct{}, MaxConcurrentBodyFetches),
 		requests:  make(map[string]*CapturedRequest),
 		secrets:   make(map[string]bool),
 	}
@@ -491,6 +504,42 @@ func NewCapture(client *cdp.Client, sessionID string) *FlowCapture {
 		client.Subscribe(sessionID, "Network.loadingFinished", fc.onLoadingFinished),
 	)
 	return fc
+}
+
+func (fc *FlowCapture) currentPageURL() string {
+	if fc.pageURL == nil {
+		return ""
+	}
+	return fc.pageURL()
+}
+
+func parseContentLength(headers map[string]any) int64 {
+	for k, v := range headers {
+		if !strings.EqualFold(k, "content-length") {
+			continue
+		}
+		switch val := v.(type) {
+		case string:
+			s := strings.TrimSpace(strings.Split(val, ",")[0])
+			if n, err := strconv.ParseInt(s, 10, 64); err == nil && n >= 0 {
+				return n
+			}
+		case float64:
+			if val >= 0 {
+				return int64(val)
+			}
+		case json.Number:
+			if n, err := val.Int64(); err == nil && n >= 0 {
+				return n
+			}
+		default:
+			s := strings.TrimSpace(strings.Split(fmt.Sprint(v), ",")[0])
+			if n, err := strconv.ParseInt(s, 10, 64); err == nil && n >= 0 {
+				return n
+			}
+		}
+	}
+	return 0
 }
 
 // Start enables the Network domain on the session.
@@ -516,6 +565,9 @@ func (fc *FlowCapture) onRequestWillBeSent(ev cdp.Event) {
 		return
 	}
 	if p.Request.URL == "" || IsTelemetryURL(p.Request.URL) {
+		return
+	}
+	if pageURL := fc.currentPageURL(); pageURL != "" && !IsFirstPartyURL(p.Request.URL, pageURL) {
 		return
 	}
 	headers := make(map[string]string, len(p.Request.Headers))
@@ -554,13 +606,15 @@ func (fc *FlowCapture) onResponseReceived(ev cdp.Event) {
 	var p struct {
 		RequestID string `json:"requestId"`
 		Response  struct {
-			Status   int    `json:"status"`
-			MimeType string `json:"mimeType"`
+			Status   int            `json:"status"`
+			MimeType string         `json:"mimeType"`
+			Headers  map[string]any `json:"headers"`
 		} `json:"response"`
 	}
 	if err := json.Unmarshal(ev.Params, &p); err != nil {
 		return
 	}
+	contentLength := parseContentLength(p.Response.Headers)
 	fc.mu.Lock()
 	defer fc.mu.Unlock()
 	if fc.closed {
@@ -573,15 +627,18 @@ func (fc *FlowCapture) onResponseReceived(ev cdp.Event) {
 	st := p.Response.Status
 	entry.Status = &st
 	entry.MimeType = p.Response.MimeType
+	entry.ContentLength = contentLength
 }
 
 func (fc *FlowCapture) onLoadingFinished(ev cdp.Event) {
 	var p struct {
-		RequestID string `json:"requestId"`
+		RequestID         string  `json:"requestId"`
+		EncodedDataLength float64 `json:"encodedDataLength"`
 	}
 	if err := json.Unmarshal(ev.Params, &p); err != nil {
 		return
 	}
+	pageURL := fc.currentPageURL()
 	fc.mu.Lock()
 	if fc.closed {
 		fc.mu.Unlock()
@@ -592,18 +649,52 @@ func (fc *FlowCapture) onLoadingFinished(ev cdp.Event) {
 		fc.mu.Unlock()
 		return
 	}
+	if pageURL != "" && !IsFirstPartyURL(entry.URL, pageURL) {
+		fc.mu.Unlock()
+		return
+	}
 	okStatus := entry.Status != nil && *entry.Status >= 200 && *entry.Status < 300
 	maybeJSON := entry.MimeType == "" || strings.Contains(strings.ToLower(entry.MimeType), "json")
 	if !okStatus || !maybeJSON {
 		fc.mu.Unlock()
 		return
 	}
+	if entry.ContentLength > MaxCaptureBodyBytes || p.EncodedDataLength > float64(MaxCaptureBodyBytes) {
+		fc.mu.Unlock()
+		return
+	}
+	if fc.bodySem == nil {
+		fc.bodySem = make(chan struct{}, MaxConcurrentBodyFetches)
+	}
+	sem := fc.bodySem
+	baseCtx := fc.ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
 	fc.wg.Add(1)
 	fc.mu.Unlock()
 
 	go func() {
 		defer fc.wg.Done()
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		select {
+		case sem <- struct{}{}:
+			defer func() { <-sem }()
+		case <-baseCtx.Done():
+			return
+		}
+
+		fc.mu.Lock()
+		if fc.closed || fc.requests[p.RequestID] != entry {
+			fc.mu.Unlock()
+			return
+		}
+		fc.mu.Unlock()
+
+		if curPageURL := fc.currentPageURL(); curPageURL != "" && !IsFirstPartyURL(entry.URL, curPageURL) {
+			return
+		}
+
+		ctx, cancel := context.WithTimeout(baseCtx, 3*time.Second)
 		defer cancel()
 		var res struct {
 			Body          string `json:"body"`
@@ -629,7 +720,7 @@ func (fc *FlowCapture) onLoadingFinished(ev cdp.Event) {
 		}
 		fc.mu.Lock()
 		defer fc.mu.Unlock()
-		if fc.closed {
+		if fc.closed || fc.requests[p.RequestID] != entry {
 			return
 		}
 		entry.ResponseJSON = parsed
@@ -696,7 +787,7 @@ func (fc *FlowCapture) Candidates(pageURL string) []*CapturedRequest {
 	return items
 }
 
-// Close detaches listeners and clears state.
+// Close detaches listeners, cancels in-flight/queued body fetches, and clears state.
 func (fc *FlowCapture) Close() {
 	fc.mu.Lock()
 	if fc.closed {
@@ -704,6 +795,7 @@ func (fc *FlowCapture) Close() {
 		return
 	}
 	fc.closed = true
+	cancel := fc.cancel
 	unsubs := fc.unsubs
 	fc.unsubs = nil
 	fc.requests = nil
@@ -712,6 +804,9 @@ func (fc *FlowCapture) Close() {
 	fc.typed = nil
 	fc.mu.Unlock()
 
+	if cancel != nil {
+		cancel()
+	}
 	for _, fn := range unsubs {
 		fn()
 	}

@@ -9,9 +9,13 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/rendoarsandi/chrome-control/internal/cdp"
 	"github.com/rendoarsandi/chrome-control/internal/errs"
 	"github.com/rendoarsandi/chrome-control/internal/safehttp"
@@ -348,4 +352,470 @@ func TestFlowRunBlocksSSRFByDefault(t *testing.T) {
 	if internalHits.Load() != 0 || redirectHits.Load() != 0 {
 		t.Fatalf("expected 0 hits on loopback server, got internal=%d redirect=%d", internalHits.Load(), redirectHits.Load())
 	}
+}
+
+type mockBodyResp struct {
+	Body          string
+	Base64Encoded bool
+	Err           string
+}
+
+type mockCDPServer struct {
+	srv         *httptest.Server
+	connCh      chan *websocket.Conn
+	conn        *websocket.Conn
+	writeMu     sync.Mutex
+	bodyHandler func(reqID string) mockBodyResp
+
+	rpcCount     atomic.Int64
+	inFlight     atomic.Int64
+	maxInFlight  atomic.Int64
+	decodedBytes atomic.Int64
+}
+
+func newMockCDPServer(tb testing.TB, bodyHandler func(reqID string) mockBodyResp) (*mockCDPServer, *cdp.Client) {
+	tb.Helper()
+	m := &mockCDPServer{
+		connCh:      make(chan *websocket.Conn, 1),
+		bodyHandler: bodyHandler,
+	}
+	upgrader := websocket.Upgrader{
+		CheckOrigin: func(r *http.Request) bool { return true },
+	}
+	m.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		m.connCh <- conn
+		defer conn.Close()
+
+		for {
+			_, data, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			var req struct {
+				ID        int64           `json:"id"`
+				SessionID string          `json:"sessionId"`
+				Method    string          `json:"method"`
+				Params    json.RawMessage `json:"params"`
+			}
+			if err := json.Unmarshal(data, &req); err != nil {
+				return
+			}
+			if req.Method == "Network.getResponseBody" {
+				go func(id int64, params json.RawMessage) {
+					var p struct {
+						RequestID string `json:"requestId"`
+					}
+					_ = json.Unmarshal(params, &p)
+					m.rpcCount.Add(1)
+					cur := m.inFlight.Add(1)
+					for {
+						prev := m.maxInFlight.Load()
+						if cur <= prev || m.maxInFlight.CompareAndSwap(prev, cur) {
+							break
+						}
+					}
+					var resp mockBodyResp
+					if m.bodyHandler != nil {
+						resp = m.bodyHandler(p.RequestID)
+					}
+					m.decodedBytes.Add(int64(len(resp.Body)))
+					m.inFlight.Add(-1)
+
+					msg := map[string]any{"id": id}
+					if resp.Err != "" {
+						msg["error"] = map[string]any{"code": -32000, "message": resp.Err}
+					} else {
+						msg["result"] = map[string]any{
+							"body":          resp.Body,
+							"base64Encoded": resp.Base64Encoded,
+						}
+					}
+					m.writeJSON(conn, msg)
+				}(req.ID, req.Params)
+				continue
+			}
+			m.writeJSON(conn, map[string]any{
+				"id":     req.ID,
+				"result": map[string]any{},
+			})
+		}
+	}))
+
+	wsURL := "ws" + strings.TrimPrefix(m.srv.URL, "http")
+	client, err := cdp.Dial(context.Background(), wsURL)
+	if err != nil {
+		m.srv.Close()
+		tb.Fatalf("cdp.Dial failed: %v", err)
+	}
+	m.conn = <-m.connCh
+	tb.Cleanup(func() {
+		_ = client.Close()
+		m.srv.Close()
+	})
+	return m, client
+}
+
+func (m *mockCDPServer) writeJSON(conn *websocket.Conn, v any) {
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
+	_ = conn.WriteJSON(v)
+}
+
+func (m *mockCDPServer) emitEvent(sessionID, method string, params any) {
+	m.writeJSON(m.conn, map[string]any{
+		"sessionId": sessionID,
+		"method":    method,
+		"params":    params,
+	})
+}
+
+func (m *mockCDPServer) sync(tb testing.TB, client *cdp.Client, sessionID string) {
+	tb.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := client.Call(ctx, sessionID, "Test.sync", nil, nil); err != nil {
+		tb.Fatalf("sync call failed: %v", err)
+	}
+}
+
+func (m *mockCDPServer) emitResponseFlow(sessionID, reqID, reqURL string, status int, mimeType string, respHeaders map[string]any, encodedDataLength float64) {
+	m.emitEvent(sessionID, "Network.requestWillBeSent", map[string]any{
+		"requestId": reqID,
+		"type":      "Fetch",
+		"request": map[string]any{
+			"url":    reqURL,
+			"method": "GET",
+		},
+	})
+	resp := map[string]any{
+		"status":   status,
+		"mimeType": mimeType,
+	}
+	if respHeaders != nil {
+		resp["headers"] = respHeaders
+	}
+	m.emitEvent(sessionID, "Network.responseReceived", map[string]any{
+		"requestId": reqID,
+		"response":  resp,
+	})
+	m.emitEvent(sessionID, "Network.loadingFinished", map[string]any{
+		"requestId":         reqID,
+		"encodedDataLength": encodedDataLength,
+	})
+}
+
+func BenchmarkFlowCapture(b *testing.B) {
+	const (
+		pageURL       = "https://app.example.com/dashboard"
+		sessionID     = "bench-sess"
+		thirdPartyCnt = 16
+		oversizedCnt  = 8
+		firstPartyCnt = 4
+	)
+
+	smallBody := `{"items":[{"id":1,"name":"alpha"},{"id":2,"name":"beta"}]}`
+	oversizedBody := `{"blob":"` + strings.Repeat("x", MaxCaptureBodyBytes+64*1024) + `"}`
+	thirdPartyBody := `{"vendor":"ok","events":[1,2,3]}`
+
+	mock, client := newMockCDPServer(b, func(reqID string) mockBodyResp {
+		switch {
+		case strings.HasPrefix(reqID, "big-"):
+			return mockBodyResp{Body: oversizedBody}
+		case strings.HasPrefix(reqID, "tp-"):
+			return mockBodyResp{Body: thirdPartyBody}
+		default:
+			return mockBodyResp{Body: smallBody}
+		}
+	})
+
+	fc := NewCapture(client, sessionID, func() string { return pageURL })
+	defer fc.Close()
+
+	var totalWait time.Duration
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		fc.Reset()
+		for j := 0; j < thirdPartyCnt; j++ {
+			id := fmt.Sprintf("tp-%d-%d", i, j)
+			mock.emitResponseFlow(sessionID, id, fmt.Sprintf("https://cdn.thirdparty.net/api/v1/feed?n=%d", j),
+				200, "application/json", map[string]any{"Content-Length": fmt.Sprintf("%d", len(thirdPartyBody))}, float64(len(thirdPartyBody)))
+		}
+		for j := 0; j < oversizedCnt; j++ {
+			id := fmt.Sprintf("big-%d-%d", i, j)
+			mock.emitResponseFlow(sessionID, id, fmt.Sprintf("https://api.example.com/v1/export?n=%d", j),
+				200, "application/json", map[string]any{"Content-Length": fmt.Sprintf("%d", len(oversizedBody))}, float64(len(oversizedBody)))
+		}
+		for j := 0; j < firstPartyCnt; j++ {
+			id := fmt.Sprintf("fp-%d-%d", i, j)
+			mock.emitResponseFlow(sessionID, id, fmt.Sprintf("https://api.example.com/v1/items?n=%d", j),
+				200, "application/json", map[string]any{"Content-Length": fmt.Sprintf("%d", len(smallBody))}, float64(len(smallBody)))
+		}
+		mock.sync(b, client, sessionID)
+
+		start := time.Now()
+		cands := fc.Candidates(pageURL)
+		totalWait += time.Since(start)
+		if len(cands) != firstPartyCnt {
+			b.Fatalf("expected %d candidates, got %d", firstPartyCnt, len(cands))
+		}
+	}
+	b.StopTimer()
+
+	b.ReportMetric(float64(mock.rpcCount.Load())/float64(b.N), "rpcs/op")
+	b.ReportMetric(float64(mock.decodedBytes.Load())/float64(b.N), "decoded-bytes/op")
+	b.ReportMetric(float64(totalWait.Nanoseconds())/float64(b.N), "candidates-wait-ns/op")
+}
+
+func TestFlowCaptureSkipsThirdPartyAndOversizedResponses(t *testing.T) {
+	const sessionID = "sess-gate"
+	var curURLMu sync.Mutex
+	curURL := "https://app.example.com/search"
+	getPageURL := func() string {
+		curURLMu.Lock()
+		defer curURLMu.Unlock()
+		return curURL
+	}
+	setPageURL := func(u string) {
+		curURLMu.Lock()
+		curURL = u
+		curURLMu.Unlock()
+	}
+
+	var fetchedIDsMu sync.Mutex
+	fetchedIDs := make(map[string]int)
+
+	oversizedDecoded := `{"blob":"` + strings.Repeat("a", MaxCaptureBodyBytes+1024) + `"}`
+	smallJSON := `{"items":[{"id":1}]}`
+
+	mock, client := newMockCDPServer(t, func(reqID string) mockBodyResp {
+		fetchedIDsMu.Lock()
+		fetchedIDs[reqID]++
+		fetchedIDsMu.Unlock()
+		if reqID == "fp-compressed-big" {
+			return mockBodyResp{Body: oversizedDecoded}
+		}
+		return mockBodyResp{Body: smallJSON}
+	})
+
+	fc := NewCapture(client, sessionID, getPageURL)
+	defer fc.Close()
+
+	// 1. Third-party requests must trigger zero Network.getResponseBody calls.
+	mock.emitResponseFlow(sessionID, "tp-1", "https://cdn.vendor.net/api/feed",
+		200, "application/json", map[string]any{"Content-Length": "128"}, 128)
+	mock.emitResponseFlow(sessionID, "tp-2", "https://other.org/v1/data",
+		200, "application/json", nil, 0)
+
+	// 2. Oversized Content-Length (mixed case & lowercase) must trigger zero RPCs.
+	mock.emitResponseFlow(sessionID, "big-cl-1", "https://api.example.com/v1/dump1",
+		200, "application/json", map[string]any{"Content-Length": fmt.Sprintf("%d", MaxCaptureBodyBytes+1)}, 1024)
+	mock.emitResponseFlow(sessionID, "big-cl-2", "https://api.example.com/v1/dump2",
+		200, "application/json", map[string]any{"content-length": fmt.Sprintf("%d", MaxCaptureBodyBytes+10000)}, 0)
+
+	// 3. Oversized encodedDataLength (without Content-Length) must trigger zero RPCs.
+	mock.emitResponseFlow(sessionID, "big-enc-1", "https://api.example.com/v1/dump3",
+		200, "application/json", nil, float64(MaxCaptureBodyBytes+1))
+
+	mock.sync(t, client, sessionID)
+	if cands := fc.Candidates(getPageURL()); len(cands) != 0 {
+		t.Fatalf("expected 0 candidates for third-party/oversized responses, got %d", len(cands))
+	}
+	if got := mock.rpcCount.Load(); got != 0 {
+		t.Fatalf("expected 0 Network.getResponseBody RPCs for third-party/oversized responses, got %d", got)
+	}
+
+	// 4. Cached/chunked response (missing Content-Length, encodedDataLength=0) and normal first-party response must succeed.
+	mock.emitResponseFlow(sessionID, "fp-cached", "https://api.example.com/v1/cached",
+		200, "application/json", nil, 0)
+	mock.emitResponseFlow(sessionID, "fp-ok", "https://api.example.com/v1/items",
+		200, "application/json", map[string]any{"Content-Length": fmt.Sprintf("%d", len(smallJSON))}, float64(len(smallJSON)))
+
+	// 5. Compressed response with small Content-Length/encodedDataLength that expands past MaxCaptureBodyBytes
+	// must be fetched once and dropped by the post-decode size check.
+	mock.emitResponseFlow(sessionID, "fp-compressed-big", "https://api.example.com/v1/gzip-big",
+		200, "application/json", map[string]any{"Content-Length": "4096"}, 4096)
+
+	mock.sync(t, client, sessionID)
+	cands := fc.Candidates(getPageURL())
+	if len(cands) != 2 {
+		t.Fatalf("expected 2 eligible first-party candidates, got %d", len(cands))
+	}
+	if got := mock.rpcCount.Load(); got != 3 {
+		t.Fatalf("expected 3 RPCs (fp-cached, fp-ok, fp-compressed-big), got %d", got)
+	}
+
+	// 6. Request started before navigation to a different origin must not trigger a body fetch on loadingFinished.
+	mock.emitEvent(sessionID, "Network.requestWillBeSent", map[string]any{
+		"requestId": "pre-nav",
+		"type":      "Fetch",
+		"request": map[string]any{
+			"url":    "https://api.example.com/v1/slow",
+			"method": "GET",
+		},
+	})
+	mock.emitEvent(sessionID, "Network.responseReceived", map[string]any{
+		"requestId": "pre-nav",
+		"response": map[string]any{
+			"status":   200,
+			"mimeType": "application/json",
+		},
+	})
+	mock.sync(t, client, sessionID)
+
+	// Navigate page to another site before loadingFinished arrives.
+	setPageURL("https://other-site.test/home")
+	mock.emitEvent(sessionID, "Network.loadingFinished", map[string]any{
+		"requestId":         "pre-nav",
+		"encodedDataLength": 64,
+	})
+	mock.sync(t, client, sessionID)
+	_ = fc.Candidates(getPageURL())
+
+	fetchedIDsMu.Lock()
+	preNavCalls := fetchedIDs["pre-nav"]
+	fetchedIDsMu.Unlock()
+	if preNavCalls != 0 {
+		t.Fatalf("expected 0 RPCs for pre-navigation request after origin change, got %d", preNavCalls)
+	}
+}
+
+func TestFlowCaptureBoundsConcurrencyAndCancelsOnClose(t *testing.T) {
+	const (
+		sessionID = "sess-conc"
+		pageURL   = "https://app.example.com/dashboard"
+	)
+
+	t.Run("bounds concurrent body fetches", func(t *testing.T) {
+		mock, client := newMockCDPServer(t, func(reqID string) mockBodyResp {
+			time.Sleep(15 * time.Millisecond)
+			return mockBodyResp{Body: fmt.Sprintf(`{"id":%q}`, reqID)}
+		})
+
+		fc := NewCapture(client, sessionID, func() string { return pageURL })
+		defer fc.Close()
+
+		const burst = 20
+		for i := 0; i < burst; i++ {
+			mock.emitResponseFlow(sessionID, fmt.Sprintf("req-%d", i),
+				fmt.Sprintf("https://api.example.com/v1/item/%d", i),
+				200, "application/json", map[string]any{"Content-Length": "32"}, 32)
+		}
+		mock.sync(t, client, sessionID)
+
+		cands := fc.Candidates(pageURL)
+		if len(cands) != burst {
+			t.Fatalf("expected %d candidates, got %d", burst, len(cands))
+		}
+		if peak := mock.maxInFlight.Load(); peak > MaxConcurrentBodyFetches {
+			t.Fatalf("peak concurrent Network.getResponseBody RPCs = %d, exceeds MaxConcurrentBodyFetches (%d)",
+				peak, MaxConcurrentBodyFetches)
+		}
+		if mock.rpcCount.Load() != burst {
+			t.Fatalf("expected %d RPCs, got %d", burst, mock.rpcCount.Load())
+		}
+	})
+
+	t.Run("Close cancels in-flight and queued fetches promptly", func(t *testing.T) {
+		release := make(chan struct{})
+		reachedLimit := make(chan struct{})
+		var once sync.Once
+		var started atomic.Int64
+
+		mock, client := newMockCDPServer(t, func(reqID string) mockBodyResp {
+			if started.Add(1) >= MaxConcurrentBodyFetches {
+				once.Do(func() { close(reachedLimit) })
+			}
+			<-release
+			return mockBodyResp{Body: `{"ok":true}`}
+		})
+		defer close(release)
+
+		fc := NewCapture(client, sessionID, func() string { return pageURL })
+
+		const burst = 16
+		for i := 0; i < burst; i++ {
+			mock.emitResponseFlow(sessionID, fmt.Sprintf("blk-%d", i),
+				fmt.Sprintf("https://api.example.com/v1/slow/%d", i),
+				200, "application/json", nil, 0)
+		}
+		mock.sync(t, client, sessionID)
+
+		select {
+		case <-reachedLimit:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for %d concurrent fetches to start (started=%d)",
+				MaxConcurrentBodyFetches, started.Load())
+		}
+
+		// Give queued goroutines a moment to park on the semaphore, then Close.
+		time.Sleep(20 * time.Millisecond)
+		closeStart := time.Now()
+		fc.Close()
+
+		done := make(chan struct{})
+		go func() {
+			fc.wg.Wait()
+			close(done)
+		}()
+
+		select {
+		case <-done:
+		case <-time.After(1 * time.Second):
+			t.Fatal("Close did not cancel in-flight and queued body fetches promptly")
+		}
+		if elapsed := time.Since(closeStart); elapsed > 500*time.Millisecond {
+			t.Fatalf("Close cancellation took too long: %v", elapsed)
+		}
+		if got := mock.rpcCount.Load(); got > MaxConcurrentBodyFetches {
+			t.Fatalf("expected at most %d RPCs before Close, got %d", MaxConcurrentBodyFetches, got)
+		}
+	})
+
+	t.Run("Reset skips queued fetches", func(t *testing.T) {
+		release := make(chan struct{})
+		reachedLimit := make(chan struct{})
+		var once sync.Once
+		var started atomic.Int64
+
+		mock, client := newMockCDPServer(t, func(reqID string) mockBodyResp {
+			if started.Add(1) >= MaxConcurrentBodyFetches {
+				once.Do(func() { close(reachedLimit) })
+			}
+			<-release
+			return mockBodyResp{Body: `{"ok":true}`}
+		})
+
+		fc := NewCapture(client, sessionID, func() string { return pageURL })
+		defer fc.Close()
+
+		const burst = MaxConcurrentBodyFetches + 6
+		for i := 0; i < burst; i++ {
+			mock.emitResponseFlow(sessionID, fmt.Sprintf("rst-%d", i),
+				fmt.Sprintf("https://api.example.com/v1/reset/%d", i),
+				200, "application/json", nil, 0)
+		}
+		mock.sync(t, client, sessionID)
+
+		select {
+		case <-reachedLimit:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for %d concurrent fetches to start", MaxConcurrentBodyFetches)
+		}
+
+		// Clear captured requests while remaining fetches are queued on the semaphore.
+		fc.Reset()
+		close(release)
+
+		if cands := fc.Candidates(pageURL); len(cands) != 0 {
+			t.Fatalf("expected 0 candidates after Reset, got %d", len(cands))
+		}
+		if got := mock.rpcCount.Load(); got > MaxConcurrentBodyFetches {
+			t.Fatalf("expected queued fetches after Reset to be skipped (max %d RPCs), got %d",
+				MaxConcurrentBodyFetches, got)
+		}
+	})
 }

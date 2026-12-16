@@ -1623,7 +1623,7 @@ func (c *BrowserController) Flow(ctx context.Context, args FlowArgs) (map[string
 			}
 			return map[string]any{"tab_id": id, "capturing": true, "newly_started": false, "url": ps.currentURL()}, nil
 		}
-		cap := flow.NewCapture(cl, ps.SessionID)
+		cap := flow.NewCapture(cl, ps.SessionID, ps.currentURL)
 		if err := cap.Start(ctx); err != nil {
 			cap.Close()
 			return nil, err
