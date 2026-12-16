@@ -22,26 +22,29 @@ func TestReadConfigDefaults(t *testing.T) {
 func TestReadConfigCustomAndValidation(t *testing.T) {
 	cfg, err := ReadConfig(mapLookup(map[string]string{
 		"CHROME_CDP_URL":            "ws://127.0.0.1:9333/devtools/browser/1",
-		"CHROME_AUTO_ADB":           "0",
-		"ANDROID_SERIAL":            "192.168.1.5:39123",
+		"CHROME_AUTO_ADB":               "0",
+		"ANDROID_SERIAL":                "192.168.1.5:39123",
+		"CHROME_ALLOWED_ADB_HOSTS":      "192.168.1.50, [::1], adb.internal",
 		"CHROME_TOOL_MODE":              "compact",
 		"CHROME_SNAPSHOT_FORMAT":        "json",
 		"CHROME_ALLOW_CONSOLE_MESSAGES": "1",
 		"CHROME_HELPER_FILES":           `["/tmp/a.js"]`,
-		"CHROME_FLOW_DIR":           "/tmp/flows",
-		"CHROME_ACTION_TIMEOUT_MS":  "5000",
-		"CHROME_REQUEST_TIMEOUT_MS": "25000",
+		"CHROME_FLOW_DIR":               "/tmp/flows",
+		"CHROME_ACTION_TIMEOUT_MS":      "5000",
+		"CHROME_REQUEST_TIMEOUT_MS":     "25000",
 	}))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if cfg.AutoADB || cfg.ToolMode != "compact" || cfg.SnapshotFormat != "json" || !cfg.AllowConsoleMessages || cfg.FlowDir != "/tmp/flows" || len(cfg.HelperFiles) != 1 {
+	if cfg.AutoADB || cfg.ToolMode != "compact" || cfg.SnapshotFormat != "json" || !cfg.AllowConsoleMessages || cfg.FlowDir != "/tmp/flows" || len(cfg.HelperFiles) != 1 || len(cfg.AllowedADBHosts) != 3 || cfg.AllowedADBHosts[0] != "192.168.1.50" || cfg.AllowedADBHosts[1] != "::1" || cfg.AllowedADBHosts[2] != "adb.internal" {
 		t.Fatalf("unexpected custom config: %+v", cfg)
 	}
 
 	badCases := []map[string]string{
 		{"CHROME_CDP_URL": "ftp://127.0.0.1:9222"},
 		{"CHROME_AUTO_ADB": "yes"},
+		{"CHROME_ALLOWED_ADB_HOSTS": " , , "},
+		{"CHROME_ALLOWED_ADB_HOSTS": "bad host"},
 		{"CHROME_TOOL_MODE": "minimal"},
 		{"CHROME_SNAPSHOT_FORMAT": "yaml"},
 		{"CHROME_ALLOW_CONSOLE_MESSAGES": "yes"},

@@ -183,3 +183,174 @@ func TestForwardChromeWirelessPortRotationFallback(t *testing.T) {
 		t.Fatalf("unexpected result: %+v", res)
 	}
 }
+
+func TestResolveDeviceWithOptionsRejectsArbitraryTargetsAndInvalidPorts(t *testing.T) {
+	targets := []string{
+		"198.51.100.42:5555",
+		"127.0.0.1:6379",
+		"[::1]:6379",
+		"192.168.1.42:0",
+		"192.168.1.42:65536",
+		"192.168.1.42:99999",
+		"192.168.1.42:abc",
+		":5555",
+		"UNLISTED_USB_SERIAL",
+	}
+	for _, target := range targets {
+		t.Run(target, func(t *testing.T) {
+			var connectOrDisconnectCalled bool
+			runner := func(_ context.Context, _ string, args []string) (string, string, error) {
+				if len(args) > 0 && (args[0] == "connect" || args[0] == "disconnect") {
+					connectOrDisconnectCalled = true
+				}
+				if len(args) > 0 && args[0] == "devices" {
+					return "List of devices attached\nAUTHORIZED_USB_1\tdevice\n", "", nil
+				}
+				if len(args) >= 2 && args[0] == "mdns" && args[1] == "services" {
+					return "List of discovered mdns services\n", "", nil
+				}
+				return "", "", nil
+			}
+			_, err := ResolveDeviceWithOptions(context.Background(), ResolveOptions{
+				ConfiguredSerial: "AUTHORIZED_USB_1",
+				RequestedSerial:  target,
+				AutoADB:          true,
+				Reconnect:        true,
+			}, runner)
+			var ce *errs.ControlError
+			if !errors.As(err, &ce) || ce.Code != "ADB_TARGET_NOT_ALLOWED" {
+				t.Fatalf("target %q: expected ADB_TARGET_NOT_ALLOWED, got %v", target, err)
+			}
+			if connectOrDisconnectCalled {
+				t.Fatalf("target %q: expected no adb connect/disconnect call", target)
+			}
+		})
+	}
+}
+
+func TestResolveDeviceWithOptionsAllowsAuthorizedMDNSSameHostAndAllowlist(t *testing.T) {
+	t.Run("authorized USB serial", func(t *testing.T) {
+		var connectCalled bool
+		runner := func(_ context.Context, _ string, args []string) (string, string, error) {
+			if len(args) > 0 && args[0] == "connect" {
+				connectCalled = true
+			}
+			if len(args) > 0 && args[0] == "devices" {
+				return "List of devices attached\nAUTHORIZED_USB_1\tdevice\nAUTHORIZED_USB_2\tdevice\n", "", nil
+			}
+			return "", "", nil
+		}
+		got, err := ResolveDeviceWithOptions(context.Background(), ResolveOptions{
+			ConfiguredSerial: "AUTHORIZED_USB_1",
+			RequestedSerial:  "AUTHORIZED_USB_2",
+			AutoADB:          false,
+		}, runner)
+		if err != nil || got != "AUTHORIZED_USB_2" {
+			t.Fatalf("expected AUTHORIZED_USB_2, got %q err=%v", got, err)
+		}
+		if connectCalled {
+			t.Fatal("expected no adb connect for USB serial")
+		}
+	})
+
+	t.Run("mDNS discovered wireless endpoint", func(t *testing.T) {
+		var connected []string
+		runner := func(_ context.Context, _ string, args []string) (string, string, error) {
+			switch {
+			case len(args) > 0 && args[0] == "devices":
+				return "List of devices attached\n\n", "", nil
+			case len(args) >= 2 && args[0] == "mdns" && args[1] == "services":
+				return "List of discovered mdns services\nadb-phone\t_adb-tls-connect._tcp\t192.168.1.42:41234\n", "", nil
+			case len(args) >= 2 && args[0] == "connect":
+				connected = append(connected, args[1])
+				return "connected to " + args[1], "", nil
+			}
+			return "", "", nil
+		}
+		got, err := ResolveDeviceWithOptions(context.Background(), ResolveOptions{
+			RequestedSerial: "192.168.1.42:41234",
+			AutoADB:         true,
+		}, runner)
+		if err != nil || got != "192.168.1.42:41234" {
+			t.Fatalf("expected 192.168.1.42:41234, got %q err=%v", got, err)
+		}
+		if len(connected) != 1 || connected[0] != "192.168.1.42:41234" {
+			t.Fatalf("unexpected connect calls: %v", connected)
+		}
+	})
+
+	t.Run("same-host port rotation against operator ANDROID_SERIAL", func(t *testing.T) {
+		var connected []string
+		runner := func(_ context.Context, _ string, args []string) (string, string, error) {
+			switch {
+			case len(args) > 0 && args[0] == "devices":
+				return "List of devices attached\n\n", "", nil
+			case len(args) >= 2 && args[0] == "connect":
+				connected = append(connected, args[1])
+				return "connected to " + args[1], "", nil
+			}
+			return "", "", nil
+		}
+		got, err := ResolveDeviceWithOptions(context.Background(), ResolveOptions{
+			ConfiguredSerial: "192.168.1.50:39000",
+			RequestedSerial:  "192.168.1.50:41999",
+			AutoADB:          true,
+		}, runner)
+		if err != nil || got != "192.168.1.50:41999" {
+			t.Fatalf("expected 192.168.1.50:41999, got %q err=%v", got, err)
+		}
+		if len(connected) != 1 || connected[0] != "192.168.1.50:41999" {
+			t.Fatalf("unexpected connect calls: %v", connected)
+		}
+	})
+
+	t.Run("explicit CHROME_ALLOWED_ADB_HOSTS allowlist", func(t *testing.T) {
+		var connected []string
+		runner := func(_ context.Context, _ string, args []string) (string, string, error) {
+			switch {
+			case len(args) > 0 && args[0] == "devices":
+				return "List of devices attached\n\n", "", nil
+			case len(args) >= 2 && args[0] == "connect":
+				connected = append(connected, args[1])
+				return "connected to " + args[1], "", nil
+			}
+			return "", "", nil
+		}
+		got, err := ResolveDeviceWithOptions(context.Background(), ResolveOptions{
+			RequestedSerial: "10.20.30.40:5555",
+			AllowedHosts:    []string{"10.20.30.40"},
+			AutoADB:         true,
+		}, runner)
+		if err != nil || got != "10.20.30.40:5555" {
+			t.Fatalf("expected 10.20.30.40:5555, got %q err=%v", got, err)
+		}
+		if len(connected) != 1 || connected[0] != "10.20.30.40:5555" {
+			t.Fatalf("unexpected connect calls: %v", connected)
+		}
+	})
+
+	t.Run("AutoADB=false rejects wireless connect even when allowlisted", func(t *testing.T) {
+		var connectCalled bool
+		runner := func(_ context.Context, _ string, args []string) (string, string, error) {
+			if len(args) > 0 && (args[0] == "connect" || args[0] == "disconnect") {
+				connectCalled = true
+			}
+			if len(args) > 0 && args[0] == "devices" {
+				return "List of devices attached\nAUTHORIZED_USB_1\tdevice\n", "", nil
+			}
+			return "", "", nil
+		}
+		_, err := ResolveDeviceWithOptions(context.Background(), ResolveOptions{
+			RequestedSerial: "10.20.30.40:5555",
+			AllowedHosts:    []string{"10.20.30.40"},
+			AutoADB:         false,
+		}, runner)
+		var ce *errs.ControlError
+		if !errors.As(err, &ce) || ce.Code != "AUTO_ADB_DISABLED" {
+			t.Fatalf("expected AUTO_ADB_DISABLED, got %v", err)
+		}
+		if connectCalled {
+			t.Fatal("expected no adb connect when AutoADB=false")
+		}
+	})
+}
