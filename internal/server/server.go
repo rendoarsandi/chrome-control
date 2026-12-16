@@ -1133,10 +1133,11 @@ func (a *App) registerTools() {
 
 	a.register(
 		"browser_pdf",
-		"Export the selected tab as a PDF via CDP Page.printToPDF. Supply an absolute path to save to disk, or omit path to receive base64 PDF data.",
+		"Export the selected tab as a PDF via CDP Page.printToPDF. Supply an absolute path inside CHROME_ALLOWED_DIRS to save to disk, or omit path to receive base64 PDF data.",
 		objSchema(map[string]any{
 			"tab_id":               tabProp(),
 			"path":                 map[string]any{"type": "string"},
+			"overwrite":            map[string]any{"type": "boolean", "default": false},
 			"landscape":            map[string]any{"type": "boolean", "default": false},
 			"print_background":     map[string]any{"type": "boolean", "default": true},
 			"scale":                map[string]any{"type": "number", "minimum": 0.1, "maximum": 2, "default": 1},
@@ -1147,6 +1148,7 @@ func (a *App) registerTools() {
 			val, err := br.PDF(ctx, browser.PDFArgs{
 				TabID:             strVal(args, "tab_id"),
 				Path:              strVal(args, "path"),
+				Overwrite:         argBool(args, "overwrite", false),
 				Landscape:         argBool(args, "landscape", false),
 				PrintBackground:   argBool(args, "print_background", true),
 				Scale:             argFloat(args, "scale", 1),
@@ -1210,6 +1212,7 @@ func (a *App) registerTools() {
 			"media_type":     map[string]any{"type": "string", "enum": []string{"any", "video", "audio"}, "default": "any"},
 			"index":          map[string]any{"type": "integer", "minimum": 0, "maximum": 100, "default": 0},
 			"path":           map[string]any{"type": "string"},
+			"overwrite":      map[string]any{"type": "boolean", "default": false},
 			"mode":           map[string]any{"type": "string", "enum": []string{"auto", "page", "fetch", "record"}, "default": "auto"},
 			"duration_ms":    map[string]any{"type": "integer", "minimum": 500, "maximum": 20000, "default": 5000},
 			"audio_only":     map[string]any{"type": "boolean", "default": false},
@@ -1229,6 +1232,7 @@ func (a *App) registerTools() {
 				MediaType:     strValDef(args, "media_type", "any"),
 				Index:         argInt(args, "index", 0),
 				Path:          strVal(args, "path"),
+				Overwrite:     argBool(args, "overwrite", false),
 				Mode:          strValDef(args, "mode", "auto"),
 				DurationMS:    argInt(args, "duration_ms", 5000),
 				AudioOnly:     argBool(args, "audio_only", false),
@@ -1247,16 +1251,17 @@ func (a *App) registerTools() {
 
 	a.register(
 		"browser_downloads",
-		"List files downloaded in the selected tab or save a captured download to an explicit absolute local path.",
+		"List files downloaded in the selected tab or save a captured download to an explicit absolute local path inside CHROME_ALLOWED_DIRS.",
 		objSchema(map[string]any{
 			"tab_id":      tabProp(),
 			"operation":   map[string]any{"type": "string", "enum": []string{"list", "save"}, "default": "list"},
 			"download_id": map[string]any{"type": "string", "maxLength": 100},
 			"path":        map[string]any{"type": "string", "maxLength": 4096},
+			"overwrite":   map[string]any{"type": "boolean", "default": false},
 		}),
 		true, false, false, false,
 		func(ctx context.Context, br *browser.BrowserController, args map[string]any) (mcp.ToolResult, error) {
-			val, err := br.ListOrSaveDownloads(ctx, strVal(args, "tab_id"), strValDef(args, "operation", "list"), strVal(args, "download_id"), strVal(args, "path"))
+			val, err := br.ListOrSaveDownloads(ctx, strVal(args, "tab_id"), strValDef(args, "operation", "list"), strVal(args, "download_id"), strVal(args, "path"), argBool(args, "overwrite", false))
 			if err != nil {
 				return mcp.ToolResult{}, err
 			}
@@ -1523,7 +1528,10 @@ func (a *App) runExec(ctx context.Context, br *browser.BrowserController, args m
 	if helperPaths == nil {
 		helperPaths = a.cfg.HelperFiles
 	}
-	helperSources, err := helpers.LoadHelperFiles(helperPaths)
+	helperSources, err := helpers.LoadHelperFiles(helperPaths, helpers.LoadPolicy{
+		AllowedFiles: a.cfg.HelperFiles,
+		AllowedDir:   a.cfg.HelperDir,
+	})
 	if err != nil {
 		return mcp.ToolResult{}, err
 	}

@@ -5,11 +5,11 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -17,6 +17,7 @@ import (
 
 	"github.com/rendoarsandi/chrome-control/internal/errs"
 	"github.com/rendoarsandi/chrome-control/internal/safehttp"
+	"github.com/rendoarsandi/chrome-control/internal/safepath"
 )
 
 const MaxMediaBytes = 50 * 1024 * 1024
@@ -70,23 +71,35 @@ func InferMediaExtension(mimeType, mediaURL string) string {
 	return ".bin"
 }
 
-// ResolveMediaOutputPath validates an explicit absolute path or creates a temp filename.
-func ResolveMediaOutputPath(explicitPath, mimeType, mediaURL string) (string, error) {
+// ResolveMediaOutputPath validates an explicit absolute path against allowedRoots or generates a filename inside defaultDir.
+func ResolveMediaOutputPath(explicitPath, mimeType, mediaURL string, allowedRoots []string, defaultDir string) (string, error) {
 	if explicitPath != "" {
-		if !filepath.IsAbs(explicitPath) {
+		res, err := safepath.ResolvePath(explicitPath, allowedRoots)
+		if err != nil {
+			if errors.Is(err, safepath.ErrInvalidPath) {
+				return "", errs.New(
+					"MEDIA_PATH_INVALID",
+					"Media output path must be an absolute local path.",
+					"Use an absolute path inside CHROME_ALLOWED_DIRS.",
+					nil,
+				)
+			}
 			return "", errs.New(
-				"MEDIA_PATH_INVALID",
-				"Media output path must be an absolute local path.",
-				"Use the full path on the machine running the MCP server.",
+				"MEDIA_PATH_FORBIDDEN",
+				"Media output path must stay inside allowed directories.",
+				"Configure CHROME_ALLOWED_DIRS to include the target directory, or omit path to save inside the server-managed export directory.",
 				nil,
 			)
 		}
-		return explicitPath, nil
+		return res.FullPath, nil
+	}
+	if defaultDir == "" {
+		defaultDir = safepath.DefaultExportDir()
 	}
 	var b [8]byte
 	_, _ = rand.Read(b[:])
 	ext := InferMediaExtension(mimeType, mediaURL)
-	return filepath.Join(os.TempDir(), fmt.Sprintf("chrome-control-media-%s%s", hex.EncodeToString(b[:]), ext)), nil
+	return filepath.Join(defaultDir, fmt.Sprintf("chrome-control-media-%s%s", hex.EncodeToString(b[:]), ext)), nil
 }
 
 // ParseDataURL decodes a data: URL into bounded bytes and MIME type.

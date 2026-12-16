@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -19,6 +20,7 @@ import (
 	"github.com/rendoarsandi/chrome-control/internal/cdp"
 	"github.com/rendoarsandi/chrome-control/internal/errs"
 	"github.com/rendoarsandi/chrome-control/internal/safehttp"
+	"github.com/rendoarsandi/chrome-control/internal/safepath"
 )
 
 const (
@@ -26,6 +28,7 @@ const (
 	MaxCapturedRequests = 64
 	MaxCaptureBodyBytes = 524288
 	MaxReplayBodyBytes  = 2 * 1024 * 1024
+	MaxFlowFileBytes    = 2 * 1024 * 1024
 )
 
 var (
@@ -792,11 +795,41 @@ func validateName(name string) error {
 	return nil
 }
 
-func validatePath(filePath string) error {
-	if !filepath.IsAbs(filePath) {
-		return errs.New("FLOW_PATH_INVALID", "Flow file path must be an absolute local path.", "Provide an absolute path on the machine running the MCP server.", nil)
+func (s *Store) resolveFlowFilePath(filePath string) (safepath.Resolved, error) {
+	if s.flowDir == "" {
+		return safepath.Resolved{}, errs.New(
+			"FLOW_PATH_FORBIDDEN",
+			"Flow file paths require CHROME_FLOW_DIR to be configured.",
+			"Set CHROME_FLOW_DIR to an absolute directory path in the MCP server environment, or omit path to use in-memory flows.",
+			nil,
+		)
 	}
-	return nil
+	if !filepath.IsAbs(filePath) {
+		return safepath.Resolved{}, errs.New(
+			"FLOW_PATH_INVALID",
+			"Flow file path must be an absolute local path.",
+			"Provide an absolute .json path inside CHROME_FLOW_DIR.",
+			nil,
+		)
+	}
+	res, err := safepath.ResolvePath(filePath, []string{s.flowDir})
+	if err != nil {
+		return safepath.Resolved{}, errs.New(
+			"FLOW_PATH_FORBIDDEN",
+			"Flow file path must stay inside CHROME_FLOW_DIR.",
+			"Use a .json path inside CHROME_FLOW_DIR or update CHROME_FLOW_DIR in the MCP server environment.",
+			nil,
+		)
+	}
+	if !strings.EqualFold(filepath.Ext(res.FullPath), ".json") {
+		return safepath.Resolved{}, errs.New(
+			"FLOW_PATH_INVALID",
+			"Flow files must use the .json extension.",
+			"Provide a .json file path inside CHROME_FLOW_DIR.",
+			nil,
+		)
+	}
+	return res, nil
 }
 
 func validateFlow(f *Flow) error {
@@ -811,15 +844,15 @@ func (s *Store) ensureLoadedLocked() {
 		return
 	}
 	s.loadedDir = true
-	entries, err := os.ReadDir(s.flowDir)
+	dirRes, entries, err := safepath.ReadDir(s.flowDir, []string{s.flowDir})
 	if err != nil {
 		return
 	}
 	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+		if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".json") {
 			continue
 		}
-		raw, err := os.ReadFile(filepath.Join(s.flowDir, e.Name()))
+		raw, _, err := safepath.ReadFile(filepath.Join(dirRes.FullPath, e.Name()), []string{s.flowDir}, MaxFlowFileBytes)
 		if err != nil {
 			continue
 		}
@@ -832,12 +865,16 @@ func (s *Store) ensureLoadedLocked() {
 }
 
 func (s *Store) loadFromPathLocked(filePath string) (*Flow, error) {
-	if err := validatePath(filePath); err != nil {
+	res, err := s.resolveFlowFilePath(filePath)
+	if err != nil {
 		return nil, err
 	}
-	raw, err := os.ReadFile(filePath)
+	raw, _, err := safepath.ReadFile(res.FullPath, []string{s.flowDir}, MaxFlowFileBytes)
 	if err != nil {
-		return nil, errs.New("FLOW_FILE_UNAVAILABLE", "Cannot read flow file: "+filePath, "Check the path and file permissions on the MCP server host.", nil)
+		if errors.Is(err, safepath.ErrOutsideRoot) || errors.Is(err, safepath.ErrNotRegularFile) {
+			return nil, errs.New("FLOW_PATH_FORBIDDEN", "Flow file path must be a regular .json file inside CHROME_FLOW_DIR.", "Use a .json file inside CHROME_FLOW_DIR.", nil)
+		}
+		return nil, errs.New("FLOW_FILE_UNAVAILABLE", "Cannot read flow file: "+filePath, "Check the path and file permissions inside CHROME_FLOW_DIR.", nil)
 	}
 	var f Flow
 	if err := json.Unmarshal(raw, &f); err != nil {
@@ -855,10 +892,13 @@ func (s *Store) BuildAndSave(name, description, pageURL string, candidates []*Ca
 	if err := validateName(name); err != nil {
 		return nil, err
 	}
+	var resolvedExplicit string
 	if explicitPath != "" {
-		if err := validatePath(explicitPath); err != nil {
+		res, err := s.resolveFlowFilePath(explicitPath)
+		if err != nil {
 			return nil, err
 		}
+		resolvedExplicit = res.FullPath
 	}
 	if len(candidates) == 0 {
 		return nil, errs.New("FLOW_NO_CANDIDATE", "No first-party JSON API requests were captured on this tab.", `Call browser_flow({ operation: "capture" }), trigger the page search or API action, and then save.`, nil)
@@ -1030,25 +1070,30 @@ func (s *Store) BuildAndSave(name, description, pageURL string, candidates []*Ca
 	s.mu.Lock()
 	s.ensureLoadedLocked()
 	s.flows[name] = flowObj
-	targetPath := explicitPath
+	targetPath := resolvedExplicit
 	if targetPath == "" && s.flowDir != "" {
 		targetPath = filepath.Join(s.flowDir, name+".json")
 	}
 	s.mu.Unlock()
 
 	if targetPath != "" {
-		if explicitPath == "" && s.flowDir != "" {
-			if err := os.MkdirAll(s.flowDir, 0o755); err != nil {
-				return nil, err
-			}
-		}
 		raw, err := json.MarshalIndent(flowObj, "", "  ")
 		if err != nil {
 			return nil, err
 		}
-		if err := os.WriteFile(targetPath, append(raw, '\n'), 0o644); err != nil {
+		written, err := safepath.WriteFile(targetPath, []string{s.flowDir}, append(raw, '\n'), safepath.WriteOptions{
+			Perm:          0o644,
+			Overwrite:     true,
+			CreateRoot:    true,
+			CreateParents: true,
+		})
+		if err != nil {
+			if errors.Is(err, safepath.ErrOutsideRoot) || errors.Is(err, safepath.ErrNotRegularFile) {
+				return nil, errs.New("FLOW_PATH_FORBIDDEN", "Flow file path must be a regular .json file inside CHROME_FLOW_DIR.", "Use a .json path inside CHROME_FLOW_DIR.", nil)
+			}
 			return nil, err
 		}
+		targetPath = written.FullPath
 	}
 
 	out := summarizeFlow(flowObj)
@@ -1066,24 +1111,34 @@ func (s *Store) List(originFilter, explicitPath string) (map[string]any, error) 
 	defer s.mu.Unlock()
 	s.ensureLoadedLocked()
 	if explicitPath != "" {
-		if err := validatePath(explicitPath); err != nil {
-			return nil, err
+		if s.flowDir == "" {
+			return nil, errs.New(
+				"FLOW_PATH_FORBIDDEN",
+				"Flow file paths require CHROME_FLOW_DIR to be configured.",
+				"Set CHROME_FLOW_DIR to an absolute directory path in the MCP server environment, or omit path to list in-memory flows.",
+				nil,
+			)
 		}
-		info, err := os.Stat(explicitPath)
+		if !filepath.IsAbs(explicitPath) {
+			return nil, errs.New("FLOW_PATH_INVALID", "Flow file path must be an absolute local path.", "Provide an absolute path inside CHROME_FLOW_DIR.", nil)
+		}
+		dirRes, err := safepath.ResolveDir(explicitPath, []string{s.flowDir})
 		if err != nil {
-			return nil, errs.New("FLOW_FILE_UNAVAILABLE", "Cannot read flow path: "+explicitPath, "Check the path on the MCP server host.", nil)
+			return nil, errs.New("FLOW_PATH_FORBIDDEN", "Flow path must stay inside CHROME_FLOW_DIR.", "Use a path inside CHROME_FLOW_DIR or update CHROME_FLOW_DIR in the MCP server environment.", nil)
 		}
-		if info.IsDir() {
-			entries, _ := os.ReadDir(explicitPath)
+		_, entries, dirErr := safepath.ReadDir(dirRes.FullPath, []string{s.flowDir})
+		if dirErr == nil {
 			for _, e := range entries {
-				if !e.IsDir() && strings.HasSuffix(e.Name(), ".json") {
-					_, _ = s.loadFromPathLocked(filepath.Join(explicitPath, e.Name()))
+				if !e.IsDir() && strings.HasSuffix(strings.ToLower(e.Name()), ".json") {
+					_, _ = s.loadFromPathLocked(filepath.Join(dirRes.FullPath, e.Name()))
 				}
 			}
-		} else {
+		} else if errors.Is(dirErr, safepath.ErrNotRegularFile) {
 			if _, err := s.loadFromPathLocked(explicitPath); err != nil {
 				return nil, err
 			}
+		} else {
+			return nil, errs.New("FLOW_FILE_UNAVAILABLE", "Cannot read flow path: "+explicitPath, "Check the path inside CHROME_FLOW_DIR.", nil)
 		}
 	}
 	filterOrigin := ""
@@ -1137,16 +1192,19 @@ func (s *Store) Remove(name, explicitPath string) (map[string]any, error) {
 	if err := validateName(name); err != nil {
 		return nil, err
 	}
+	var resolvedExplicit string
 	if explicitPath != "" {
-		if err := validatePath(explicitPath); err != nil {
+		res, err := s.resolveFlowFilePath(explicitPath)
+		if err != nil {
 			return nil, err
 		}
+		resolvedExplicit = res.FullPath
 	}
 	s.mu.Lock()
 	s.ensureLoadedLocked()
 	_, existed := s.flows[name]
 	delete(s.flows, name)
-	targetPath := explicitPath
+	targetPath := resolvedExplicit
 	if targetPath == "" && s.flowDir != "" {
 		targetPath = filepath.Join(s.flowDir, name+".json")
 	}
@@ -1154,10 +1212,12 @@ func (s *Store) Remove(name, explicitPath string) (map[string]any, error) {
 
 	removedFile := false
 	if targetPath != "" {
-		err := os.Remove(targetPath)
+		_, err := safepath.RemoveFile(targetPath, []string{s.flowDir})
 		if err == nil {
 			removedFile = true
-		} else if !os.IsNotExist(err) {
+		} else if errors.Is(err, safepath.ErrOutsideRoot) || errors.Is(err, safepath.ErrNotRegularFile) {
+			return nil, errs.New("FLOW_PATH_FORBIDDEN", "Flow file path must be a regular .json file inside CHROME_FLOW_DIR.", "Use a .json file inside CHROME_FLOW_DIR.", nil)
+		} else if !errors.Is(err, os.ErrNotExist) {
 			return nil, err
 		}
 	}

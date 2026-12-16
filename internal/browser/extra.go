@@ -4,11 +4,10 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
 	"math"
 	"net/url"
-	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -20,7 +19,30 @@ import (
 	"github.com/rendoarsandi/chrome-control/internal/events"
 	"github.com/rendoarsandi/chrome-control/internal/flow"
 	"github.com/rendoarsandi/chrome-control/internal/media"
+	"github.com/rendoarsandi/chrome-control/internal/safepath"
 )
+
+func (c *BrowserController) allowedFileRoots() ([]string, bool) {
+	if len(c.Config.AllowedDirs) > 0 {
+		return c.Config.AllowedDirs, true
+	}
+	return []string{safepath.DefaultExportDir()}, false
+}
+
+func mapSafePathError(prefix, subject string, err error) error {
+	switch {
+	case errors.Is(err, safepath.ErrInvalidPath):
+		return errs.New(prefix+"_PATH_INVALID", subject+" path must be an absolute local path.", "Provide an absolute path inside CHROME_ALLOWED_DIRS.", nil)
+	case errors.Is(err, safepath.ErrOutsideRoot), errors.Is(err, safepath.ErrNoAllowedRoots):
+		return errs.New(prefix+"_PATH_FORBIDDEN", subject+" path must stay inside allowed directories.", "Configure CHROME_ALLOWED_DIRS in the MCP server environment to include this directory.", nil)
+	case errors.Is(err, safepath.ErrFileExists):
+		return errs.New(prefix+"_FILE_EXISTS", subject+" destination file already exists.", "Choose a new filename inside CHROME_ALLOWED_DIRS or pass overwrite: true to replace an existing file.", nil)
+	case errors.Is(err, safepath.ErrNotRegularFile):
+		return errs.New(prefix+"_PATH_FORBIDDEN", subject+" path must reference a regular file inside allowed directories (not a directory or symlink).", "Provide a regular file path inside CHROME_ALLOWED_DIRS.", nil)
+	default:
+		return err
+	}
+}
 
 var uploadMimeTypes = map[string]string{
 	".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".gif": "image/gif",
@@ -93,39 +115,37 @@ func (c *BrowserController) performUpload(ctx context.Context, ps *PageState, id
 		return nil, errs.New("FILE_COUNT_INVALID", "This input accepts only one file.", "Provide one file path for this upload control.", nil)
 	}
 
+	roots, _ := c.allowedFileRoots()
 	var total int64
 	payloadFiles := make([]map[string]any, 0, len(paths))
 	metaFiles := make([]map[string]any, 0, len(paths))
 	for _, p := range paths {
-		if !filepath.IsAbs(p) {
-			return nil, errs.New("UPLOAD_PATH_INVALID", "Upload paths must be absolute local paths.", "Use the full path on the machine running the MCP server.", nil)
-		}
-		info, err := os.Stat(p)
+		data, resolved, err := safepath.ReadFile(p, roots, 20*1024*1024)
 		if err != nil {
-			return nil, errs.New("UPLOAD_FILE_UNAVAILABLE", "Cannot read local file: "+p, "Check the path and file permissions on the MCP server host.", nil)
+			if errors.Is(err, safepath.ErrInvalidPath) || errors.Is(err, safepath.ErrOutsideRoot) || errors.Is(err, safepath.ErrNoAllowedRoots) {
+				return nil, mapSafePathError("UPLOAD", "Upload", err)
+			}
+			if errors.Is(err, safepath.ErrFileTooLarge) || errors.Is(err, safepath.ErrNotRegularFile) {
+				return nil, errs.New("UPLOAD_FILE_LIMIT", "Uploads require regular files up to 20 MiB each and 50 MiB total.", "Choose smaller regular files inside CHROME_ALLOWED_DIRS and upload at most ten files per call.", nil)
+			}
+			return nil, errs.New("UPLOAD_FILE_UNAVAILABLE", "Cannot read local file: "+p, "Check the path and file permissions inside CHROME_ALLOWED_DIRS.", nil)
 		}
-		total += info.Size()
-		if !info.Mode().IsRegular() || info.Size() > 20*1024*1024 || total > 50*1024*1024 {
+		total += int64(len(data))
+		if total > 50*1024*1024 {
 			return nil, errs.New("UPLOAD_FILE_LIMIT", "Uploads require regular files up to 20 MiB each and 50 MiB total.", "Choose smaller files and upload at most ten files per call.", nil)
 		}
-		data, err := os.ReadFile(p)
-		if err != nil {
-			return nil, errs.New("UPLOAD_FILE_UNAVAILABLE", "Cannot read local file: "+p, "Check the path and file permissions on the MCP server host.", nil)
-		}
-		if int64(len(data)) != info.Size() {
-			return nil, errs.New("UPLOAD_FILE_CHANGED", "An upload file changed while being read.", "Finish saving the file before uploading it.", nil)
-		}
-		mime := uploadMimeTypes[strings.ToLower(filepath.Ext(p))]
+		baseName := filepath.Base(resolved.FullPath)
+		mime := uploadMimeTypes[strings.ToLower(filepath.Ext(baseName))]
 		if mime == "" {
 			mime = "application/octet-stream"
 		}
 		payloadFiles = append(payloadFiles, map[string]any{
-			"name":     filepath.Base(p),
+			"name":     baseName,
 			"mimeType": mime,
 			"base64":   base64.StdEncoding.EncodeToString(data),
 		})
 		metaFiles = append(metaFiles, map[string]any{
-			"name": filepath.Base(p),
+			"name": baseName,
 			"size": len(data),
 		})
 	}
@@ -921,6 +941,7 @@ func (c *BrowserController) Route(ctx context.Context, args RouteArgs) (map[stri
 type PDFArgs struct {
 	TabID             string
 	Path              string
+	Overwrite         bool
 	Landscape         bool
 	PrintBackground   bool
 	Scale             float64
@@ -929,15 +950,18 @@ type PDFArgs struct {
 
 // PDF exports the selected tab via CDP Page.printToPDF.
 func (c *BrowserController) PDF(ctx context.Context, args PDFArgs) (map[string]any, error) {
+	roots, explicitRoots := c.allowedFileRoots()
+	if args.Path != "" {
+		if _, err := safepath.ResolvePath(args.Path, roots); err != nil {
+			return nil, mapSafePathError("PDF", "PDF output", err)
+		}
+	}
 	ps, id, err := c.Page(ctx, args.TabID, false)
 	if err != nil {
 		return nil, err
 	}
 	if dlg := ps.getDialog(); dlg != nil {
 		return nil, errs.New("DIALOG_OPEN", "A JavaScript dialog is open in this tab.", "Read browser_snapshot, then call browser_handle_dialog.", map[string]any{"dialog": dlg})
-	}
-	if args.Path != "" && !filepath.IsAbs(args.Path) {
-		return nil, errs.New("PDF_PATH_INVALID", "PDF output path must be an absolute local path.", "Use the full path on the machine running the MCP server.", nil)
 	}
 	c.mu.Lock()
 	cl := c.client
@@ -969,25 +993,36 @@ func (c *BrowserController) PDF(ctx context.Context, args PDFArgs) (map[string]a
 		return nil, err
 	}
 	if args.Path != "" {
-		if err := os.WriteFile(args.Path, buf, 0o644); err != nil {
-			return nil, err
+		written, err := safepath.WriteFile(args.Path, roots, buf, safepath.WriteOptions{
+			Perm:       0o644,
+			Overwrite:  args.Overwrite,
+			CreateRoot: !explicitRoots,
+		})
+		if err != nil {
+			return nil, mapSafePathError("PDF", "PDF output", err)
 		}
-		return map[string]any{"tab_id": id, "url": ps.currentURL(), "path": args.Path, "bytes": len(buf)}, nil
+		return map[string]any{"tab_id": id, "url": ps.currentURL(), "path": written.FullPath, "bytes": len(buf)}, nil
 	}
 	if len(buf) > 10*1024*1024 {
-		return nil, errs.New("PDF_SIZE_LIMIT", "Generated PDF exceeds 10 MiB.", "Pass an absolute path to save large PDFs to disk.", nil)
+		return nil, errs.New("PDF_SIZE_LIMIT", "Generated PDF exceeds 10 MiB.", "Pass an absolute path inside CHROME_ALLOWED_DIRS to save large PDFs to disk.", nil)
 	}
 	return map[string]any{"tab_id": id, "url": ps.currentURL(), "bytes": len(buf), "data_base64": res.Data}, nil
 }
 
 // ListOrSaveDownloads lists captured downloads or saves a download to an explicit local path.
-func (c *BrowserController) ListOrSaveDownloads(ctx context.Context, tabID, operation, downloadID, destPath string) (map[string]any, error) {
+func (c *BrowserController) ListOrSaveDownloads(ctx context.Context, tabID, operation, downloadID, destPath string, overwrite bool) (map[string]any, error) {
+	if operation == "" {
+		operation = "list"
+	}
+	roots, explicitRoots := c.allowedFileRoots()
+	if operation == "save" {
+		if _, err := safepath.ResolvePath(destPath, roots); err != nil {
+			return nil, mapSafePathError("DOWNLOAD", "Download output", err)
+		}
+	}
 	ps, id, err := c.Page(ctx, tabID, false)
 	if err != nil {
 		return nil, err
-	}
-	if operation == "" {
-		operation = "list"
 	}
 	if operation == "list" {
 		c.mu.Lock()
@@ -1002,9 +1037,6 @@ func (c *BrowserController) ListOrSaveDownloads(ctx context.Context, tabID, oper
 		return map[string]any{"tab_id": id, "downloads": out}, nil
 	}
 	if operation == "save" {
-		if destPath == "" || !filepath.IsAbs(destPath) {
-			return nil, errs.New("DOWNLOAD_PATH_INVALID", "Download output path must be an absolute local path.", "Use the full path on the machine running the MCP server.", nil)
-		}
 		ps.mu.Lock()
 		records := append([]*DownloadRecord(nil), ps.downloads...)
 		ps.mu.Unlock()
@@ -1039,32 +1071,25 @@ func (c *BrowserController) ListOrSaveDownloads(ctx context.Context, tabID, oper
 		}
 		c.mu.Lock()
 		srcPath := rec.Path
+		dlDir := c.downloadDir
 		c.mu.Unlock()
 		if srcPath == "" {
 			return nil, errs.New("DOWNLOAD_UNAVAILABLE", "The downloaded file is not yet available on disk.", "Check browser_downloads({ operation: \"list\" }) or download from a desktop Chromium host.", nil)
 		}
-		src, err := os.Open(srcPath)
+		written, err := safepath.CopyFile(dlDir, srcPath, destPath, roots, safepath.WriteOptions{
+			Perm:       0o644,
+			Overwrite:  overwrite,
+			CreateRoot: !explicitRoots,
+		})
 		if err != nil {
-			return nil, err
-		}
-		defer src.Close()
-		dst, err := os.Create(destPath)
-		if err != nil {
-			return nil, err
-		}
-		if _, err := io.Copy(dst, src); err != nil {
-			dst.Close()
-			return nil, err
-		}
-		if err := dst.Close(); err != nil {
-			return nil, err
+			return nil, mapSafePathError("DOWNLOAD", "Download output", err)
 		}
 		c.mu.Lock()
-		rec.SavedPath = destPath
+		rec.SavedPath = written.FullPath
 		rec.Status = "completed"
 		cp := *rec
 		c.mu.Unlock()
-		return map[string]any{"tab_id": id, "saved": true, "path": destPath, "download": &cp}, nil
+		return map[string]any{"tab_id": id, "saved": true, "path": written.FullPath, "download": &cp}, nil
 	}
 	return nil, errs.New("DOWNLOAD_OPERATION_INVALID", "Unknown download operation: "+operation, `Use "list" or "save".`, nil)
 }
@@ -1666,6 +1691,7 @@ type MediaArgs struct {
 	MediaType     string
 	Index         int
 	Path          string
+	Overwrite     bool
 	Mode          string
 	DurationMS    int
 	AudioOnly     bool
@@ -1686,15 +1712,40 @@ func (c *BrowserController) Media(ctx context.Context, args MediaArgs) (map[stri
 	if mediaType == "" {
 		mediaType = "any"
 	}
+	roots, explicitRoots := c.allowedFileRoots()
+	if (op == "download" || op == "record") && args.Path != "" {
+		if _, err := safepath.ResolvePath(args.Path, roots); err != nil {
+			return nil, mapSafePathError("MEDIA", "Media output", err)
+		}
+	}
+	writeMediaFile := func(mimeType, mediaURL string, buf []byte) (string, error) {
+		defaultDir := safepath.DefaultExportDir()
+		writeRoots := roots
+		createRoot := !explicitRoots
+		if args.Path == "" {
+			writeRoots = []string{defaultDir}
+			createRoot = true
+		}
+		outPath, err := media.ResolveMediaOutputPath(args.Path, mimeType, mediaURL, writeRoots, defaultDir)
+		if err != nil {
+			return "", err
+		}
+		written, err := safepath.WriteFile(outPath, writeRoots, buf, safepath.WriteOptions{
+			Perm:       0o644,
+			Overwrite:  args.Overwrite && args.Path != "",
+			CreateRoot: createRoot,
+		})
+		if err != nil {
+			return "", mapSafePathError("MEDIA", "Media output", err)
+		}
+		return written.FullPath, nil
+	}
 	ps, id, err := c.Page(ctx, args.TabID, false)
 	if err != nil {
 		return nil, err
 	}
 	if dlg := ps.getDialog(); dlg != nil {
 		return nil, errs.New("DIALOG_OPEN", "A JavaScript dialog is open in this tab.", "Read browser_snapshot, then call browser_handle_dialog.", map[string]any{"dialog": dlg})
-	}
-	if (op == "download" || op == "record") && args.Path != "" && !filepath.IsAbs(args.Path) {
-		return nil, errs.New("MEDIA_PATH_INVALID", "Media output path must be an absolute local path.", "Use the full path on the machine running the MCP server.", nil)
 	}
 
 	if op == "inspect" {
@@ -1957,11 +2008,8 @@ func (c *BrowserController) Media(ctx context.Context, args MediaArgs) (map[stri
 		if err != nil {
 			return nil, err
 		}
-		outPath, err := media.ResolveMediaOutputPath(args.Path, rec.MimeType, "")
+		outPath, err := writeMediaFile(rec.MimeType, "", buf)
 		if err != nil {
-			return nil, err
-		}
-		if err := os.WriteFile(outPath, buf, 0o644); err != nil {
 			return nil, err
 		}
 		return map[string]any{
@@ -2053,11 +2101,8 @@ func (c *BrowserController) Media(ctx context.Context, args MediaArgs) (map[stri
 			if err != nil {
 				return nil, err
 			}
-			outPath, err := media.ResolveMediaOutputPath(args.Path, mimeType, "")
+			outPath, err := writeMediaFile(mimeType, "", buf)
 			if err != nil {
-				return nil, err
-			}
-			if err := os.WriteFile(outPath, buf, 0o644); err != nil {
 				return nil, err
 			}
 			return attachTracks(map[string]any{
@@ -2104,11 +2149,8 @@ func (c *BrowserController) Media(ctx context.Context, args MediaArgs) (map[stri
 			}
 			buf, mimeType, sizeExceeded, fetchErr, ok := fetchInPage()
 			if ok {
-				outPath, err := media.ResolveMediaOutputPath(args.Path, mimeType, mediaURL)
+				outPath, err := writeMediaFile(mimeType, mediaURL, buf)
 				if err != nil {
-					return nil, err
-				}
-				if err := os.WriteFile(outPath, buf, 0o644); err != nil {
 					return nil, err
 				}
 				return attachTracks(map[string]any{
@@ -2155,11 +2197,8 @@ func (c *BrowserController) Media(ctx context.Context, args MediaArgs) (map[stri
 			}
 			buf, mimeType, methodUsed = b, mt, "fetch"
 		}
-		outPath, err := media.ResolveMediaOutputPath(args.Path, mimeType, mediaURL)
+		outPath, err := writeMediaFile(mimeType, mediaURL, buf)
 		if err != nil {
-			return nil, err
-		}
-		if err := os.WriteFile(outPath, buf, 0o644); err != nil {
 			return nil, err
 		}
 		return attachTracks(map[string]any{

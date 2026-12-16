@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 
@@ -196,6 +198,97 @@ func TestFlowCaptureFilteringEvictionAndCandidates(t *testing.T) {
 	}
 	if cands[0].RequestID != firstPartyID || cands[0].URL != fmt.Sprintf("https://api.example.com/v1/items?page=%d", total-1) {
 		t.Fatalf("unexpected candidate: %#v", cands[0])
+	}
+}
+
+func TestFlowPathContainment(t *testing.T) {
+	base := t.TempDir()
+	flowDir := filepath.Join(base, "flows")
+	outsideDir := filepath.Join(base, "outside")
+	if err := os.MkdirAll(flowDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	victimTxt := filepath.Join(outsideDir, "victim-delete.txt")
+	if err := os.WriteFile(victimTxt, []byte("keep-me"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	victimJSON := filepath.Join(outsideDir, "outside.json")
+	if err := os.WriteFile(victimJSON, []byte(`{"version":1,"name":"out","url_template":"https://example.com"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	nonJSONInside := filepath.Join(flowDir, "notes.txt")
+	if err := os.WriteFile(nonJSONInside, []byte("keep-inside"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	escapeLink := filepath.Join(flowDir, "escape.json")
+	if err := os.Symlink(victimJSON, escapeLink); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Unset CHROME_FLOW_DIR rejects all explicit paths.
+	memStore := NewStore("")
+	for _, fn := range []func() error{
+		func() error { _, err := memStore.Remove("canary", victimTxt); return err },
+		func() error { _, err := memStore.List("", victimJSON); return err },
+		func() error { _, err := memStore.Run(context.Background(), RunOptions{Path: victimJSON}); return err },
+	} {
+		err := fn()
+		var ce *errs.ControlError
+		if !errors.As(err, &ce) || ce.Code != "FLOW_PATH_FORBIDDEN" {
+			t.Fatalf("expected FLOW_PATH_FORBIDDEN when CHROME_FLOW_DIR unset, got %#v", err)
+		}
+	}
+
+	// 2. Configured CHROME_FLOW_DIR rejects outside paths, non-.json paths, and escaping symlinks.
+	store := NewStore(flowDir)
+	for _, p := range []string{victimTxt, victimJSON, escapeLink} {
+		if _, err := store.Remove("canary", p); err == nil {
+			t.Fatalf("expected Remove(%q) to fail", p)
+		}
+		if _, err := store.List("", p); err == nil {
+			t.Fatalf("expected List(%q) to fail", p)
+		}
+		if _, err := store.Run(context.Background(), RunOptions{Path: p}); err == nil {
+			t.Fatalf("expected Run(%q) to fail", p)
+		}
+	}
+	if _, err := store.Remove("canary", nonJSONInside); err == nil {
+		t.Fatalf("expected Remove on non-.json inside flowDir to fail")
+	}
+
+	// Verify all canary files remain intact.
+	for _, p := range []string{victimTxt, victimJSON, nonJSONInside} {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("file %q should still exist: %v", p, err)
+		}
+	}
+
+	// 3. Valid .json flow inside CHROME_FLOW_DIR can be saved, listed, and deleted.
+	status := 200
+	cand := &CapturedRequest{
+		ID:           "r1",
+		Method:       "GET",
+		URL:          "https://example.com/api/items",
+		Status:       &status,
+		ResponseJSON: map[string]any{"items": []any{map[string]any{"id": float64(1)}}},
+		HasJSON:      true,
+	}
+	validPath := filepath.Join(flowDir, "valid.json")
+	if _, err := store.BuildAndSave("valid", "Valid flow", "https://example.com", []*CapturedRequest{cand}, nil, "", nil, validPath); err != nil {
+		t.Fatalf("expected valid save inside CHROME_FLOW_DIR to succeed, got %v", err)
+	}
+	if _, err := store.List("", validPath); err != nil {
+		t.Fatalf("expected valid list inside CHROME_FLOW_DIR to succeed, got %v", err)
+	}
+	if _, err := store.Remove("valid", validPath); err != nil {
+		t.Fatalf("expected valid delete inside CHROME_FLOW_DIR to succeed, got %v", err)
+	}
+	if _, err := os.Stat(validPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected valid flow file to be deleted, stat err=%v", err)
 	}
 }
 
