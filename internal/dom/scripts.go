@@ -150,6 +150,13 @@ const CollectDOMJS = `function(opts) {
   const roots = collectShadowRoots(scopedRoot);
   const shadowText = roots.slice(1).map(shadowRootText);
 
+  const fnv1a = str => {
+    let hash = 2166136261;
+    for (let index = 0; index < str.length; index++) hash = Math.imul(hash ^ str.charCodeAt(index), 16777619);
+    return String(hash >>> 0);
+  };
+  const hashTextDigest = (bodyVal, shadowList) => fnv1a(JSON.stringify([bodyVal, ...shadowList]));
+
   const key = Symbol.for('chrome-control.observation');
   const tracker = globalThis[key] ||= { revision: 0 };
   tracker.observer ||= new MutationObserver(() => { tracker.revision++; });
@@ -162,6 +169,20 @@ const CollectDOMJS = `function(opts) {
     const list = retained || tracker.nodes;
     if (!list) return null;
     if (tracker.observer.takeRecords().length) tracker.revision++;
+    let textDigest;
+    if (cached) {
+      textDigest = 'textDigest' in cached
+        ? cached.textDigest
+        : hashTextDigest(document.body?.innerText, cached.shadowText ?? roots.slice(1).map(shadowRootText));
+      tracker.textDigest = textDigest;
+      tracker.textRevision = tracker.revision;
+      tracker.fullDocument = Boolean(cached.fullDocument);
+    } else {
+      if (tracker.revision !== tracker.textRevision) return 'rev:' + tracker.revision;
+      textDigest = tracker.fullDocument && tracker.textDigest !== undefined
+        ? tracker.textDigest
+        : hashTextDigest(document.body?.innerText, roots.slice(1).map(shadowRootText));
+    }
     const boxes = cached?.boxes;
     const properties = list.map((node, index) => {
       const box = boxes?.[index] || node.getBoundingClientRect();
@@ -170,13 +191,8 @@ const CollectDOMJS = `function(opts) {
         box.x, box.y, box.width, box.height, node.complete, node.naturalWidth,
         node.type === 'file' ? Array.from(node.files || []).map(file => [file.name, file.size]) : null];
     });
-    const stampBodyText = cached && 'bodyText' in cached ? cached.bodyText : document.body?.innerText;
-    const stampShadowText = cached?.shadowText ?? roots.slice(1).map(shadowRootText);
-    const text = JSON.stringify([tracker.revision, location.href, document.title, innerWidth, innerHeight, scrollX, scrollY,
-      stampBodyText, ...stampShadowText, properties]);
-    let hash = 2166136261;
-    for (let index = 0; index < text.length; index++) hash = Math.imul(hash ^ text.charCodeAt(index), 16777619);
-    return String(hash >>> 0);
+    return fnv1a(JSON.stringify([tracker.revision, location.href, document.title, innerWidth, innerHeight, scrollX, scrollY,
+      textDigest, properties]));
   };
 
   const inferRole = element => {
@@ -347,8 +363,8 @@ const CollectDOMJS = `function(opts) {
   const challenge = detectChallenge();
   tracker.nodes = nodes;
   tracker.snapshotId = snapshotId || '';
-  const stampCache = { boxes: keptBoxes, shadowText };
-  if (hasDocBody) stampCache.bodyText = bodyText;
+  const stampCache = { boxes: keptBoxes, shadowText, fullDocument: hasDocBody };
+  if (hasDocBody) stampCache.textDigest = hashTextDigest(bodyText, shadowText);
   return {
     stamp: tracker.stamp(nodes, stampCache),
     title: document.title,
