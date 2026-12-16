@@ -94,7 +94,7 @@ func (c *BrowserController) readFrameDOM(ctx context.Context, ps *PageState, fra
 	return ctxID, data, nil
 }
 
-func (c *BrowserController) readARIATree(ctx context.Context, ps *PageState, cdpFrameID string, timeout time.Duration) (string, error) {
+func (c *BrowserController) readARIATree(ctx context.Context, ps *PageState, cdpFrameID string, timeout time.Duration, maxBytes int) (string, bool, error) {
 	actx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	_ = c.ensureAccessibilityEnabled(actx, ps)
@@ -102,7 +102,7 @@ func (c *BrowserController) readARIATree(ctx context.Context, ps *PageState, cdp
 	cl := c.client
 	c.mu.Unlock()
 	if cl == nil {
-		return "", errs.New("NOT_CONNECTED", "Not connected to Chrome.", "Call browser_status or browser_tabs first.", nil)
+		return "", false, errs.New("NOT_CONNECTED", "Not connected to Chrome.", "Call browser_status or browser_tabs first.", nil)
 	}
 	var params map[string]any
 	if cdpFrameID != "" {
@@ -112,9 +112,10 @@ func (c *BrowserController) readARIATree(ctx context.Context, ps *PageState, cdp
 		Nodes []dom.AXNode `json:"nodes"`
 	}
 	if err := cl.Call(actx, ps.SessionID, "Accessibility.getFullAXTree", params, &res); err != nil {
-		return "", err
+		return "", false, err
 	}
-	return dom.FormatARIATree(res.Nodes), nil
+	tree, truncated := dom.FormatARIATreeLimited(res.Nodes, maxBytes)
+	return tree, truncated, nil
 }
 
 // Snapshot inspects the page DOM and/or accessibility tree, retaining actual DOM nodes for refs.
@@ -184,7 +185,7 @@ func (c *BrowserController) snapshotPage(ctx context.Context, ps *PageState, id 
 		c.ClearRefs()
 		snapshotID := fmt.Sprintf("snapshot_%s_%d", c.prefix, c.sequence.Add(1))
 		timeout := time.Duration(minInt(c.Config.ActionTimeout, 5000)) * time.Millisecond
-		rawAria, err := c.readARIATree(ctx, ps, ariaCDPFrameID, timeout)
+		ariaTree, ariaTruncated, err := c.readARIATree(ctx, ps, ariaCDPFrameID, timeout, opts.MaxText)
 		if err != nil {
 			if errors.Is(err, context.DeadlineExceeded) {
 				return nil, errs.New("SNAPSHOT_TIMEOUT", "The selected tab did not answer the accessibility snapshot request.", "Call browser_status with reconnect: true, then select the intended tab.", map[string]any{"tab_id": id})
@@ -207,14 +208,14 @@ func (c *BrowserController) snapshotPage(ctx context.Context, ps *PageState, id 
 			"mode":        "aria",
 			"url":         ps.currentURL(),
 			"title":       title,
-			"aria_tree":   truncateString(rawAria, opts.MaxText),
+			"aria_tree":   ariaTree,
 			"frames":      []any{},
 			"elements":    []any{},
 		}
 		if opts.FrameID != "" {
 			out["frame_id"] = opts.FrameID
 		}
-		if len(rawAria) > opts.MaxText {
+		if ariaTruncated {
 			out["aria_truncated"] = true
 		}
 		if hints := c.FlowStore.HintsForURL(ps.currentURL()); len(hints) > 0 {
@@ -284,16 +285,17 @@ func (c *BrowserController) snapshotPage(ctx context.Context, ps *PageState, id 
 		waveCtx, waveCancel := context.WithCancel(ctx)
 
 		type ariaResult struct {
-			tree string
-			err  error
+			tree      string
+			truncated bool
+			err       error
 		}
 		var ariaCh chan ariaResult
 		if opts.Mode == "both" {
 			ariaCh = make(chan ariaResult, 1)
 			ariaTimeout := time.Duration(minInt(c.Config.ActionTimeout, 3000)) * time.Millisecond
 			go func() {
-				tree, aerr := c.readARIATree(waveCtx, ps, ariaCDPFrameID, ariaTimeout)
-				ariaCh <- ariaResult{tree: tree, err: aerr}
+				tree, truncated, aerr := c.readARIATree(waveCtx, ps, ariaCDPFrameID, ariaTimeout, opts.MaxText)
+				ariaCh <- ariaResult{tree: tree, truncated: truncated, err: aerr}
 			}()
 		}
 
@@ -537,8 +539,8 @@ func (c *BrowserController) snapshotPage(ctx context.Context, ps *PageState, id 
 			base["mode"] = "both"
 			ar := <-ariaCh
 			if ar.err == nil {
-				base["aria_tree"] = truncateString(ar.tree, opts.MaxText)
-				if len(ar.tree) > opts.MaxText {
+				base["aria_tree"] = ar.tree
+				if ar.truncated {
 					base["aria_truncated"] = true
 				}
 			} else {

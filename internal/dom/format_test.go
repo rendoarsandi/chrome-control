@@ -1,6 +1,8 @@
 package dom
 
 import (
+	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -189,5 +191,180 @@ func TestElideUnchangedFrameText(t *testing.T) {
 	notElided := ElideUnchangedFrameText(prev, navigated)
 	if notElided["frames"].([]map[string]any)[0]["text"] != "Long page prose here" {
 		t.Fatalf("expected text preserved on URL change, got %#v", notElided)
+	}
+}
+
+func makeSyntheticAXTree(n int) []AXNode {
+	if n <= 0 {
+		return nil
+	}
+	nodes := make([]AXNode, n)
+	nodes[0] = AXNode{
+		NodeID: "0",
+		Role:   &AXValue{Value: "RootWebArea"},
+		Name:   &AXValue{Value: "Benchmark Page"},
+	}
+	if n == 1 {
+		return nodes
+	}
+	// Create a balanced-ish hierarchy: root -> sections -> items (buttons, links, text, inputs).
+	const itemsPerSection = 20
+	numSections := (n - 1 + itemsPerSection) / (itemsPerSection + 1)
+	if numSections < 1 {
+		numSections = 1
+	}
+	rootChildren := make([]string, 0, numSections)
+	nextID := 1
+	for s := 0; s < numSections && nextID < n; s++ {
+		secID := strconv.Itoa(nextID)
+		secIdx := nextID
+		nextID++
+		rootChildren = append(rootChildren, secID)
+		secChildren := make([]string, 0, itemsPerSection)
+		for j := 0; j < itemsPerSection && nextID < n; j++ {
+			id := strconv.Itoa(nextID)
+			idx := nextID
+			nextID++
+			secChildren = append(secChildren, id)
+			switch j % 4 {
+			case 0:
+				nodes[idx] = AXNode{
+					NodeID: id,
+					Role:   &AXValue{Value: "button"},
+					Name:   &AXValue{Value: fmt.Sprintf("Action %d", idx)},
+					Properties: []AXProperty{
+						{Name: "focused", Value: AXValue{Value: j == 0}},
+						{Name: "disabled", Value: AXValue{Value: false}},
+					},
+				}
+			case 1:
+				nodes[idx] = AXNode{
+					NodeID: id,
+					Role:   &AXValue{Value: "StaticText"},
+					Name:   &AXValue{Value: fmt.Sprintf("Item description number %d with extra prose", idx)},
+				}
+			case 2:
+				nodes[idx] = AXNode{
+					NodeID: id,
+					Role:   &AXValue{Value: "textbox"},
+					Name:   &AXValue{Value: fmt.Sprintf("Field %d", idx)},
+					Value:  &AXValue{Value: fmt.Sprintf("val-%d", idx)},
+					Properties: []AXProperty{
+						{Name: "required", Value: AXValue{Value: true}},
+						{Name: "level", Value: AXValue{Value: float64(2)}},
+					},
+				}
+			default:
+				nodes[idx] = AXNode{
+					NodeID: id,
+					Role:   &AXValue{Value: "link"},
+					Name:   &AXValue{Value: fmt.Sprintf("Read more %d", idx)},
+				}
+			}
+		}
+		nodes[secIdx] = AXNode{
+			NodeID:   secID,
+			Role:     &AXValue{Value: "region"},
+			Name:     &AXValue{Value: fmt.Sprintf("Section %d", s)},
+			ChildIDs: secChildren,
+		}
+	}
+	nodes[0].ChildIDs = rootChildren
+	return nodes
+}
+
+func TestFormatARIATreeLimited(t *testing.T) {
+	sample := []AXNode{
+		{NodeID: "1", Role: &AXValue{Value: "RootWebArea"}, Name: &AXValue{Value: "Demo"}, ChildIDs: []string{"2", "3", "4", "5"}},
+		{NodeID: "2", Role: &AXValue{Value: "button"}, Name: &AXValue{Value: "Save"}, Properties: []AXProperty{
+			{Name: "focused", Value: AXValue{Value: true}},
+			{Name: "disabled", Value: AXValue{Value: false}},
+			{Name: "checked", Value: AXValue{Value: "mixed"}},
+			{Name: "level", Value: AXValue{Value: float64(3)}},
+		}},
+		{NodeID: "3", Role: &AXValue{Value: "StaticText"}, Name: &AXValue{Value: "Welcome"}},
+		{NodeID: "4", Role: &AXValue{Value: "textbox"}, Name: &AXValue{Value: "Email"}, Value: &AXValue{Value: "a@b.com"}},
+		{NodeID: "5", Role: &AXValue{Value: "generic"}, ChildIDs: []string{"6"}},
+		{NodeID: "6", Role: &AXValue{Value: "link"}, Name: &AXValue{Value: "Help"}},
+	}
+	fullSample := FormatARIATree(sample)
+
+	cyclic := []AXNode{
+		{NodeID: "1", Role: &AXValue{Value: "RootWebArea"}, Name: &AXValue{Value: "Cycle"}, ChildIDs: []string{"2"}},
+		{NodeID: "2", Role: &AXValue{Value: "region"}, Name: &AXValue{Value: "Loop"}, ChildIDs: []string{"1", "3"}},
+		{NodeID: "3", Role: &AXValue{Value: "button"}, Name: &AXValue{Value: "Done"}},
+	}
+
+	ignoredOnly := []AXNode{
+		{NodeID: "1", Role: &AXValue{Value: "generic"}, Ignored: true, ChildIDs: []string{"2"}},
+		{NodeID: "2", Role: &AXValue{Value: "none"}},
+	}
+
+	large := makeSyntheticAXTree(500)
+
+	tests := []struct {
+		name     string
+		nodes    []AXNode
+		maxBytes int
+	}{
+		{name: "empty", nodes: nil, maxBytes: 100},
+		{name: "empty_unlimited", nodes: nil, maxBytes: 0},
+		{name: "ignored_only", nodes: ignoredOnly, maxBytes: 50},
+		{name: "unlimited_zero", nodes: sample, maxBytes: 0},
+		{name: "unlimited_negative", nodes: sample, maxBytes: -10},
+		{name: "under_budget", nodes: sample, maxBytes: len(fullSample) + 50},
+		{name: "exact_boundary", nodes: sample, maxBytes: len(fullSample)},
+		{name: "one_byte_over", nodes: sample, maxBytes: len(fullSample) - 1},
+		{name: "tiny_budget_1", nodes: sample, maxBytes: 1},
+		{name: "mid_budget", nodes: sample, maxBytes: 30},
+		{name: "cyclic_unlimited", nodes: cyclic, maxBytes: 0},
+		{name: "cyclic_exact", nodes: cyclic, maxBytes: len(FormatARIATree(cyclic))},
+		{name: "cyclic_over", nodes: cyclic, maxBytes: 25},
+		{name: "large_over_budget", nodes: large, maxBytes: 4000},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			full := FormatARIATree(tc.nodes)
+			got, truncated := FormatARIATreeLimited(tc.nodes, tc.maxBytes)
+
+			want := full
+			wantTrunc := false
+			if tc.maxBytes > 0 && len(full) > tc.maxBytes {
+				want = full[:tc.maxBytes]
+				wantTrunc = true
+			}
+
+			if got != want {
+				t.Fatalf("output mismatch (maxBytes=%d):\ngot (%d bytes):  %q\nwant (%d bytes): %q", tc.maxBytes, len(got), got, len(want), want)
+			}
+			if truncated != wantTrunc {
+				t.Fatalf("truncated mismatch (maxBytes=%d): got %v, want %v (fullLen=%d)", tc.maxBytes, truncated, wantTrunc, len(full))
+			}
+		})
+	}
+}
+
+func BenchmarkFormatARIATree(b *testing.B) {
+	for _, n := range []int{1000, 10000, 50000} {
+		nodes := makeSyntheticAXTree(n)
+		b.Run(fmt.Sprintf("nodes=%d", n), func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				_ = FormatARIATree(nodes)
+			}
+		})
+	}
+}
+
+func BenchmarkFormatARIATreeLimited(b *testing.B) {
+	for _, n := range []int{1000, 10000, 50000} {
+		nodes := makeSyntheticAXTree(n)
+		b.Run(fmt.Sprintf("nodes=%d", n), func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				_, _ = FormatARIATreeLimited(nodes, 4000)
+			}
+		})
 	}
 }
