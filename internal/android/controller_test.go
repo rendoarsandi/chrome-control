@@ -1724,3 +1724,665 @@ func TestWaitLightweightUIPollingAndFinalization(t *testing.T) {
 		}
 	})
 }
+
+func TestBatchCoalescedSingleShellExecution(t *testing.T) {
+	cfg, _ := config.ReadConfig(func(string) (string, bool) { return "", false })
+	ctx := context.Background()
+
+	t.Run("three_step_ref_batch_regression", func(t *testing.T) {
+		var mu sync.Mutex
+		var actionShellScripts []string
+		recording := false
+
+		runner := func(_ context.Context, _ string, args []string) (string, string, error) {
+			joined := strings.Join(args, " ")
+			switch {
+			case joined == "devices":
+				return "List of devices attached\nSERIAL123\tdevice\n", "", nil
+			case strings.Contains(joined, "wm size"):
+				return "Physical size: 1080x2400\n", "", nil
+			case strings.Contains(joined, "dumpsys window displays"):
+				return "mCurrentFocus=Window{abc u0 com.example.chat/.MainActivity}\n", "", nil
+			case strings.Contains(joined, "uiautomator dump /dev/tty"):
+				return sampleHierarchyXML, "", nil
+			default:
+				if recording && len(args) >= 4 && args[2] == "shell" {
+					mu.Lock()
+					actionShellScripts = append(actionShellScripts, strings.Join(args[3:], " "))
+					mu.Unlock()
+				}
+				return "", "", nil
+			}
+		}
+
+		ctrl := NewController(cfg, Options{ADBRunner: runner})
+		if _, err := ctrl.Snapshot(ctx, SnapshotOptions{}); err != nil {
+			t.Fatalf("Snapshot error: %v", err)
+		}
+		recording = true
+		res, err := ctrl.Batch(ctx, BatchOptions{
+			Actions: []BatchStep{
+				{Action: "type", Ref: "a2", Text: "hello world $1", PressEnter: false},
+				{Action: "tap", Ref: "a3"},
+				{Action: "key", Key: "back"},
+			},
+			ObserveOptions: ObserveOptions{IncludeSnapshot: false},
+		})
+		if err != nil {
+			t.Fatalf("Batch error: %v", err)
+		}
+		if res["completed"] != true {
+			t.Fatalf("expected completed batch: %+v", res)
+		}
+		if len(actionShellScripts) != 1 {
+			t.Fatalf("regression: expected 3-step ref batch to run in 1 adb shell call, got %d: %v", len(actionShellScripts), actionShellScripts)
+		}
+		if len(actionShellScripts[0]) > maxTypeShellBytes {
+			t.Fatalf("script exceeded %d bytes: %d", maxTypeShellBytes, len(actionShellScripts[0]))
+		}
+	})
+
+	t.Run("all_coalescable_actions_single_shell_and_sh_execution", func(t *testing.T) {
+		var mu sync.Mutex
+		var actionShellScripts []string
+		var observedTimeout time.Duration
+		recording := false
+
+		runner := func(callCtx context.Context, _ string, args []string) (string, string, error) {
+			joined := strings.Join(args, " ")
+			switch {
+			case joined == "devices":
+				return "List of devices attached\nSERIAL123\tdevice\n", "", nil
+			case strings.Contains(joined, "wm size"):
+				return "Physical size: 1080x2400\n", "", nil
+			case strings.Contains(joined, "dumpsys window displays"):
+				return "mCurrentFocus=Window{abc u0 com.example.chat/.MainActivity}\n", "", nil
+			case strings.Contains(joined, "uiautomator dump /dev/tty"):
+				return sampleHierarchyXML, "", nil
+			default:
+				if recording && len(args) >= 4 && args[2] == "shell" {
+					mu.Lock()
+					actionShellScripts = append(actionShellScripts, strings.Join(args[3:], " "))
+					if dl, ok := callCtx.Deadline(); ok {
+						observedTimeout = time.Until(dl)
+					}
+					mu.Unlock()
+				}
+				return "", "", nil
+			}
+		}
+
+		ctrl := NewController(cfg, Options{ADBRunner: runner})
+		if _, err := ctrl.Snapshot(ctx, SnapshotOptions{}); err != nil {
+			t.Fatalf("Snapshot error: %v", err)
+		}
+		recording = true
+		res, err := ctrl.Batch(ctx, BatchOptions{
+			Actions: []BatchStep{
+				{Action: "type", Ref: "a2", Text: "a'b $1", Clear: true, PressEnter: true},
+				{Action: "tap", Ref: "a3", TapCount: 3},
+				{Action: "swipe", Direction: "up", DurationMS: 300},
+				{Action: "key", Key: "back"},
+				{Action: "open_uri", URI: "https://example.com/?a=1&b=$2", Package: "com.example.chat"},
+				{Action: "stop", Package: "com.example.chat"},
+				{Action: "launch", Package: "com.example.chat", Activity: ".MainActivity$Inner"},
+				{Action: "wait", Wait: &WaitOptions{MS: 250}},
+			},
+			ObserveOptions: ObserveOptions{IncludeSnapshot: false},
+		})
+		if err != nil {
+			t.Fatalf("Batch error: %v", err)
+		}
+		if res["completed"] != true {
+			t.Fatalf("expected completed batch: %+v", res)
+		}
+		results := res["results"].([]map[string]any)
+		if len(results) != 8 {
+			t.Fatalf("expected 8 results, got %d: %+v", len(results), results)
+		}
+		if len(actionShellScripts) != 1 {
+			t.Fatalf("expected 1 coalesced adb shell call for all 8 actions, got %d: %v", len(actionShellScripts), actionShellScripts)
+		}
+		script := actionShellScripts[0]
+		if len(script) > maxTypeShellBytes {
+			t.Fatalf("script exceeded %d bytes: %d", maxTypeShellBytes, len(script))
+		}
+		// Expected extra timeout: 150ms (pre-type) + 160ms (2x80ms tap) + 300ms (swipe) + 250ms (wait) = 860ms.
+		if observedTimeout < ctrl.actionTimeout()+700*time.Millisecond {
+			t.Fatalf("expected scaled timeout >= %v, got %v", ctrl.actionTimeout()+700*time.Millisecond, observedTimeout)
+		}
+
+		// Execute the generated script in /bin/sh with fake commands to verify quoting, ordering, and markers.
+		if shPath, err := exec.LookPath("sh"); err == nil {
+			harness := `input() { printf 'INPUT:%s\n' "$*"; }
+sleep() { printf 'SLEEP:%s\n' "$*"; }
+am() { printf 'AM:%s\n' "$*"; }
+cmd() { printf 'CMD:%s\n' "$*"; }
+` + script
+			out, err := exec.Command(shPath, "-c", harness).CombinedOutput()
+			if err != nil {
+				t.Fatalf("sh execution failed: %v\noutput: %s", err, string(out))
+			}
+			outStr := string(out)
+			for _, want := range []string{
+				"INPUT:tap 450 2170",
+				"SLEEP:0.15",
+				"INPUT:text a'b%s$1",
+				"__cc_step_0__",
+				"INPUT:tap 960 2170",
+				"SLEEP:0.08",
+				"__cc_step_1__",
+				"INPUT:swipe 540 1860 540 540 300",
+				"__cc_step_2__",
+				"INPUT:keyevent KEYCODE_BACK",
+				"__cc_step_3__",
+				"AM:start -a android.intent.action.VIEW -d https://example.com/?a=1&b=$2 -p com.example.chat",
+				"__cc_step_4__",
+				"AM:force-stop com.example.chat",
+				"__cc_step_5__",
+				"AM:start -n com.example.chat/.MainActivity$Inner",
+				"__cc_step_6__",
+				"SLEEP:0.25",
+			} {
+				if !strings.Contains(outStr, want) {
+					t.Fatalf("expected %q in sh output:\n%s", want, outStr)
+				}
+			}
+		}
+	})
+
+	t.Run("ten_step_form_batch_single_call", func(t *testing.T) {
+		var actionCalls atomic.Int32
+		recording := false
+		runner := func(_ context.Context, _ string, args []string) (string, string, error) {
+			joined := strings.Join(args, " ")
+			switch {
+			case joined == "devices":
+				return "List of devices attached\nSERIAL123\tdevice\n", "", nil
+			case strings.Contains(joined, "wm size"):
+				return "Physical size: 1080x2400\n", "", nil
+			case strings.Contains(joined, "dumpsys window displays"):
+				return "mCurrentFocus=Window{abc u0 com.example.chat/.MainActivity}\n", "", nil
+			case strings.Contains(joined, "uiautomator dump /dev/tty"):
+				return sampleHierarchyXML, "", nil
+			default:
+				if recording && len(args) >= 4 && args[2] == "shell" {
+					actionCalls.Add(1)
+				}
+				return "", "", nil
+			}
+		}
+		ctrl := NewController(cfg, Options{ADBRunner: runner})
+		if _, err := ctrl.Snapshot(ctx, SnapshotOptions{}); err != nil {
+			t.Fatalf("Snapshot error: %v", err)
+		}
+		recording = true
+		x, y := 200, 300
+		res, err := ctrl.Batch(ctx, BatchOptions{
+			Actions: []BatchStep{
+				{Action: "tap", Ref: "a2"},
+				{Action: "type", Text: "alice@example.com"},
+				{Action: "key", Key: "tab"},
+				{Action: "type", Text: "secret123"},
+				{Action: "wait", Wait: &WaitOptions{MS: 100}},
+				{Action: "tap", X: &x, Y: &y, TapCount: 2},
+				{Action: "swipe", Direction: "up"},
+				{Action: "tap", Ref: "a3"},
+				{Action: "wait", Wait: &WaitOptions{MS: 200}},
+				{Action: "key", Key: "enter"},
+			},
+			ObserveOptions: ObserveOptions{IncludeSnapshot: false},
+		})
+		if err != nil {
+			t.Fatalf("Batch error: %v", err)
+		}
+		if res["completed"] != true || len(res["results"].([]map[string]any)) != 10 {
+			t.Fatalf("unexpected 10-step batch result: %+v", res)
+		}
+		if got := actionCalls.Load(); got != 1 {
+			t.Fatalf("expected 10-step form batch to run in 1 adb shell call, got %d", got)
+		}
+	})
+}
+
+func TestBatchDynamicBarriersFlushBeforeInspection(t *testing.T) {
+	cfg, _ := config.ReadConfig(func(string) (string, bool) { return "", false })
+	ctx := context.Background()
+
+	var mu sync.Mutex
+	var trace []string
+	recording := false
+
+	runner := func(_ context.Context, _ string, args []string) (string, string, error) {
+		joined := strings.Join(args, " ")
+		switch {
+		case joined == "devices":
+			return "List of devices attached\nSERIAL123\tdevice\n", "", nil
+		case strings.Contains(joined, "wm size"):
+			return "Physical size: 1080x2400\n", "", nil
+		case strings.Contains(joined, "dumpsys window displays"):
+			return "mCurrentFocus=Window{abc u0 com.example.chat/.MainActivity}\n", "", nil
+		case strings.Contains(joined, "uiautomator dump /dev/tty"):
+			if recording {
+				mu.Lock()
+				trace = append(trace, "dump")
+				mu.Unlock()
+			}
+			return sampleHierarchyXML, "", nil
+		case strings.Contains(joined, "monkey -p com.example.chat"):
+			if recording {
+				mu.Lock()
+				trace = append(trace, "monkey")
+				mu.Unlock()
+			}
+			return "Events injected: 1\n", "", nil
+		default:
+			if recording && len(args) >= 4 && args[2] == "shell" {
+				mu.Lock()
+				trace = append(trace, "shell:"+strings.Join(args[3:], " "))
+				mu.Unlock()
+			}
+			return "", "", nil
+		}
+	}
+
+	ctrl := NewController(cfg, Options{ADBRunner: runner})
+	if _, err := ctrl.Snapshot(ctx, SnapshotOptions{}); err != nil {
+		t.Fatalf("Snapshot error: %v", err)
+	}
+	recording = true
+
+	res, err := ctrl.Batch(ctx, BatchOptions{
+		Actions: []BatchStep{
+			{Action: "tap", Ref: "a2"},
+			{Action: "type", Text: "hello"},
+			{Action: "wait", Wait: &WaitOptions{Text: "Send", TimeoutMS: 1000}},
+			{Action: "tap", Text: "Send"},
+			{Action: "launch", Package: "com.example.chat"},
+			{Action: "key", Key: "home"},
+			{Action: "wait", Wait: &WaitOptions{MS: 100}},
+		},
+		ObserveOptions: ObserveOptions{IncludeSnapshot: false},
+	})
+	if err != nil {
+		t.Fatalf("Batch error: %v", err)
+	}
+	if res["completed"] != true {
+		t.Fatalf("expected completed batch: %+v", res)
+	}
+	if len(res["results"].([]map[string]any)) != 7 {
+		t.Fatalf("expected 7 results, got %d", len(res["results"].([]map[string]any)))
+	}
+
+	// Verify exact barrier ordering:
+	// 0: coalesced shell(tap a2 + type hello)
+	// 1: dump (conditional wait for "Send")
+	// 2: shell(input tap 960 2170) (text-targeted tap "Send" resolved from wait's refreshed snapshot)
+	// 3: monkey (default-launcher launch)
+	// 4: coalesced shell(key home + sleep 0.1)
+	if len(trace) < 5 {
+		t.Fatalf("unexpected trace: %v", trace)
+	}
+	if !strings.HasPrefix(trace[0], "shell:") || !strings.Contains(trace[0], "input tap 450 2170") || !strings.Contains(trace[0], "input text 'hello'") {
+		t.Fatalf("expected coalesced pre-barrier chunk first, got %q (trace=%v)", trace[0], trace)
+	}
+	if trace[1] != "dump" {
+		t.Fatalf("expected live UI dump after pre-barrier flush, got %q (trace=%v)", trace[1], trace)
+	}
+	last := trace[len(trace)-1]
+	if !strings.HasPrefix(last, "shell:") || !strings.Contains(last, "input keyevent KEYCODE_HOME") || !strings.Contains(last, "sleep 0.1") {
+		t.Fatalf("expected trailing deterministic steps coalesced into 1 shell call, got %q (trace=%v)", last, trace)
+	}
+	foundMonkey := false
+	for _, entry := range trace {
+		if entry == "monkey" {
+			foundMonkey = true
+			break
+		}
+	}
+	if !foundMonkey {
+		t.Fatalf("expected default-launcher launch to execute monkey barrier, trace=%v", trace)
+	}
+}
+
+func TestBatchMidBatchFailureAndValidationAttribution(t *testing.T) {
+	cfg, _ := config.ReadConfig(func(string) (string, bool) { return "", false })
+	ctx := context.Background()
+
+	t.Run("mid_chunk_command_failure_attributes_exact_step", func(t *testing.T) {
+		shPath, err := exec.LookPath("sh")
+		if err != nil {
+			t.Skip("sh not available")
+		}
+		var stopCalled atomic.Bool
+		runner := func(_ context.Context, _ string, args []string) (string, string, error) {
+			joined := strings.Join(args, " ")
+			if joined == "devices" {
+				return "List of devices attached\nSERIAL123\tdevice\n", "", nil
+			}
+			if len(args) >= 4 && args[2] == "shell" {
+				script := strings.Join(args[3:], " ")
+				harness := `input() {
+  if [ "$1" = "keyevent" ] && [ "$2" = "KEYCODE_BACK" ]; then
+    echo "simulated key failure" >&2
+    return 1
+  fi
+  return 0
+}
+am() {
+  echo "AM_CALLED:$*"
+  return 0
+}
+` + script
+				cmd := exec.Command(shPath, "-c", harness)
+				var stdout, stderr bytes.Buffer
+				cmd.Stdout = &stdout
+				cmd.Stderr = &stderr
+				runErr := cmd.Run()
+				if strings.Contains(stdout.String(), "AM_CALLED:") {
+					stopCalled.Store(true)
+				}
+				return stdout.String(), stderr.String(), runErr
+			}
+			return "", "", nil
+		}
+
+		ctrl := NewController(cfg, Options{ADBRunner: runner})
+		x, y := 100, 200
+		res, err := ctrl.Batch(ctx, BatchOptions{
+			Actions: []BatchStep{
+				{Action: "tap", X: &x, Y: &y},
+				{Action: "type", Text: "hello"},
+				{Action: "key", Key: "back"},
+				{Action: "stop", Package: "com.example.chat"},
+			},
+			ObserveOptions: ObserveOptions{IncludeSnapshot: false},
+		})
+		if err != nil {
+			t.Fatalf("Batch returned unexpected top-level error: %v", err)
+		}
+		if res["completed"] != false || res["executed"] != true {
+			t.Fatalf("expected partial batch completion, got %+v", res)
+		}
+		results := res["results"].([]map[string]any)
+		if len(results) != 2 || results[0]["index"] != 0 || results[1]["index"] != 1 {
+			t.Fatalf("expected exactly steps 0 and 1 in results, got %+v", results)
+		}
+		stopped, ok := res["stopped"].(map[string]any)
+		if !ok {
+			t.Fatalf("expected stopped map in response: %+v", res)
+		}
+		if stopped["index"] != 2 || stopped["action"] != "key" {
+			t.Fatalf("expected stopped at index 2 (key), got %+v", stopped)
+		}
+		errInfo, _ := stopped["error"].(errs.ErrorDescription)
+		if errInfo.Code != "ADB_ACTION_FAILED" {
+			t.Fatalf("expected ADB_ACTION_FAILED, got %+v", stopped["error"])
+		}
+		if stopCalled.Load() {
+			t.Fatalf("step 3 (stop) should never execute after step 2 fails")
+		}
+	})
+
+	t.Run("mid_batch_validation_error_flushes_prior_and_stops", func(t *testing.T) {
+		var shellCalls []string
+		runner := func(_ context.Context, _ string, args []string) (string, string, error) {
+			joined := strings.Join(args, " ")
+			if joined == "devices" {
+				return "List of devices attached\nSERIAL123\tdevice\n", "", nil
+			}
+			if len(args) >= 4 && args[2] == "shell" {
+				shellCalls = append(shellCalls, strings.Join(args[3:], " "))
+			}
+			return "", "", nil
+		}
+
+		ctrl := NewController(cfg, Options{ADBRunner: runner})
+		x, y := 100, 200
+		res, err := ctrl.Batch(ctx, BatchOptions{
+			Actions: []BatchStep{
+				{Action: "tap", X: &x, Y: &y},
+				{Action: "type", Text: "hello 🚀"},
+				{Action: "key", Key: "back"},
+			},
+			ObserveOptions: ObserveOptions{IncludeSnapshot: false},
+		})
+		if err != nil {
+			t.Fatalf("Batch returned unexpected top-level error: %v", err)
+		}
+		if res["completed"] != false {
+			t.Fatalf("expected incomplete batch: %+v", res)
+		}
+		results := res["results"].([]map[string]any)
+		if len(results) != 1 || results[0]["index"] != 0 {
+			t.Fatalf("expected only step 0 in results, got %+v", results)
+		}
+		stopped := res["stopped"].(map[string]any)
+		if stopped["index"] != 1 || stopped["action"] != "type" {
+			t.Fatalf("expected stopped at index 1 (type), got %+v", stopped)
+		}
+		errInfo, _ := stopped["error"].(errs.ErrorDescription)
+		if errInfo.Code != "UNSUPPORTED_CHARACTERS" {
+			t.Fatalf("expected UNSUPPORTED_CHARACTERS, got %+v", stopped["error"])
+		}
+		if len(shellCalls) != 1 || strings.Contains(shellCalls[0], "KEYCODE_BACK") {
+			t.Fatalf("expected only step 0 flushed and step 2 never executed, got %v", shellCalls)
+		}
+	})
+}
+
+func TestBatchLargeChunkingAndStandaloneTapTypeCoalescing(t *testing.T) {
+	cfg, _ := config.ReadConfig(func(string) (string, bool) { return "", false })
+	ctx := context.Background()
+
+	t.Run("large_batch_chunks_strictly_under_4096_bytes", func(t *testing.T) {
+		var chunks []string
+		runner := func(_ context.Context, _ string, args []string) (string, string, error) {
+			if strings.Join(args, " ") == "devices" {
+				return "List of devices attached\nSERIAL123\tdevice\n", "", nil
+			}
+			if len(args) >= 4 && args[2] == "shell" {
+				chunks = append(chunks, strings.Join(args[3:], " "))
+			}
+			return "", "", nil
+		}
+
+		ctrl := NewController(cfg, Options{ADBRunner: runner})
+		x, y := 100, 200
+		res, err := ctrl.Batch(ctx, BatchOptions{
+			Actions: []BatchStep{
+				{Action: "tap", X: &x, Y: &y},
+				{Action: "type", Text: strings.Repeat("abcde ", 1000)},
+				{Action: "key", Key: "enter"},
+			},
+			ObserveOptions: ObserveOptions{IncludeSnapshot: false},
+		})
+		if err != nil {
+			t.Fatalf("Batch error: %v", err)
+		}
+		if res["completed"] != true || len(res["results"].([]map[string]any)) != 3 {
+			t.Fatalf("unexpected batch result: %+v", res)
+		}
+		if len(chunks) < 2 {
+			t.Fatalf("expected multiple chunks for >6KB batch, got %d", len(chunks))
+		}
+		for i, ch := range chunks {
+			if len(ch) > maxTypeShellBytes {
+				t.Fatalf("chunk %d exceeded %d bytes: %d", i, maxTypeShellBytes, len(ch))
+			}
+		}
+	})
+
+	t.Run("standalone_tap_count_3_single_shell_call", func(t *testing.T) {
+		var shellCalls []string
+		runner := func(_ context.Context, _ string, args []string) (string, string, error) {
+			if strings.Join(args, " ") == "devices" {
+				return "List of devices attached\nSERIAL123\tdevice\n", "", nil
+			}
+			if len(args) >= 4 && args[2] == "shell" {
+				shellCalls = append(shellCalls, strings.Join(args[3:], " "))
+			}
+			return "", "", nil
+		}
+
+		ctrl := NewController(cfg, Options{ADBRunner: runner})
+		x, y := 150, 250
+		res, err := ctrl.Tap(ctx, TapOptions{X: &x, Y: &y, TapCount: 3})
+		if err != nil {
+			t.Fatalf("Tap error: %v", err)
+		}
+		if res["executed"] != true {
+			t.Fatalf("unexpected Tap result: %+v", res)
+		}
+		if len(shellCalls) != 1 {
+			t.Fatalf("expected TapCount=3 to run in 1 adb shell call, got %d: %v", len(shellCalls), shellCalls)
+		}
+		want := "input tap 150 250 && sleep 0.08 && input tap 150 250 && sleep 0.08 && input tap 150 250"
+		if shellCalls[0] != want {
+			t.Fatalf("unexpected TapCount=3 script:\ngot:  %q\nwant: %q", shellCalls[0], want)
+		}
+	})
+
+	t.Run("standalone_type_with_ref_single_shell_call", func(t *testing.T) {
+		var shellCalls []string
+		recording := false
+		runner := func(_ context.Context, _ string, args []string) (string, string, error) {
+			joined := strings.Join(args, " ")
+			switch {
+			case joined == "devices":
+				return "List of devices attached\nSERIAL123\tdevice\n", "", nil
+			case strings.Contains(joined, "wm size"):
+				return "Physical size: 1080x2400\n", "", nil
+			case strings.Contains(joined, "dumpsys window displays"):
+				return "mCurrentFocus=Window{abc u0 com.example.chat/.MainActivity}\n", "", nil
+			case strings.Contains(joined, "uiautomator dump /dev/tty"):
+				return sampleHierarchyXML, "", nil
+			default:
+				if recording && len(args) >= 4 && args[2] == "shell" {
+					shellCalls = append(shellCalls, strings.Join(args[3:], " "))
+				}
+				return "", "", nil
+			}
+		}
+
+		ctrl := NewController(cfg, Options{ADBRunner: runner})
+		if _, err := ctrl.Snapshot(ctx, SnapshotOptions{}); err != nil {
+			t.Fatalf("Snapshot error: %v", err)
+		}
+		recording = true
+		res, err := ctrl.Type(ctx, TypeOptions{Ref: "a2", Text: "hello world", Clear: true, PressEnter: true})
+		if err != nil {
+			t.Fatalf("Type error: %v", err)
+		}
+		if res["executed"] != true || res["ref"] != "a2" {
+			t.Fatalf("unexpected Type result: %+v", res)
+		}
+		if len(shellCalls) != 1 {
+			t.Fatalf("expected Type with Ref to run in 1 adb shell call, got %d: %v", len(shellCalls), shellCalls)
+		}
+		if !strings.HasPrefix(shellCalls[0], "input tap 450 2170 && sleep 0.15 && (input keycombination 113 29 || true) && ") {
+			t.Fatalf("unexpected Type with Ref script: %q", shellCalls[0])
+		}
+		if !strings.Contains(shellCalls[0], "input text 'hello%sworld'") || !strings.HasSuffix(shellCalls[0], " && input keyevent KEYCODE_ENTER") {
+			t.Fatalf("expected text and enter in Type with Ref script: %q", shellCalls[0])
+		}
+	})
+}
+
+func BenchmarkControllerBatchSimulatedLatency(b *testing.B) {
+	const simulatedADBLatency = 5 * time.Millisecond
+	cfg, _ := config.ReadConfig(func(string) (string, bool) { return "", false })
+	ctx := context.Background()
+
+	newBenchCtrl := func() (*Controller, *atomic.Int64) {
+		var shellCalls atomic.Int64
+		runner := func(_ context.Context, _ string, args []string) (string, string, error) {
+			joined := strings.Join(args, " ")
+			switch {
+			case joined == "devices":
+				return "List of devices attached\nSERIAL123\tdevice\n", "", nil
+			case strings.Contains(joined, "wm size"):
+				return "Physical size: 1080x2400\n", "", nil
+			case strings.Contains(joined, "dumpsys window displays"):
+				return "mCurrentFocus=Window{abc u0 com.example.chat/.MainActivity}\n", "", nil
+			case strings.Contains(joined, "uiautomator dump /dev/tty"):
+				return sampleHierarchyXML, "", nil
+			default:
+				if len(args) >= 4 && args[2] == "shell" {
+					shellCalls.Add(1)
+					time.Sleep(simulatedADBLatency)
+				}
+				return "", "", nil
+			}
+		}
+		ctrl := NewController(cfg, Options{ADBRunner: runner})
+		if _, err := ctrl.Snapshot(ctx, SnapshotOptions{}); err != nil {
+			b.Fatalf("Snapshot error: %v", err)
+		}
+		shellCalls.Store(0)
+		return ctrl, &shellCalls
+	}
+
+	x, y := 200, 300
+	steps := []BatchStep{
+		{Action: "tap", X: &x, Y: &y},
+		{Action: "type", Text: "alice@example.com"},
+		{Action: "key", Key: "tab"},
+		{Action: "type", Text: "secret123"},
+		{Action: "wait", Wait: &WaitOptions{MS: 100}},
+		{Action: "tap", X: &x, Y: &y, TapCount: 2},
+		{Action: "swipe", Direction: "up"},
+		{Action: "tap", X: &x, Y: &y},
+		{Action: "open_uri", URI: "https://example.com"},
+		{Action: "key", Key: "enter"},
+	}
+
+	b.Run("coalesced_10_step_batch", func(b *testing.B) {
+		ctrl, shellCalls := newBenchCtrl()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			res, err := ctrl.Batch(ctx, BatchOptions{Actions: steps})
+			if err != nil || res["completed"] != true {
+				b.Fatalf("Batch failed: err=%v res=%+v", err, res)
+			}
+		}
+		b.StopTimer()
+		b.ReportMetric(float64(shellCalls.Load())/float64(b.N), "adb_calls/op")
+	})
+
+	b.Run("unbatched_10_step_sequential", func(b *testing.B) {
+		ctrl, shellCalls := newBenchCtrl()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, err := ctrl.Tap(ctx, TapOptions{X: &x, Y: &y}); err != nil {
+				b.Fatal(err)
+			}
+			if _, err := ctrl.Type(ctx, TypeOptions{Text: "alice@example.com"}); err != nil {
+				b.Fatal(err)
+			}
+			if _, err := ctrl.Key(ctx, KeyOptions{Key: "tab"}); err != nil {
+				b.Fatal(err)
+			}
+			if _, err := ctrl.Type(ctx, TypeOptions{Text: "secret123"}); err != nil {
+				b.Fatal(err)
+			}
+			if _, err := ctrl.Tap(ctx, TapOptions{X: &x, Y: &y, TapCount: 2}); err != nil {
+				b.Fatal(err)
+			}
+			if _, err := ctrl.Swipe(ctx, SwipeOptions{Direction: "up"}); err != nil {
+				b.Fatal(err)
+			}
+			if _, err := ctrl.Tap(ctx, TapOptions{X: &x, Y: &y}); err != nil {
+				b.Fatal(err)
+			}
+			if _, err := ctrl.Manage(ctx, ManageOptions{Operation: "open_uri", URI: "https://example.com"}); err != nil {
+				b.Fatal(err)
+			}
+			if _, err := ctrl.Key(ctx, KeyOptions{Key: "enter"}); err != nil {
+				b.Fatal(err)
+			}
+		}
+		b.StopTimer()
+		b.ReportMetric(float64(shellCalls.Load())/float64(b.N), "adb_calls/op")
+	})
+}
