@@ -526,6 +526,69 @@ func (c *Controller) finalizeScreenshot(serial string, pngBytes []byte, opts Scr
 	return b64, meta, nil
 }
 
+type concurrentCaptureCancelMode uint8
+
+const (
+	captureCancelNone concurrentCaptureCancelMode = iota
+	captureCancelScreencapOnSnapErr
+	captureCancelSnapOnScreencapErr
+)
+
+type concurrentCaptureResult struct {
+	snap     map[string]any
+	elems    []Element
+	snapID   string
+	snapErr  error
+	pngBytes []byte
+	capErr   error
+}
+
+func (c *Controller) captureSnapshotAndScreen(ctx context.Context, serial string, snapOpts SnapshotOptions, cancelMode concurrentCaptureCancelMode) concurrentCaptureResult {
+	snapCtx, capCtx := ctx, ctx
+	var cancelSnap, cancelCap context.CancelFunc
+	switch cancelMode {
+	case captureCancelScreencapOnSnapErr:
+		capCtx, cancelCap = context.WithCancel(ctx)
+		defer cancelCap()
+	case captureCancelSnapOnScreencapErr:
+		snapCtx, cancelSnap = context.WithCancel(ctx)
+		defer cancelSnap()
+	}
+
+	var (
+		res concurrentCaptureResult
+		wg  sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		res.snap, res.elems, res.snapID, res.snapErr = c.snapshotDetailed(snapCtx, snapOpts)
+		if res.snapErr != nil && cancelCap != nil {
+			cancelCap()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		res.pngBytes, res.capErr = c.captureScreenPNG(capCtx, serial)
+		if res.capErr != nil && cancelSnap != nil {
+			cancelSnap()
+		}
+	}()
+	wg.Wait()
+	return res
+}
+
+func (c *Controller) buildScreenshotCapture(serial string, pngBytes []byte, capErr error, opts ScreenshotOptions, elems []Element, snapID string) ScreenshotCapture {
+	if capErr != nil {
+		return ScreenshotCapture{Err: capErr}
+	}
+	b64, meta, procErr := c.finalizeScreenshot(serial, pngBytes, opts, elems, snapID)
+	if procErr != nil {
+		return ScreenshotCapture{Err: procErr}
+	}
+	return ScreenshotCapture{Data: b64, Meta: meta}
+}
+
 // SnapshotWithScreenshot dumps the UI hierarchy and captures the Android display concurrently.
 // If Snapshot fails, any in-flight screencap is canceled and the snapshot error is returned directly.
 // If Snapshot succeeds and screencap fails, the snapshot is returned with shot.Err populated.
@@ -534,43 +597,11 @@ func (c *Controller) SnapshotWithScreenshot(ctx context.Context, snapOpts Snapsh
 	if err != nil {
 		return nil, ScreenshotCapture{}, err
 	}
-	capCtx, cancelCap := context.WithCancel(ctx)
-	defer cancelCap()
-
-	var (
-		snap     map[string]any
-		elems    []Element
-		snapID   string
-		snapErr  error
-		pngBytes []byte
-		capErr   error
-		wg       sync.WaitGroup
-	)
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		snap, elems, snapID, snapErr = c.snapshotDetailed(ctx, snapOpts)
-		if snapErr != nil {
-			cancelCap()
-		}
-	}()
-	go func() {
-		defer wg.Done()
-		pngBytes, capErr = c.captureScreenPNG(capCtx, serial)
-	}()
-	wg.Wait()
-
-	if snapErr != nil {
-		return nil, ScreenshotCapture{}, snapErr
+	res := c.captureSnapshotAndScreen(ctx, serial, snapOpts, captureCancelScreencapOnSnapErr)
+	if res.snapErr != nil {
+		return nil, ScreenshotCapture{}, res.snapErr
 	}
-	if capErr != nil {
-		return snap, ScreenshotCapture{Err: capErr}, nil
-	}
-	b64, meta, procErr := c.finalizeScreenshot(serial, pngBytes, shotOpts, elems, snapID)
-	if procErr != nil {
-		return snap, ScreenshotCapture{Err: procErr}, nil
-	}
-	return snap, ScreenshotCapture{Data: b64, Meta: meta}, nil
+	return res.snap, c.buildScreenshotCapture(serial, res.pngBytes, res.capErr, shotOpts, res.elems, res.snapID), nil
 }
 
 // Screenshot captures the Android display as a base64 JPEG with optional Set-of-Marks ref boxes.
@@ -600,35 +631,14 @@ func (c *Controller) Screenshot(ctx context.Context, opts ScreenshotOptions) (st
 		capErr   error
 	)
 	if needSnap {
-		snapCtx, cancelSnap := context.WithCancel(ctx)
-		defer cancelSnap()
-
-		var (
-			snapElems []Element
-			newSnapID string
-			snapErr   error
-			wg        sync.WaitGroup
-		)
-		wg.Add(2)
-		go func() {
-			defer wg.Done()
-			_, snapElems, newSnapID, snapErr = c.snapshotDetailed(snapCtx, SnapshotOptions{})
-		}()
-		go func() {
-			defer wg.Done()
-			pngBytes, capErr = c.captureScreenPNG(ctx, serial)
-			if capErr != nil {
-				cancelSnap()
-			}
-		}()
-		wg.Wait()
-
-		if capErr != nil {
-			return "", nil, capErr
+		res := c.captureSnapshotAndScreen(ctx, serial, SnapshotOptions{}, captureCancelSnapOnScreencapErr)
+		if res.capErr != nil {
+			return "", nil, res.capErr
 		}
-		if snapErr == nil {
-			elems = snapElems
-			snapID = newSnapID
+		pngBytes = res.pngBytes
+		if res.snapErr == nil {
+			elems = res.elems
+			snapID = res.snapID
 		}
 	} else {
 		pngBytes, capErr = c.captureScreenPNG(ctx, serial)
@@ -927,14 +937,7 @@ func (c *Controller) finalizeWaitProbe(ctx context.Context, serial string, probe
 	if !includeScreenshot {
 		return snap, ScreenshotCapture{}, false
 	}
-	if capErr != nil {
-		return snap, ScreenshotCapture{Err: capErr}, true
-	}
-	b64, meta, procErr := c.finalizeScreenshot(serial, pngBytes, ScreenshotOptions{Annotate: annotateScreenshot}, elems, snapID)
-	if procErr != nil {
-		return snap, ScreenshotCapture{Err: procErr}, true
-	}
-	return snap, ScreenshotCapture{Data: b64, Meta: meta}, true
+	return snap, c.buildScreenshotCapture(serial, pngBytes, capErr, ScreenshotOptions{Annotate: annotateScreenshot}, elems, snapID), true
 }
 
 func matchesPackageWait(opts WaitOptions, pkg string) bool {
@@ -1045,39 +1048,15 @@ func (c *Controller) observeAfterAction(ctx context.Context, payload map[string]
 			attachObservedScreenshot(payload, ScreenshotCapture{Err: err})
 			return payload
 		}
-		var (
-			snap     map[string]any
-			elems    []Element
-			snapID   string
-			snapErr  error
-			pngBytes []byte
-			capErr   error
-			wg       sync.WaitGroup
-		)
-		wg.Add(2)
-		go func() {
-			defer wg.Done()
-			snap, elems, snapID, snapErr = c.snapshotDetailed(ctx, SnapshotOptions{})
-		}()
-		go func() {
-			defer wg.Done()
-			pngBytes, capErr = c.captureScreenPNG(ctx, serial)
-		}()
-		wg.Wait()
-
-		if snapErr != nil {
-			payload["observation_error"] = errs.Describe(snapErr)
-			elems = nil
-			snapID = ""
+		res := c.captureSnapshotAndScreen(ctx, serial, SnapshotOptions{}, captureCancelNone)
+		if res.snapErr != nil {
+			payload["observation_error"] = errs.Describe(res.snapErr)
+			res.elems = nil
+			res.snapID = ""
 		} else {
-			payload["snapshot"] = snap
+			payload["snapshot"] = res.snap
 		}
-		if capErr != nil {
-			attachObservedScreenshot(payload, ScreenshotCapture{Err: capErr})
-		} else {
-			b64, meta, procErr := c.finalizeScreenshot(serial, pngBytes, ScreenshotOptions{Annotate: obs.AnnotateScreenshot}, elems, snapID)
-			attachObservedScreenshot(payload, ScreenshotCapture{Data: b64, Meta: meta, Err: procErr})
-		}
+		attachObservedScreenshot(payload, c.buildScreenshotCapture(serial, res.pngBytes, res.capErr, ScreenshotOptions{Annotate: obs.AnnotateScreenshot}, res.elems, res.snapID))
 		return payload
 	}
 	if obs.IncludeSnapshot {

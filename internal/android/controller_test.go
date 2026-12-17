@@ -1149,6 +1149,179 @@ func TestSnapshotWithScreenshotOverlapAndErrors(t *testing.T) {
 	})
 }
 
+func TestObserveAfterActionSnapshotAndScreenshotBestEffort(t *testing.T) {
+	cfg, _ := config.ReadConfig(func(string) (string, bool) { return "", false })
+	ctx := context.Background()
+	pngData := makeTestPNG(t, 540, 1200, color.RGBA{R: 70, G: 120, B: 200, A: 255})
+
+	// 1. Concurrent overlap populates both snapshot and annotated screenshot with matching snapshot_id.
+	t.Run("concurrent_success", func(t *testing.T) {
+		var arrived atomic.Int32
+		bothStarted := make(chan struct{})
+		runner := func(_ context.Context, _ string, args []string) (string, string, error) {
+			joined := strings.Join(args, " ")
+			switch {
+			case joined == "devices":
+				return "List of devices attached\nSERIAL123\tdevice\n", "", nil
+			case strings.Contains(joined, "wm size"):
+				return "Physical size: 1080x2400\n", "", nil
+			case strings.Contains(joined, "dumpsys window displays"):
+				return "mCurrentFocus=Window{abc u0 com.example.chat/.MainActivity}\n", "", nil
+			default:
+				return "", "", nil
+			}
+		}
+		bytesRunner := func(ctx context.Context, name string, args []string) ([]byte, string, error) {
+			joined := strings.Join(args, " ")
+			if strings.Contains(joined, "uiautomator dump /dev/tty") || strings.Contains(joined, "screencap -p") {
+				if arrived.Add(1) == 2 {
+					close(bothStarted)
+				}
+				select {
+				case <-bothStarted:
+				case <-time.After(1500 * time.Millisecond):
+					return nil, "not concurrent", errors.New("not concurrent")
+				case <-ctx.Done():
+					return nil, "", ctx.Err()
+				}
+			}
+			if strings.Contains(joined, "uiautomator dump /dev/tty") {
+				return []byte(sampleHierarchyXML), "", nil
+			}
+			if strings.Contains(joined, "screencap -p") {
+				return pngData, "", nil
+			}
+			out, stderr, err := runner(ctx, name, args)
+			return []byte(out), stderr, err
+		}
+
+		ctrl := NewController(cfg, Options{ADBRunner: runner, ADBBytesRunner: bytesRunner})
+		payload := ctrl.observeAfterAction(ctx, map[string]any{"ok": true}, ObserveOptions{
+			IncludeSnapshot:    true,
+			IncludeScreenshot:  true,
+			AnnotateScreenshot: true,
+		})
+		if _, hasErr := payload["observation_error"]; hasErr {
+			t.Fatalf("unexpected observation_error: %+v", payload["observation_error"])
+		}
+		snap, ok := payload["snapshot"].(map[string]any)
+		if !ok {
+			t.Fatalf("expected snapshot in payload, got %+v", payload)
+		}
+		cap, hasShot := ExtractObservedScreenshot(payload)
+		if !hasShot || cap.Err != nil || cap.Data == "" {
+			t.Fatalf("expected valid observed screenshot, got hasShot=%v cap=%+v", hasShot, cap)
+		}
+		if snap["snapshot_id"] != cap.Meta["snapshot_id"] || cap.Meta["annotated_count"].(int) < 3 {
+			t.Fatalf("expected matching snapshot_id and annotations: snap=%+v meta=%+v", snap, cap.Meta)
+		}
+	})
+
+	// 2. Snapshot failure does not cancel screencap, records observation_error, and omits stale refs/snapshot_id.
+	t.Run("snapshot_failure_preserves_screenshot", func(t *testing.T) {
+		var capCtxCanceled atomic.Int32
+		runner := func(_ context.Context, _ string, args []string) (string, string, error) {
+			if strings.Join(args, " ") == "devices" {
+				return "List of devices attached\nSERIAL123\tdevice\n", "", nil
+			}
+			return "", "", nil
+		}
+		bytesRunner := func(ctx context.Context, name string, args []string) ([]byte, string, error) {
+			joined := strings.Join(args, " ")
+			if strings.Contains(joined, "uiautomator dump") {
+				return nil, "ERROR: dump failed", errors.New("exit status 1")
+			}
+			if strings.Contains(joined, "screencap -p") {
+				if err := sleepCtx(ctx, 25*time.Millisecond); err != nil {
+					capCtxCanceled.Add(1)
+					return nil, "", err
+				}
+				return pngData, "", nil
+			}
+			out, stderr, err := runner(ctx, name, args)
+			return []byte(out), stderr, err
+		}
+
+		ctrl := NewController(cfg, Options{ADBRunner: runner, ADBBytesRunner: bytesRunner})
+		payload := ctrl.observeAfterAction(ctx, map[string]any{"ok": true}, ObserveOptions{
+			IncludeSnapshot:    true,
+			IncludeScreenshot:  true,
+			AnnotateScreenshot: true,
+		})
+		if got := capCtxCanceled.Load(); got != 0 {
+			t.Fatalf("expected screencap not to be canceled on snapshot failure, got %d", got)
+		}
+		if _, hasSnap := payload["snapshot"]; hasSnap {
+			t.Fatalf("expected snapshot to be omitted on failure, got %+v", payload["snapshot"])
+		}
+		obsErr, ok := payload["observation_error"].(errs.ErrorDescription)
+		if !ok || obsErr.Code != "UI_DUMP_FAILED" {
+			t.Fatalf("expected UI_DUMP_FAILED observation_error, got %+v", payload["observation_error"])
+		}
+		cap, hasShot := ExtractObservedScreenshot(payload)
+		if !hasShot || cap.Err != nil || cap.Data == "" {
+			t.Fatalf("expected screenshot to succeed despite snapshot failure, got hasShot=%v cap=%+v", hasShot, cap)
+		}
+		if cap.Meta["annotated"] != true || cap.Meta["annotated_count"] != 0 {
+			t.Fatalf("expected unpopulated annotations on snapshot failure, got %+v", cap.Meta)
+		}
+		if _, hasSnapID := cap.Meta["snapshot_id"]; hasSnapID {
+			t.Fatalf("expected snapshot_id to be omitted on snapshot failure, got %+v", cap.Meta)
+		}
+	})
+
+	// 3. Screencap failure does not cancel snapshot and attaches SCREENSHOT_FAILED while keeping snapshot.
+	t.Run("screencap_failure_preserves_snapshot", func(t *testing.T) {
+		var snapCtxCanceled atomic.Int32
+		runner := func(_ context.Context, _ string, args []string) (string, string, error) {
+			if strings.Join(args, " ") == "devices" {
+				return "List of devices attached\nSERIAL123\tdevice\n", "", nil
+			}
+			return "", "", nil
+		}
+		bytesRunner := func(ctx context.Context, name string, args []string) ([]byte, string, error) {
+			joined := strings.Join(args, " ")
+			if strings.Contains(joined, "uiautomator dump /dev/tty") {
+				if err := sleepCtx(ctx, 25*time.Millisecond); err != nil {
+					snapCtxCanceled.Add(1)
+					return nil, "", err
+				}
+				return []byte(sampleHierarchyXML), "", nil
+			}
+			if strings.Contains(joined, "screencap -p") {
+				return nil, "device offline", errors.New("exit status 1")
+			}
+			out, stderr, err := runner(ctx, name, args)
+			return []byte(out), stderr, err
+		}
+
+		ctrl := NewController(cfg, Options{ADBRunner: runner, ADBBytesRunner: bytesRunner})
+		payload := ctrl.observeAfterAction(ctx, map[string]any{"ok": true}, ObserveOptions{
+			IncludeSnapshot:    true,
+			IncludeScreenshot:  true,
+			AnnotateScreenshot: true,
+		})
+		if got := snapCtxCanceled.Load(); got != 0 {
+			t.Fatalf("expected snapshot not to be canceled on screencap failure, got %d", got)
+		}
+		if _, hasErr := payload["observation_error"]; hasErr {
+			t.Fatalf("unexpected observation_error: %+v", payload["observation_error"])
+		}
+		snap, ok := payload["snapshot"].(map[string]any)
+		if !ok || snap["element_count"].(int) != 5 {
+			t.Fatalf("expected populated snapshot on screencap failure, got %+v", payload["snapshot"])
+		}
+		cap, hasShot := ExtractObservedScreenshot(payload)
+		if !hasShot {
+			t.Fatalf("expected observed screenshot error to be attached")
+		}
+		var toolErr *errs.ControlError
+		if !errors.As(cap.Err, &toolErr) || toolErr.Code != "SCREENSHOT_FAILED" {
+			t.Fatalf("expected SCREENSHOT_FAILED in cap.Err, got %v", cap.Err)
+		}
+	})
+}
+
 func TestDumpUIXMLFallbackSingleCommandAndShellExecution(t *testing.T) {
 	cfg, _ := config.ReadConfig(func(string) (string, bool) { return "", false })
 	ctx := context.Background()
