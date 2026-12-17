@@ -418,3 +418,22 @@ func BenchmarkControllerDumpUIXMLFallback(b *testing.B) {
 	b.StopTimer()
 	b.ReportMetric(float64(totalCalls.Load())/float64(b.N), "adb-calls/op")
 }
+
+func BenchmarkControllerDumpUIXMLFallbackCached(b *testing.B) {
+	ctx := context.Background()
+	var totalCalls atomic.Int64
+	ctrl := newVisualBenchController(b, nil, true, &totalCalls)
+	// Warm up per-serial /dev/tty capability cache once so b.N measures steady-state calls.
+	if _, err := ctrl.dumpUIXML(ctx, "SERIAL123"); err != nil {
+		b.Fatalf("dumpUIXML warmup failed: %v", err)
+	}
+	totalCalls.Store(0)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := ctrl.dumpUIXML(ctx, "SERIAL123"); err != nil {
+			b.Fatalf("dumpUIXML cached fallback failed: %v", err)
+		}
+	}
+	b.StopTimer()
+	b.ReportMetric(float64(totalCalls.Load())/float64(b.N), "adb-calls/op")
+}

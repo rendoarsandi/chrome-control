@@ -31,19 +31,20 @@ type Options struct {
 
 // Controller manages native Android app automation over ADB without requiring Chrome CDP.
 type Controller struct {
-	mu             sync.Mutex
-	cfg            config.Config
-	operatorSerial string
-	run            adb.Runner
-	runBytes       adb.BytesRunner
-	serial         string
-	screenW        int
-	screenH        int
-	snapSeq        int
-	lastSnapID     string
-	lastSnapshot   map[string]any
-	refs           map[string]Element
-	lastElements   []Element
+	mu                       sync.Mutex
+	cfg                      config.Config
+	operatorSerial           string
+	run                      adb.Runner
+	runBytes                 adb.BytesRunner
+	serial                   string
+	dumpTTYUnsupportedSerial string
+	screenW                  int
+	screenH                  int
+	snapSeq                  int
+	lastSnapID               string
+	lastSnapshot             map[string]any
+	refs                     map[string]Element
+	lastElements             []Element
 }
 
 // NewController creates a new Android app controller.
@@ -79,6 +80,7 @@ func (c *Controller) SetSerial(serial string) {
 	defer c.mu.Unlock()
 	c.cfg.Serial = strings.TrimSpace(serial)
 	c.serial = ""
+	c.dumpTTYUnsupportedSerial = ""
 	c.screenW = 0
 	c.screenH = 0
 	c.clearRefsLocked()
@@ -146,6 +148,9 @@ func (c *Controller) resolveSerial(ctx context.Context, requestedSerial string, 
 		c.screenW = 0
 		c.screenH = 0
 		c.clearRefsLocked()
+	}
+	if changed || reconnect {
+		c.dumpTTYUnsupportedSerial = ""
 	}
 	c.mu.Unlock()
 	return serial, nil
@@ -283,11 +288,20 @@ func (c *Controller) dumpUIXML(ctx context.Context, serial string) (string, erro
 	if timeout < 8*time.Second {
 		timeout = 8 * time.Second
 	}
-	// Fast path: dump directly to /dev/tty in one ADB round-trip.
-	rawBytes, stderr, err := c.runADBBytes(ctx, timeout, "-s", serial, "shell", "uiautomator", "dump", "/dev/tty")
-	raw := string(rawBytes)
-	if err == nil && strings.Contains(raw, "</hierarchy>") {
-		return raw, nil
+	c.mu.Lock()
+	skipTTY := serial != "" && c.dumpTTYUnsupportedSerial == serial
+	c.mu.Unlock()
+
+	var stderr string
+	if !skipTTY {
+		// Fast path: dump directly to /dev/tty in one ADB round-trip.
+		var rawBytes []byte
+		var err error
+		rawBytes, stderr, err = c.runADBBytes(ctx, timeout, "-s", serial, "shell", "uiautomator", "dump", "/dev/tty")
+		raw := string(rawBytes)
+		if err == nil && strings.Contains(raw, "</hierarchy>") {
+			return raw, nil
+		}
 	}
 	// Fallback path: write to /data/local/tmp, stream XML, and remove temp file in one ADB shell call.
 	fallbackCmd := fmt.Sprintf(
@@ -322,6 +336,13 @@ func (c *Controller) dumpUIXML(ctx context.Context, serial string) (string, erro
 			"Try again after the screen settles, or use app_screenshot and coordinate app_tap.",
 			nil,
 		)
+	}
+	if !skipTTY && serial != "" {
+		c.mu.Lock()
+		if c.serial == "" || c.serial == serial {
+			c.dumpTTYUnsupportedSerial = serial
+		}
+		c.mu.Unlock()
 	}
 	return fileXML, nil
 }

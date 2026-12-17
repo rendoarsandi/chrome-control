@@ -1274,6 +1274,265 @@ func TestDumpUIXMLFallbackSingleCommandAndShellExecution(t *testing.T) {
 	})
 }
 
+func TestDumpUIXMLTTYCapabilityCaching(t *testing.T) {
+	cfg, _ := config.ReadConfig(func(string) (string, bool) { return "", false })
+	ctx := context.Background()
+
+	t.Run("repeated_fallback_caches_per_serial", func(t *testing.T) {
+		var ttyCalls, fallbackCalls atomic.Int32
+		bytesRunner := func(_ context.Context, _ string, args []string) ([]byte, string, error) {
+			joined := strings.Join(args, " ")
+			if strings.Contains(joined, "uiautomator dump /dev/tty") {
+				ttyCalls.Add(1)
+				return nil, "ERROR: /dev/tty unsupported", errors.New("exit status 1")
+			}
+			fallbackCalls.Add(1)
+			return []byte(sampleHierarchyXML), "", nil
+		}
+
+		ctrl := NewController(cfg, Options{ADBBytesRunner: bytesRunner})
+		const iterations = 5
+		for i := 0; i < iterations; i++ {
+			xml, err := ctrl.dumpUIXML(ctx, "SERIAL123")
+			if err != nil {
+				t.Fatalf("dumpUIXML iteration %d failed: %v", i, err)
+			}
+			if !strings.Contains(xml, "</hierarchy>") {
+				t.Fatalf("expected valid XML on iteration %d, got %q", i, xml)
+			}
+		}
+		if got := ttyCalls.Load(); got != 1 {
+			t.Fatalf("expected 1 /dev/tty probe across %d dumps, got %d", iterations, got)
+		}
+		if got := fallbackCalls.Load(); got != iterations {
+			t.Fatalf("expected %d fallback calls, got %d", iterations, got)
+		}
+		if got := ttyCalls.Load() + fallbackCalls.Load(); got != iterations+1 {
+			t.Fatalf("expected %d total ADB calls (N+1), got %d", iterations+1, got)
+		}
+	})
+
+	t.Run("transient_dual_failures_do_not_poison_cache", func(t *testing.T) {
+		var stage atomic.Int32
+		var ttyCalls, fallbackCalls atomic.Int32
+		bytesRunner := func(_ context.Context, _ string, args []string) ([]byte, string, error) {
+			joined := strings.Join(args, " ")
+			if strings.Contains(joined, "uiautomator dump /dev/tty") {
+				ttyCalls.Add(1)
+				if stage.Load() < 2 {
+					return nil, "transient screen locked", errors.New("exit status 1")
+				}
+				return []byte(sampleHierarchyXML), "", nil
+			}
+			fallbackCalls.Add(1)
+			if stage.Load() == 0 {
+				return nil, "ERROR: null root node returned", errors.New("exit status 1")
+			}
+			return []byte("<hierarchy><node/>"), "", nil
+		}
+
+		ctrl := NewController(cfg, Options{ADBBytesRunner: bytesRunner})
+
+		// First call: both /dev/tty and fallback return errors.
+		if _, err := ctrl.dumpUIXML(ctx, "SERIAL123"); err == nil {
+			t.Fatalf("expected error on dual failure")
+		}
+		// Second call: /dev/tty errors and fallback returns incomplete XML.
+		stage.Store(1)
+		if _, err := ctrl.dumpUIXML(ctx, "SERIAL123"); err == nil {
+			t.Fatalf("expected error on incomplete fallback XML")
+		}
+		// Third call: /dev/tty should still be attempted and succeed on fast path.
+		stage.Store(2)
+		xml, err := ctrl.dumpUIXML(ctx, "SERIAL123")
+		if err != nil {
+			t.Fatalf("expected /dev/tty fast path to recover, got err=%v", err)
+		}
+		if !strings.Contains(xml, "</hierarchy>") {
+			t.Fatalf("expected valid XML, got %q", xml)
+		}
+		if got := ttyCalls.Load(); got != 3 {
+			t.Fatalf("expected /dev/tty to be probed all 3 times, got %d", got)
+		}
+		if got := fallbackCalls.Load(); got != 2 {
+			t.Fatalf("expected 2 fallback attempts before recovery, got %d", got)
+		}
+	})
+
+	t.Run("reset_on_set_serial", func(t *testing.T) {
+		var ttyCalls, fallbackCalls atomic.Int32
+		bytesRunner := func(_ context.Context, _ string, args []string) ([]byte, string, error) {
+			joined := strings.Join(args, " ")
+			if strings.Contains(joined, "uiautomator dump /dev/tty") {
+				ttyCalls.Add(1)
+				return nil, "ERROR: /dev/tty unsupported", errors.New("exit status 1")
+			}
+			fallbackCalls.Add(1)
+			return []byte(sampleHierarchyXML), "", nil
+		}
+
+		ctrl := NewController(cfg, Options{ADBBytesRunner: bytesRunner})
+		if _, err := ctrl.dumpUIXML(ctx, "SERIAL123"); err != nil {
+			t.Fatalf("first dumpUIXML failed: %v", err)
+		}
+		if _, err := ctrl.dumpUIXML(ctx, "SERIAL123"); err != nil {
+			t.Fatalf("second dumpUIXML failed: %v", err)
+		}
+		if got := ttyCalls.Load(); got != 1 {
+			t.Fatalf("expected 1 /dev/tty probe before SetSerial, got %d", got)
+		}
+
+		ctrl.SetSerial("SERIAL123")
+		if _, err := ctrl.dumpUIXML(ctx, "SERIAL123"); err != nil {
+			t.Fatalf("post-SetSerial dumpUIXML failed: %v", err)
+		}
+		if got := ttyCalls.Load(); got != 2 {
+			t.Fatalf("expected /dev/tty to be re-probed after SetSerial, got %d", got)
+		}
+		if got := fallbackCalls.Load(); got != 3 {
+			t.Fatalf("expected 3 fallback calls total, got %d", got)
+		}
+	})
+
+	t.Run("reset_on_serial_change_and_reconnect", func(t *testing.T) {
+		var ttyCalls atomic.Int32
+		runner := func(_ context.Context, _ string, args []string) (string, string, error) {
+			if strings.Join(args, " ") == "devices" {
+				return "List of devices attached\nSERIAL123\tdevice\nSERIAL456\tdevice\n", "", nil
+			}
+			return "", "", nil
+		}
+		bytesRunner := func(_ context.Context, _ string, args []string) ([]byte, string, error) {
+			joined := strings.Join(args, " ")
+			if strings.Contains(joined, "uiautomator dump /dev/tty") {
+				ttyCalls.Add(1)
+				return nil, "ERROR: /dev/tty unsupported", errors.New("exit status 1")
+			}
+			return []byte(sampleHierarchyXML), "", nil
+		}
+
+		ctrl := NewController(cfg, Options{ADBRunner: runner, ADBBytesRunner: bytesRunner})
+		serial, err := ctrl.resolveSerial(ctx, "SERIAL123", false)
+		if err != nil || serial != "SERIAL123" {
+			t.Fatalf("resolveSerial SERIAL123 failed: serial=%q err=%v", serial, err)
+		}
+		if _, err := ctrl.dumpUIXML(ctx, serial); err != nil {
+			t.Fatalf("dumpUIXML SERIAL123 #1 failed: %v", err)
+		}
+		if _, err := ctrl.dumpUIXML(ctx, serial); err != nil {
+			t.Fatalf("dumpUIXML SERIAL123 #2 failed: %v", err)
+		}
+		if got := ttyCalls.Load(); got != 1 {
+			t.Fatalf("expected 1 /dev/tty probe for SERIAL123, got %d", got)
+		}
+
+		// Switch serial -> cache must reset.
+		serial2, err := ctrl.resolveSerial(ctx, "SERIAL456", false)
+		if err != nil || serial2 != "SERIAL456" {
+			t.Fatalf("resolveSerial SERIAL456 failed: serial=%q err=%v", serial2, err)
+		}
+		if _, err := ctrl.dumpUIXML(ctx, serial2); err != nil {
+			t.Fatalf("dumpUIXML SERIAL456 #1 failed: %v", err)
+		}
+		if _, err := ctrl.dumpUIXML(ctx, serial2); err != nil {
+			t.Fatalf("dumpUIXML SERIAL456 #2 failed: %v", err)
+		}
+		if got := ttyCalls.Load(); got != 2 {
+			t.Fatalf("expected 2 /dev/tty probes after switching to SERIAL456, got %d", got)
+		}
+
+		// Reconnect on the same serial -> cache must reset.
+		serial3, err := ctrl.resolveSerial(ctx, "SERIAL456", true)
+		if err != nil || serial3 != "SERIAL456" {
+			t.Fatalf("resolveSerial reconnect failed: serial=%q err=%v", serial3, err)
+		}
+		if _, err := ctrl.dumpUIXML(ctx, serial3); err != nil {
+			t.Fatalf("dumpUIXML post-reconnect failed: %v", err)
+		}
+		if got := ttyCalls.Load(); got != 3 {
+			t.Fatalf("expected 3 /dev/tty probes after reconnect, got %d", got)
+		}
+	})
+
+	t.Run("stale_serial_does_not_pollute_cache", func(t *testing.T) {
+		inFallback := make(chan struct{})
+		releaseFallback := make(chan struct{})
+		runner := func(_ context.Context, _ string, args []string) (string, string, error) {
+			if strings.Join(args, " ") == "devices" {
+				return "List of devices attached\nSERIAL_OLD\tdevice\nSERIAL_NEW\tdevice\n", "", nil
+			}
+			return "", "", nil
+		}
+		bytesRunner := func(_ context.Context, _ string, args []string) ([]byte, string, error) {
+			joined := strings.Join(args, " ")
+			if strings.Contains(joined, "uiautomator dump /dev/tty") {
+				return nil, "ERROR: /dev/tty unsupported", errors.New("exit status 1")
+			}
+			if strings.Contains(joined, "SERIAL_OLD") {
+				close(inFallback)
+				<-releaseFallback
+			}
+			return []byte(sampleHierarchyXML), "", nil
+		}
+
+		ctrl := NewController(cfg, Options{ADBRunner: runner, ADBBytesRunner: bytesRunner})
+		if _, err := ctrl.resolveSerial(ctx, "SERIAL_OLD", false); err != nil {
+			t.Fatalf("resolveSerial SERIAL_OLD failed: %v", err)
+		}
+
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := ctrl.dumpUIXML(ctx, "SERIAL_OLD")
+			errCh <- err
+		}()
+
+		<-inFallback
+		if _, err := ctrl.resolveSerial(ctx, "SERIAL_NEW", false); err != nil {
+			t.Fatalf("resolveSerial SERIAL_NEW failed: %v", err)
+		}
+		close(releaseFallback)
+		if err := <-errCh; err != nil {
+			t.Fatalf("old dumpUIXML failed: %v", err)
+		}
+
+		ctrl.mu.Lock()
+		cached := ctrl.dumpTTYUnsupportedSerial
+		ctrl.mu.Unlock()
+		if cached != "" {
+			t.Fatalf("expected stale SERIAL_OLD not to populate cache after switch to SERIAL_NEW, got %q", cached)
+		}
+	})
+
+	t.Run("concurrent_calls_under_race", func(t *testing.T) {
+		bytesRunner := func(_ context.Context, _ string, args []string) ([]byte, string, error) {
+			joined := strings.Join(args, " ")
+			if strings.Contains(joined, "uiautomator dump /dev/tty") {
+				return nil, "ERROR: /dev/tty unsupported", errors.New("exit status 1")
+			}
+			return []byte(sampleHierarchyXML), "", nil
+		}
+
+		ctrl := NewController(cfg, Options{ADBBytesRunner: bytesRunner})
+		var wg sync.WaitGroup
+		for g := 0; g < 8; g++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				for i := 0; i < 10; i++ {
+					if id == 0 && i%3 == 0 {
+						ctrl.SetSerial("SERIAL123")
+					}
+					if _, err := ctrl.dumpUIXML(ctx, "SERIAL123"); err != nil {
+						t.Errorf("concurrent dumpUIXML failed: %v", err)
+						return
+					}
+				}
+			}(g)
+		}
+		wg.Wait()
+	})
+}
+
 func TestObserveAfterActionWaitForCompletesBeforeScreencap(t *testing.T) {
 	cfg, _ := config.ReadConfig(func(string) (string, bool) { return "", false })
 	ctx := context.Background()
