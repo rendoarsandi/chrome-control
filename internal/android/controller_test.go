@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -3192,4 +3193,242 @@ func TestStandaloneAndBatchActionParity(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestParseBoundsASCIIAndAllocs(t *testing.T) {
+	cases := []struct {
+		name   string
+		raw    string
+		want   Rect
+		wantOK bool
+	}{
+		{
+			name:   "standard_positive",
+			raw:    "[0,120][1080,240]",
+			want:   Rect{X: 0, Y: 120, Width: 1080, Height: 120, CX: 540, CY: 180},
+			wantOK: true,
+		},
+		{
+			name:   "negative_origin",
+			raw:    "[-100,-50][200,300]",
+			want:   Rect{X: -100, Y: -50, Width: 300, Height: 350, CX: 50, CY: 125},
+			wantOK: true,
+		},
+		{
+			name:   "all_negative_valid_dimensions",
+			raw:    "[-500,-200][-100,-50]",
+			want:   Rect{X: -500, Y: -200, Width: 400, Height: 150, CX: -300, CY: -125},
+			wantOK: true,
+		},
+		{
+			name:   "trimmed_whitespace",
+			raw:    "  [40,2100][860,2240]\t\n",
+			want:   Rect{X: 40, Y: 2100, Width: 820, Height: 140, CX: 450, CY: 2170},
+			wantOK: true,
+		},
+		{name: "zero_dimensions", raw: "[0,0][0,0]", wantOK: false},
+		{name: "zero_width", raw: "[100,100][100,200]", wantOK: false},
+		{name: "inverted_height", raw: "[0,200][100,100]", wantOK: false},
+		{name: "empty", raw: "", wantOK: false},
+		{name: "malformed_text", raw: "invalid", wantOK: false},
+		{name: "trailing_junk", raw: "[0,0][10,10]x", wantOK: false},
+		{name: "leading_plus", raw: "[+0,0][10,10]", wantOK: false},
+		{name: "bare_minus", raw: "[-,0][10,10]", wantOK: false},
+		{name: "missing_second_y", raw: "[0,0][10,]", wantOK: false},
+		{name: "missing_closing_bracket", raw: "[0,0][10,10", wantOK: false},
+		{name: "space_inside_coords", raw: "[0, 0][10,10]", wantOK: false},
+		{name: "space_between_pairs", raw: "[0,0] [10,10]", wantOK: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := ParseBounds(tc.raw)
+			if ok != tc.wantOK {
+				t.Fatalf("ParseBounds(%q) ok=%v, want %v (rect=%+v)", tc.raw, ok, tc.wantOK, got)
+			}
+			if ok && got != tc.want {
+				t.Fatalf("ParseBounds(%q) = %+v, want %+v", tc.raw, got, tc.want)
+			}
+		})
+	}
+
+	if allocs := testing.AllocsPerRun(100, func() {
+		_, _ = ParseBounds("[-100,-50][200,300]")
+	}); allocs != 0 {
+		t.Fatalf("expected 0 allocs/op for ParseBounds, got %.1f", allocs)
+	}
+}
+
+func TestParseHierarchyParity(t *testing.T) {
+	t.Run("exact_max_elements_boundary", func(t *testing.T) {
+		xmlDoc := `<hierarchy rotation="90">
+			<node text="One" class="android.widget.TextView" package="com.example.app" bounds="[0,0][100,50]" />
+			<node text="Two" class="android.widget.TextView" package="com.example.app" bounds="[0,50][100,100]" />
+			<node text="Three" class="android.widget.TextView" package="com.example.app" bounds="[0,100][100,150]" />
+		</hierarchy>`
+
+		elems, pkg, rot, trunc, err := ParseHierarchy(xmlDoc, ParseOptions{MaxElements: 3})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(elems) != 3 || pkg != "com.example.app" || rot != 90 || trunc {
+			t.Fatalf("exact boundary mismatch: len=%d pkg=%q rot=%d trunc=%v", len(elems), pkg, rot, trunc)
+		}
+
+		elems2, pkg2, rot2, trunc2, err := ParseHierarchy(xmlDoc, ParseOptions{MaxElements: 2})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(elems2) != 2 || pkg2 != "com.example.app" || rot2 != 90 || !trunc2 {
+			t.Fatalf("exceeded boundary mismatch: len=%d pkg=%q rot=%d trunc=%v", len(elems2), pkg2, rot2, trunc2)
+		}
+		if elems2[0].Ref != "a1" || elems2[1].Ref != "a2" {
+			t.Fatalf("unexpected refs: %+v", elems2)
+		}
+	})
+
+	t.Run("root_package_discovered_after_truncation", func(t *testing.T) {
+		xmlDoc := `<hierarchy rotation="0">
+			<node text="One" class="android.widget.TextView" package="" bounds="[0,0][100,50]" />
+			<node text="Two" class="android.widget.TextView" package="" bounds="[0,50][100,100]" />
+			<node text="Three" class="android.widget.TextView" package="" bounds="[0,100][100,150]" />
+			<node text="Four" class="android.widget.TextView" package="com.late.pkg" bounds="[0,150][100,200]" />
+		</hierarchy>`
+
+		elems, pkg, _, trunc, err := ParseHierarchy(xmlDoc, ParseOptions{MaxElements: 2})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(elems) != 2 || !trunc || pkg != "com.late.pkg" {
+			t.Fatalf("got len=%d trunc=%v pkg=%q, want len=2 trunc=true pkg=com.late.pkg", len(elems), trunc, pkg)
+		}
+	})
+
+	t.Run("clickable_container_synthesis_across_truncation_boundary", func(t *testing.T) {
+		xmlDoc := `<hierarchy rotation="0">
+			<node text="Header" class="android.widget.TextView" package="com.example.app" bounds="[0,0][100,50]" />
+			<node text="" content-desc="" clickable="true" class="android.widget.LinearLayout" package="com.example.app" bounds="[0,50][500,250]">
+				<node text="First &amp; Title" class="android.widget.TextView" package="com.example.app" bounds="[0,50][200,100]" />
+				<node text="" content-desc="Second Desc" class="android.widget.ImageView" package="com.example.app" bounds="[0,0][0,0]" />
+				<node text="Third Line" class="android.widget.TextView" package="com.example.app" bounds="[0,100][200,150]" />
+				<node text="Fourth Ignored" class="android.widget.TextView" package="com.example.app" bounds="[0,150][200,200]" />
+			</node>
+		</hierarchy>`
+
+		elems, pkg, _, trunc, err := ParseHierarchy(xmlDoc, ParseOptions{MaxElements: 2})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(elems) != 2 || !trunc || pkg != "com.example.app" {
+			t.Fatalf("got len=%d trunc=%v pkg=%q", len(elems), trunc, pkg)
+		}
+		wantDesc := "First & Title · Second Desc · Third Line"
+		if elems[1].Ref != "a2" || elems[1].ContentDesc != wantDesc {
+			t.Fatalf("got container %+v, want Ref=a2 ContentDesc=%q", elems[1], wantDesc)
+		}
+	})
+
+	t.Run("filter_matches_synthesized_labels_with_preorder_refs", func(t *testing.T) {
+		xmlDoc := `<hierarchy rotation="0">
+			<node text="" content-desc="" clickable="true" resource-id="com.example.app:id/outer_no_match" class="android.widget.LinearLayout" package="com.example.app" bounds="[0,0][1080,400]">
+				<node text="One" class="android.widget.TextView" package="com.example.app" bounds="[0,0][200,50]" />
+				<node text="Two" class="android.widget.TextView" package="com.example.app" bounds="[0,50][200,100]" />
+				<node text="Three" class="android.widget.TextView" package="com.example.app" bounds="[0,100][200,150]" />
+				<node text="Target Fourth" class="android.widget.TextView" package="com.example.app" bounds="[0,150][200,200]" />
+			</node>
+			<node text="" content-desc="" clickable="true" resource-id="com.example.app:id/row_match" class="android.widget.LinearLayout" package="com.example.app" bounds="[0,400][1080,600]">
+				<node text="Alice" class="android.widget.TextView" package="com.example.app" bounds="[0,400][200,450]" />
+				<node text="Target Inside" class="android.widget.TextView" package="com.example.app" bounds="[0,450][200,500]" />
+			</node>
+		</hierarchy>`
+
+		elems, _, _, trunc, err := ParseHierarchy(xmlDoc, ParseOptions{Filter: "target", MaxElements: 10})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if trunc || len(elems) != 3 {
+			t.Fatalf("got len=%d trunc=%v elems=%+v, want 3 elements without truncation", len(elems), trunc, elems)
+		}
+		if elems[0].Ref != "a1" || elems[0].Text != "Target Fourth" {
+			t.Fatalf("elems[0] = %+v, want a1 Target Fourth", elems[0])
+		}
+		if elems[1].Ref != "a2" || elems[1].ShortID != "row_match" || elems[1].ContentDesc != "Alice · Target Inside" {
+			t.Fatalf("elems[1] = %+v, want a2 row_match with synthesized desc", elems[1])
+		}
+		if elems[2].Ref != "a3" || elems[2].Text != "Target Inside" {
+			t.Fatalf("elems[2] = %+v, want a3 Target Inside", elems[2])
+		}
+
+		// Filter with MaxElements=2 must truncate after emitting a1 and a2.
+		elemsCap, _, _, truncCap, err := ParseHierarchy(xmlDoc, ParseOptions{Filter: "target", MaxElements: 2})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !truncCap || len(elemsCap) != 2 || elemsCap[0].Ref != "a1" || elemsCap[1].Ref != "a2" || elemsCap[1].ShortID != "row_match" {
+			t.Fatalf("filtered cap mismatch: trunc=%v elems=%+v", truncCap, elemsCap)
+		}
+	})
+
+	t.Run("framing_errors_and_max_clamping", func(t *testing.T) {
+		if _, _, _, _, err := ParseHierarchy("no hierarchy here", ParseOptions{}); err == nil {
+			t.Fatalf("expected error for missing <hierarchy>")
+		}
+		if _, _, _, _, err := ParseHierarchy("<hierarchy rotation=\"0\"><node />", ParseOptions{}); err == nil {
+			t.Fatalf("expected error for missing </hierarchy>")
+		}
+
+		// >400 MaxElements clamps to 400.
+		var sb strings.Builder
+		sb.WriteString(`<hierarchy rotation="0">`)
+		for i := range 450 {
+			fmt.Fprintf(&sb, `<node text="Item %d" class="android.widget.TextView" package="com.example.app" bounds="[0,%d][100,%d]" />`, i, i*10, i*10+10)
+		}
+		sb.WriteString(`</hierarchy>`)
+		elems, _, _, trunc, err := ParseHierarchy(sb.String(), ParseOptions{MaxElements: 999})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(elems) != 400 || !trunc {
+			t.Fatalf("expected clamping to 400 with trunc=true, got len=%d trunc=%v", len(elems), trunc)
+		}
+	})
+}
+
+func TestParseHierarchyEarlyExitRegression(t *testing.T) {
+	// 1. Verify malformed XML beyond the truncation point is not decoded.
+	var sb strings.Builder
+	sb.WriteString(`<hierarchy rotation="0">`)
+	for i := range 20 {
+		fmt.Fprintf(&sb, `<node text="Item %d" class="android.widget.TextView" package="com.example.app" bounds="[0,%d][100,%d]" />`, i, i*10, i*10+10)
+	}
+	sb.WriteString(`<node broken="<<<`) // malformed tail far after MaxElements=5
+	sb.WriteString(`</hierarchy>`)
+
+	elems, pkg, _, trunc, err := ParseHierarchy(sb.String(), ParseOptions{MaxElements: 5})
+	if err != nil {
+		t.Fatalf("expected early exit before malformed tail, got error: %v", err)
+	}
+	if len(elems) != 5 || !trunc || pkg != "com.example.app" {
+		t.Fatalf("unexpected result: len=%d trunc=%v pkg=%q", len(elems), trunc, pkg)
+	}
+
+	// 2. Verify allocations stay near-constant between 500 and 3,000 nodes at MaxElements=150.
+	xml500 := makeBenchHierarchyXML(500)
+	xml3000 := makeBenchHierarchyXML(3000)
+
+	allocs500 := testing.AllocsPerRun(5, func() {
+		elems, _, _, trunc, err := ParseHierarchy(xml500, ParseOptions{MaxElements: 150})
+		if err != nil || len(elems) != 150 || !trunc {
+			t.Fatalf("unexpected 500-node parse result: len=%d trunc=%v err=%v", len(elems), trunc, err)
+		}
+	})
+	allocs3000 := testing.AllocsPerRun(5, func() {
+		elems, _, _, trunc, err := ParseHierarchy(xml3000, ParseOptions{MaxElements: 150})
+		if err != nil || len(elems) != 150 || !trunc {
+			t.Fatalf("unexpected 3000-node parse result: len=%d trunc=%v err=%v", len(elems), trunc, err)
+		}
+	})
+	if allocs3000 > allocs500*1.25 {
+		t.Fatalf("expected near-constant allocations across 500 vs 3,000 nodes, got %.0f vs %.0f", allocs500, allocs3000)
+	}
 }
