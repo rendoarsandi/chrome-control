@@ -307,7 +307,7 @@ func (c *BrowserController) snapshotPage(ctx context.Context, ps *PageState, id 
 			completed bool
 		}
 		results := make([]frameReadResult, len(frameIndices))
-		runBoundedFrameWorkers(waveCtx, len(frameIndices), maxSnapshotFrameWorkers, func(slot int) {
+		readSlot := func(slot, maxElements, maxText int) {
 			idx := frameIndices[slot]
 			frame := pageFrames[idx]
 			isPrimary := idx == 0 || opts.FrameID != ""
@@ -328,8 +328,8 @@ func (c *BrowserController) snapshotPage(ctx context.Context, ps *PageState, id 
 			}
 
 			ctxID, data, rerr := c.readFrameDOM(waveCtx, ps, frame, map[string]any{
-				"maxElements":  opts.MaxElements,
-				"maxText":      opts.MaxText,
+				"maxElements":  maxElements,
+				"maxText":      maxText,
 				"viewportOnly": opts.ViewportOnly,
 				"scope":        scopeVal,
 				"filter":       filterVal,
@@ -341,7 +341,24 @@ func (c *BrowserController) snapshotPage(ctx context.Context, ps *PageState, id 
 			if rerr != nil && isPrimary {
 				waveCancel()
 			}
-		})
+		}
+
+		if len(frameIndices) == 1 {
+			if waveCtx.Err() == nil {
+				readSlot(0, opts.MaxElements, opts.MaxText)
+			}
+		} else if len(frameIndices) > 1 {
+			if waveCtx.Err() == nil {
+				readSlot(0, opts.MaxElements, opts.MaxText)
+			}
+			if results[0].completed && results[0].err == nil && waveCtx.Err() == nil {
+				secondaryMaxElements := max(0, opts.MaxElements-len(results[0].data.Elements))
+				secondaryMaxText := max(0, opts.MaxText-len(results[0].data.Text))
+				runBoundedFrameWorkers(waveCtx, len(frameIndices)-1, maxSnapshotFrameWorkers, func(offset int) {
+					readSlot(offset+1, secondaryMaxElements, secondaryMaxText)
+				})
+			}
+		}
 
 		framesOut := make([]map[string]any, 0, len(frameIndices))
 		warnings := make([]map[string]any, 0)

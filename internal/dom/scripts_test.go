@@ -1909,3 +1909,174 @@ func TestObservationStampChromeBenchmark(t *testing.T) {
 		})
 	}
 }
+
+func TestCollectDOMZeroBudgetFastPath(t *testing.T) {
+	t.Run("zero_elements_and_zero_text_preserves_metadata_and_retains_no_nodes", func(t *testing.T) {
+		html := `<!doctype html><html><head><title>Zero Budget</title></head><body>
+			<div class="g-recaptcha"></div>
+			<section id="target">
+				<p>Hello world from a rich frame with interactive controls.</p>
+				<button id="b1">First</button>
+				<button id="b2">Second</button>
+				<button id="b3">Third</button>
+			</section>
+		</body></html>`
+		page := startHeadlessChromePage(t, html)
+
+		// First collect with positive budget so tracker.nodes is populated.
+		initial := page.runInstrumentedCollect(t, map[string]any{"maxElements": 10, "maxText": 200})
+		if len(initial.Result.Elements) != 3 {
+			t.Fatalf("expected 3 initial elements, got %d", len(initial.Result.Elements))
+		}
+
+		// Now collect with maxElements=0, maxText=0 and verify zero retention + full metadata.
+		var raw struct {
+			Result struct {
+				Stamp             string           `json:"stamp"`
+				Title             string           `json:"title"`
+				Text              string           `json:"text"`
+				TextTruncated     bool             `json:"text_truncated"`
+				Elements          []map[string]any `json:"elements"`
+				ElementsTruncated bool             `json:"elements_truncated"`
+				ScopeMatched      *bool            `json:"scope_matched"`
+				Challenge         map[string]any   `json:"challenge"`
+			} `json:"result"`
+			ObsStamp  string `json:"obsStamp"`
+			NodeCount int    `json:"nodeCount"`
+			RectCount int    `json:"rectCount"`
+		}
+		expr := fmt.Sprintf(`(() => {
+			let rectCount = 0;
+			const origRect = Element.prototype.getBoundingClientRect;
+			Element.prototype.getBoundingClientRect = function() {
+				rectCount++;
+				return origRect.apply(this, arguments);
+			};
+			try {
+				const result = (%s)({ maxElements: 0, maxText: 0, scope: '#target' });
+				const tracker = globalThis[Symbol.for('chrome-control.observation')];
+				const nodeCount = Array.isArray(tracker?.nodes) ? tracker.nodes.length : -1;
+				const obsStamp = (%s)();
+				return { result, obsStamp, nodeCount, rectCount };
+			} finally {
+				Element.prototype.getBoundingClientRect = origRect;
+			}
+		})()`, dom.CollectDOMJS, dom.ObservationStampJS)
+		page.eval(t, expr, &raw)
+
+		if len(raw.Result.Elements) != 0 {
+			t.Fatalf("expected 0 elements, got %d", len(raw.Result.Elements))
+		}
+		if raw.Result.Text != "" {
+			t.Fatalf("expected empty text, got %q", raw.Result.Text)
+		}
+		if raw.NodeCount != 0 {
+			t.Fatalf("expected 0 retained DOM nodes in tracker.nodes, got %d", raw.NodeCount)
+		}
+		if raw.RectCount != 1 {
+			t.Fatalf("expected zero-budget fast path to stop at 1st qualifying element (1 rect call), got %d", raw.RectCount)
+		}
+		if raw.Result.Title != "Zero Budget" {
+			t.Fatalf("expected title 'Zero Budget', got %q", raw.Result.Title)
+		}
+		if !raw.Result.ElementsTruncated {
+			t.Fatalf("expected elements_truncated=true when qualifying elements exist")
+		}
+		if !raw.Result.TextTruncated {
+			t.Fatalf("expected text_truncated=true when non-empty text exists")
+		}
+		if raw.Result.ScopeMatched == nil || !*raw.Result.ScopeMatched {
+			t.Fatalf("expected scope_matched=true, got %v", raw.Result.ScopeMatched)
+		}
+		if raw.Result.Challenge == nil || raw.Result.Challenge["kind"] != "recaptcha" {
+			t.Fatalf("expected recaptcha challenge preserved, got %#v", raw.Result.Challenge)
+		}
+		if raw.Result.Stamp == "" || raw.Result.Stamp != raw.ObsStamp {
+			t.Fatalf("expected stamp to match ObservationStampJS: %q vs %q", raw.Result.Stamp, raw.ObsStamp)
+		}
+
+		// Unmatched scope with zero budget reports scope_matched=false and no truncation.
+		miss := page.runInstrumentedCollect(t, map[string]any{
+			"maxElements": 0,
+			"maxText":     0,
+			"scope":       "#missing",
+		})
+		if miss.Result.ScopeMatched == nil || *miss.Result.ScopeMatched {
+			t.Fatalf("expected scope_matched=false for missing scope")
+		}
+		if miss.Result.ElementsTruncated || miss.Result.TextTruncated {
+			t.Fatalf("expected no truncation for unmatched scope, got el=%v text=%v", miss.Result.ElementsTruncated, miss.Result.TextTruncated)
+		}
+		if miss.Result.Stamp != miss.ObsStamp {
+			t.Fatalf("unmatched scope zero-budget stamp mismatch: %q vs %q", miss.Result.Stamp, miss.ObsStamp)
+		}
+
+		// Negative budgets clamp safely to zero.
+		neg := page.runInstrumentedCollect(t, map[string]any{"maxElements": -5, "maxText": -10})
+		if len(neg.Result.Elements) != 0 || neg.Result.Text != "" {
+			t.Fatalf("expected empty elements and text for negative budgets, got els=%d text=%q", len(neg.Result.Elements), neg.Result.Text)
+		}
+		if !neg.Result.ElementsTruncated || !neg.Result.TextTruncated {
+			t.Fatalf("expected truncation flags true for negative budgets on non-empty page")
+		}
+	})
+
+	t.Run("partial_zero_budgets_and_empty_frame", func(t *testing.T) {
+		html := `<!doctype html><html><head><title>Partial</title></head><body>
+			<p>Some visible body text for partial budget testing.</p>
+			<button id="b1">One</button>
+			<button id="b2">Two</button>
+			<button id="b3">Three</button>
+		</body></html>`
+		page := startHeadlessChromePage(t, html)
+
+		// maxElements=0, maxText>0: skip element collection, retain 0 nodes, collect bounded text.
+		textOnly := page.runInstrumentedCollect(t, map[string]any{"maxElements": 0, "maxText": 12})
+		if len(textOnly.Result.Elements) != 0 {
+			t.Fatalf("expected 0 elements with maxElements=0, got %d", len(textOnly.Result.Elements))
+		}
+		if !textOnly.Result.ElementsTruncated {
+			t.Fatalf("expected elements_truncated=true with maxElements=0")
+		}
+		if len(textOnly.Result.Text) != 12 || !textOnly.Result.TextTruncated {
+			t.Fatalf("expected 12-char truncated text, got len=%d truncated=%v (%q)", len(textOnly.Result.Text), textOnly.Result.TextTruncated, textOnly.Result.Text)
+		}
+		if textOnly.Result.Stamp != textOnly.ObsStamp {
+			t.Fatalf("text-only stamp mismatch: %q vs %q", textOnly.Result.Stamp, textOnly.ObsStamp)
+		}
+		var nodeCount int
+		page.eval(t, `globalThis[Symbol.for('chrome-control.observation')].nodes.length`, &nodeCount)
+		if nodeCount != 0 {
+			t.Fatalf("expected 0 retained nodes when maxElements=0, got %d", nodeCount)
+		}
+
+		// maxElements>0, maxText=0: collect elements, return empty text with text_truncated=true.
+		elsOnly := page.runInstrumentedCollect(t, map[string]any{"maxElements": 2, "maxText": 0})
+		if len(elsOnly.Result.Elements) != 2 || !elsOnly.Result.ElementsTruncated {
+			t.Fatalf("expected 2 elements with elements_truncated=true, got %d trunc=%v", len(elsOnly.Result.Elements), elsOnly.Result.ElementsTruncated)
+		}
+		if elsOnly.Result.Text != "" || !elsOnly.Result.TextTruncated {
+			t.Fatalf("expected empty text with text_truncated=true, got %q trunc=%v", elsOnly.Result.Text, elsOnly.Result.TextTruncated)
+		}
+		if elsOnly.Result.Stamp != elsOnly.ObsStamp {
+			t.Fatalf("elements-only stamp mismatch: %q vs %q", elsOnly.Result.Stamp, elsOnly.ObsStamp)
+		}
+		page.eval(t, `globalThis[Symbol.for('chrome-control.observation')].nodes.length`, &nodeCount)
+		if nodeCount != 2 {
+			t.Fatalf("expected 2 retained nodes when maxElements=2, got %d", nodeCount)
+		}
+
+		// Empty page with maxElements=0, maxText=0 -> neither flag truncated.
+		emptyPage := startHeadlessChromePage(t, `<!doctype html><html><head><title>Empty</title></head><body></body></html>`)
+		emptyRes := emptyPage.runInstrumentedCollect(t, map[string]any{"maxElements": 0, "maxText": 0})
+		if len(emptyRes.Result.Elements) != 0 || emptyRes.Result.Text != "" {
+			t.Fatalf("expected empty output on empty page, got %#v", emptyRes.Result)
+		}
+		if emptyRes.Result.ElementsTruncated || emptyRes.Result.TextTruncated {
+			t.Fatalf("expected no truncation on empty page, got el=%v text=%v", emptyRes.Result.ElementsTruncated, emptyRes.Result.TextTruncated)
+		}
+		if emptyRes.Result.Stamp != emptyRes.ObsStamp {
+			t.Fatalf("empty page stamp mismatch: %q vs %q", emptyRes.Result.Stamp, emptyRes.ObsStamp)
+		}
+	})
+}
