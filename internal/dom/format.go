@@ -3,6 +3,7 @@ package dom
 import (
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -340,8 +341,52 @@ type AXProperty struct {
 
 // FormatARIATree converts CDP Accessibility.getFullAXTree nodes into a concise YAML-style outline.
 func FormatARIATree(nodes []AXNode) string {
+	out, _ := FormatARIATreeLimited(nodes, 0)
+	return out
+}
+
+const ariaIndentSpaces = "                                                                "
+
+func writeARIAIndent(sb *strings.Builder, depth int) {
+	n := depth * 2
+	for n > len(ariaIndentSpaces) {
+		sb.WriteString(ariaIndentSpaces)
+		n -= len(ariaIndentSpaces)
+	}
+	if n > 0 {
+		sb.WriteString(ariaIndentSpaces[:n])
+	}
+}
+
+func appendARIAQuoted(sb *strings.Builder, scratch *[]byte, s string) {
+	*scratch = strconv.AppendQuote((*scratch)[:0], s)
+	sb.Write(*scratch)
+}
+
+func appendAXScalar(sb *strings.Builder, scratch *[]byte, v any) {
+	switch x := v.(type) {
+	case string:
+		sb.WriteString(x)
+	case int:
+		*scratch = strconv.AppendInt((*scratch)[:0], int64(x), 10)
+		sb.Write(*scratch)
+	case int64:
+		*scratch = strconv.AppendInt((*scratch)[:0], x, 10)
+		sb.Write(*scratch)
+	case float64:
+		*scratch = strconv.AppendFloat((*scratch)[:0], x, 'g', -1, 64)
+		sb.Write(*scratch)
+	default:
+		fmt.Fprint(sb, v)
+	}
+}
+
+// FormatARIATreeLimited converts CDP Accessibility.getFullAXTree nodes into a concise YAML-style outline,
+// stopping early once formatted output exceeds maxBytes (when maxBytes > 0).
+// It returns the formatted tree (truncated to at most maxBytes bytes) and whether truncation occurred.
+func FormatARIATreeLimited(nodes []AXNode, maxBytes int) (string, bool) {
 	if len(nodes) == 0 {
-		return ""
+		return "", false
 	}
 	byID := make(map[string]*AXNode, len(nodes))
 	for i := range nodes {
@@ -349,10 +394,21 @@ func FormatARIATree(nodes []AXNode) string {
 	}
 
 	var sb strings.Builder
-	visited := make(map[string]bool, len(nodes))
+	visitedCap := len(nodes)
+	if maxBytes > 0 {
+		sb.Grow(maxBytes + 128)
+		if capHint := maxBytes/16 + 64; capHint < visitedCap {
+			visitedCap = capHint
+		}
+	}
+	visited := make(map[string]bool, visitedCap)
+	scratch := make([]byte, 0, 256)
 
 	var walk func(id string, depth int)
 	walk = func(id string, depth int) {
+		if maxBytes > 0 && sb.Len() > maxBytes+1 {
+			return
+		}
 		if visited[id] {
 			return
 		}
@@ -375,54 +431,74 @@ func FormatARIATree(nodes []AXNode) string {
 		if !skipSelf {
 			if role == "StaticText" {
 				if name != "" {
-					sb.WriteString(strings.Repeat("  ", depth))
+					writeARIAIndent(&sb, depth)
 					sb.WriteString("- text: ")
-					sb.WriteString(quoteJSON(truncateStr(name, 200)))
+					appendARIAQuoted(&sb, &scratch, truncateStr(name, 200))
 					sb.WriteByte('\n')
 				}
 			} else {
-				sb.WriteString(strings.Repeat("  ", depth))
+				writeARIAIndent(&sb, depth)
 				sb.WriteString("- ")
 				sb.WriteString(role)
 				if name != "" {
 					sb.WriteByte(' ')
-					sb.WriteString(quoteJSON(truncateStr(name, 200)))
+					appendARIAQuoted(&sb, &scratch, truncateStr(name, 200))
 				}
-				var attrs []string
+				wroteAttr := false
 				for _, prop := range n.Properties {
 					switch prop.Name {
 					case "checked", "expanded", "selected", "pressed", "disabled", "focused", "required", "readonly", "level":
 						if prop.Value.Value != nil && prop.Value.Value != false && prop.Value.Value != "false" {
-							if prop.Value.Value == true {
-								attrs = append(attrs, prop.Name)
+							if !wroteAttr {
+								sb.WriteString(" [")
+								wroteAttr = true
 							} else {
-								attrs = append(attrs, fmt.Sprintf("%s=%v", prop.Name, prop.Value.Value))
+								sb.WriteString(", ")
+							}
+							sb.WriteString(prop.Name)
+							if prop.Value.Value != true {
+								sb.WriteByte('=')
+								appendAXScalar(&sb, &scratch, prop.Value.Value)
 							}
 						}
 					}
 				}
-				if len(attrs) > 0 {
-					sb.WriteString(" [")
-					sb.WriteString(strings.Join(attrs, ", "))
+				if wroteAttr {
 					sb.WriteByte(']')
 				}
 				if n.Value != nil && n.Value.Value != nil {
-					if vs := fmt.Sprint(n.Value.Value); vs != "" && vs != name {
+					var vs string
+					if s, ok := n.Value.Value.(string); ok {
+						vs = s
+					} else {
+						vs = fmt.Sprint(n.Value.Value)
+					}
+					if vs != "" && vs != name {
 						sb.WriteString(": ")
-						sb.WriteString(quoteJSON(truncateStr(vs, 160)))
+						appendARIAQuoted(&sb, &scratch, truncateStr(vs, 160))
 					}
 				}
 				sb.WriteByte('\n')
 				nextDepth = depth + 1
 			}
+			if maxBytes > 0 && sb.Len() > maxBytes+1 {
+				return
+			}
 		}
 		for _, cid := range n.ChildIDs {
+			if maxBytes > 0 && sb.Len() > maxBytes+1 {
+				return
+			}
 			walk(cid, nextDepth)
 		}
 	}
 
 	walk(nodes[0].NodeID, 0)
-	return strings.TrimRight(sb.String(), "\n")
+	out := strings.TrimRight(sb.String(), "\n")
+	if maxBytes > 0 && len(out) > maxBytes {
+		return out[:maxBytes], true
+	}
+	return out, false
 }
 
 func quoteJSON(s string) string {
