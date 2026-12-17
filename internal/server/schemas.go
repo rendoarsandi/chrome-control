@@ -102,12 +102,8 @@ func argString(args map[string]any, key string) (string, bool) {
 }
 
 func argBool(args map[string]any, key string, def bool) bool {
-	v, ok := args[key]
-	if !ok || v == nil {
-		return def
-	}
-	if b, ok := v.(bool); ok {
-		return b
+	if v := argBoolPtr(args, key); v != nil {
+		return *v
 	}
 	return def
 }
@@ -124,33 +120,33 @@ func argBoolPtr(args map[string]any, key string) *bool {
 }
 
 func argInt(args map[string]any, key string, def int) int {
-	v, ok := args[key]
-	if !ok || v == nil {
-		return def
-	}
-	switch x := v.(type) {
-	case float64:
-		return int(x)
-	case int:
-		return x
-	case int64:
-		return int(x)
+	if v := argIntPtr(args, key); v != nil {
+		return *v
 	}
 	return def
 }
 
-func argFloat(args map[string]any, key string, def float64) float64 {
+func argIntPtr(args map[string]any, key string) *int {
 	v, ok := args[key]
 	if !ok || v == nil {
-		return def
+		return nil
 	}
 	switch x := v.(type) {
 	case float64:
-		return x
+		i := int(x)
+		return &i
 	case int:
-		return float64(x)
+		return &x
 	case int64:
-		return float64(x)
+		i := int(x)
+		return &i
+	}
+	return nil
+}
+
+func argFloat(args map[string]any, key string, def float64) float64 {
+	if v := argFloatPtr(args, key); v != nil {
+		return *v
 	}
 	return def
 }

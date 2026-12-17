@@ -226,6 +226,26 @@ func errResult(value map[string]any) mcp.ToolResult {
 	}
 }
 
+func appendJPEG(res mcp.ToolResult, data string) mcp.ToolResult {
+	res.Content = append(res.Content, mcp.ContentItem{
+		Type:     "image",
+		Data:     data,
+		MimeType: "image/jpeg",
+	})
+	return res
+}
+
+func attachScreenshotResult(res mcp.ToolResult, data string, err error) mcp.ToolResult {
+	if err != nil {
+		if res.StructuredContent == nil {
+			res.StructuredContent = map[string]any{}
+		}
+		res.StructuredContent["screenshot_error"] = errs.Describe(err)
+		return res
+	}
+	return appendJPEG(res, data)
+}
+
 func prefetchNonAnnotatedScreenshot(args map[string]any) bool {
 	return argBool(args, "include_screenshot", false) && !argBool(args, "annotate_screenshot", false)
 }
@@ -270,16 +290,7 @@ func observedResult(ctx context.Context, br *browser.BrowserController, args map
 			data, _, err = br.ScreenshotFromSynced(ctx, shotOpts)
 		}
 	}
-	if err != nil {
-		res.StructuredContent["screenshot_error"] = errs.Describe(err)
-		return res
-	}
-	res.Content = append(res.Content, mcp.ContentItem{
-		Type:     "image",
-		Data:     data,
-		MimeType: "image/jpeg",
-	})
-	return res
+	return attachScreenshotResult(res, data, err)
 }
 
 func (a *App) register(name, description string, schema map[string]any, optionalTab, hasSnapshot, readOnly, destructive bool, fn func(ctx context.Context, br *browser.BrowserController, args map[string]any) (mcp.ToolResult, error)) {
@@ -973,13 +984,7 @@ func (a *App) registerTools() {
 			if err != nil {
 				return mcp.ToolResult{}, err
 			}
-			res := okResult(meta)
-			res.Content = append(res.Content, mcp.ContentItem{
-				Type:     "image",
-				Data:     data,
-				MimeType: "image/jpeg",
-			})
-			return res, nil
+			return appendJPEG(okResult(meta), data), nil
 		},
 	)
 

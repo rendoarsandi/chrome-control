@@ -74,36 +74,8 @@ func parseAppObserveOptions(args map[string]any, defaultSnapshot bool) (android.
 	}, nil
 }
 
-func argIntPtr(args map[string]any, key string) *int {
-	v, ok := args[key]
-	if !ok || v == nil {
-		return nil
-	}
-	switch n := v.(type) {
-	case int:
-		return &n
-	case int64:
-		i := int(n)
-		return &i
-	case float64:
-		i := int(n)
-		return &i
-	}
-	return nil
-}
-
 func appResultWithScreenshot(value map[string]any, cap android.ScreenshotCapture) mcp.ToolResult {
-	res := okResult(value)
-	if cap.Err != nil {
-		res.StructuredContent["screenshot_error"] = errs.Describe(cap.Err)
-		return res
-	}
-	res.Content = append(res.Content, mcp.ContentItem{
-		Type:     "image",
-		Data:     cap.Data,
-		MimeType: "image/jpeg",
-	})
-	return res
+	return attachScreenshotResult(okResult(value), cap.Data, cap.Err)
 }
 
 func (a *App) appObservedResult(ctx context.Context, args map[string]any, value map[string]any) mcp.ToolResult {
@@ -117,16 +89,7 @@ func (a *App) appObservedResult(ctx context.Context, args map[string]any, value 
 	data, _, err := a.android.Screenshot(ctx, android.ScreenshotOptions{
 		Annotate: argBool(args, "annotate_screenshot", false),
 	})
-	if err != nil {
-		res.StructuredContent["screenshot_error"] = errs.Describe(err)
-		return res
-	}
-	res.Content = append(res.Content, mcp.ContentItem{
-		Type:     "image",
-		Data:     data,
-		MimeType: "image/jpeg",
-	})
-	return res
+	return attachScreenshotResult(res, data, err)
 }
 
 func (a *App) registerAppTools() {
@@ -217,13 +180,7 @@ func (a *App) registerAppTools() {
 			if err != nil {
 				return mcp.ToolResult{}, err
 			}
-			res := okResult(meta)
-			res.Content = append(res.Content, mcp.ContentItem{
-				Type:     "image",
-				Data:     data,
-				MimeType: "image/jpeg",
-			})
-			return res, nil
+			return appendJPEG(okResult(meta), data), nil
 		},
 	)
 
