@@ -48,6 +48,8 @@ const CollectDOMJS = `function(opts) {
     includeBbox = false,
     snapshotId = '',
   } = opts || {};
+  const effectiveMaxElements = maxElements > 0 ? maxElements : 0;
+  const effectiveMaxText = maxText > 0 ? maxText : 0;
   const nodes = [];
   const interactive = [
     'a',
@@ -313,6 +315,11 @@ const CollectDOMJS = `function(opts) {
     const inViewport = box.bottom > 0 && box.right > 0 && box.top < innerHeight && box.left < innerWidth;
     if (viewportOnly && !inViewport && element.type !== 'file') return false;
 
+    if (!filterNeedle && elements.length >= effectiveMaxElements) {
+      elementsTruncated = true;
+      return true;
+    }
+
     const root = element.getRootNode();
     const labelledBy = (element.getAttribute('aria-labelledby') || '').split(/\s+/)
       .map(id => root.getElementById?.(id)?.textContent || '').join(' ').trim();
@@ -335,7 +342,7 @@ const CollectDOMJS = `function(opts) {
       if (!hay.includes(filterNeedle)) return false;
     }
 
-    if (elements.length >= maxElements) {
+    if (elements.length >= effectiveMaxElements) {
       elementsTruncated = true;
       return true;
     }
@@ -730,8 +737,8 @@ const CollectDOMJS = `function(opts) {
   return {
     stamp: tracker.stamp(nodes, stampCache),
     title: document.title,
-    text: text.slice(0, maxText),
-    text_truncated: text.length > maxText,
+    text: effectiveMaxText > 0 ? text.slice(0, effectiveMaxText) : '',
+    text_truncated: text.length > effectiveMaxText,
     elements,
     elements_truncated: elementsTruncated,
     ...(scope ? { scope_matched: scopeMatched } : {}),

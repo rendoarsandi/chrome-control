@@ -1006,3 +1006,617 @@ func TestCurrentSnapshotForPageFormatNormalizationAndMisses(t *testing.T) {
 		}
 	})
 }
+
+type recordedCollectOpts struct {
+	FrameIdx    int
+	MaxElements int
+	MaxText     int
+}
+
+func parseCollectDOMOpts(expr string) (maxElements int, maxText int, ok bool) {
+	idx := strings.LastIndex(expr, ")({")
+	if idx < 0 || !strings.HasSuffix(expr, ")") {
+		return 0, 0, false
+	}
+	raw := expr[idx+2 : len(expr)-1]
+	var parsed struct {
+		MaxElements int `json:"maxElements"`
+		MaxText     int `json:"maxText"`
+	}
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+		return 0, 0, false
+	}
+	return parsed.MaxElements, parsed.MaxText, true
+}
+
+type overfetchMockCDP struct {
+	server *httptest.Server
+	rtt    time.Duration
+
+	mu              sync.Mutex
+	frameCount      int
+	frameElements   map[int]int // optional per-frame element count; default 80
+	frameTextLen    map[int]int // optional per-frame text length; default 4000
+	frameChallenges map[int]map[string]any
+	frameScopeMatch map[int]*bool
+	failPrimaryCnt  int
+	nextCtxID       int
+	frameToCtx      map[string]int
+	ctxToFrameIdx   map[int]int
+	recordedOpts    []recordedCollectOpts
+
+	respBytes   atomic.Int64
+	decodedEls  atomic.Int64
+	decodedText atomic.Int64
+}
+
+func newOverfetchMockCDP(tb testing.TB, frameCount int, rtt time.Duration) *overfetchMockCDP {
+	tb.Helper()
+	m := &overfetchMockCDP{
+		rtt:             rtt,
+		frameCount:      frameCount,
+		frameElements:   make(map[int]int),
+		frameTextLen:    make(map[int]int),
+		frameChallenges: make(map[int]map[string]any),
+		frameScopeMatch: make(map[int]*bool),
+		nextCtxID:       100,
+		frameToCtx:      make(map[string]int),
+		ctxToFrameIdx:   make(map[int]int),
+	}
+
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/json/version", func(w http.ResponseWriter, r *http.Request) {
+		wsURL := "ws://" + r.Host + "/devtools/browser/mock"
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"Browser":              "Chrome/130.0.0.0",
+			"webSocketDebuggerUrl": wsURL,
+		})
+	})
+	mux.HandleFunc("/devtools/browser/mock", func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		var writeMu sync.Mutex
+		for {
+			_, msg, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			var req struct {
+				ID        int64          `json:"id"`
+				SessionID string         `json:"sessionId"`
+				Method    string         `json:"method"`
+				Params    map[string]any `json:"params"`
+			}
+			if err := json.Unmarshal(msg, &req); err != nil {
+				continue
+			}
+
+			go func() {
+				resp := m.handle(req.ID, req.SessionID, req.Method, req.Params)
+				raw, err := json.Marshal(resp)
+				if err != nil {
+					return
+				}
+				m.respBytes.Add(int64(len(raw)))
+				writeMu.Lock()
+				_ = conn.WriteMessage(websocket.TextMessage, raw)
+				writeMu.Unlock()
+			}()
+		}
+	})
+
+	m.server = httptest.NewServer(mux)
+	tb.Cleanup(m.server.Close)
+	return m
+}
+
+func (m *overfetchMockCDP) resetMetrics() {
+	m.mu.Lock()
+	m.recordedOpts = nil
+	m.mu.Unlock()
+	m.respBytes.Store(0)
+	m.decodedEls.Store(0)
+	m.decodedText.Store(0)
+}
+
+func (m *overfetchMockCDP) handle(id int64, sessionID, method string, params map[string]any) map[string]any {
+	if m.rtt > 0 {
+		time.Sleep(m.rtt)
+	}
+	resp := map[string]any{"id": id}
+	if sessionID != "" {
+		resp["sessionId"] = sessionID
+	}
+
+	switch method {
+	case "Target.getTargets":
+		resp["result"] = map[string]any{
+			"targetInfos": []map[string]any{
+				{"targetId": "T1", "type": "page", "title": "OverfetchPage", "url": "https://example.test/page"},
+			},
+		}
+	case "Target.activateTarget", "Page.enable", "DOM.enable", "Accessibility.enable", "Page.setInterceptFileChooserDialog":
+		resp["result"] = map[string]any{}
+	case "Target.attachToTarget":
+		resp["result"] = map[string]any{"sessionId": "S_T1"}
+	case "Page.getFrameTree":
+		children := make([]map[string]any, 0, m.frameCount-1)
+		for i := 1; i < m.frameCount; i++ {
+			children = append(children, map[string]any{
+				"frame": map[string]any{
+					"id":       fmt.Sprintf("F_%d", i),
+					"parentId": "F_0",
+					"url":      fmt.Sprintf("https://example.test/frame/%d", i),
+					"name":     fmt.Sprintf("sub_%d", i),
+				},
+			})
+		}
+		resp["result"] = map[string]any{
+			"frameTree": map[string]any{
+				"frame": map[string]any{
+					"id":  "F_0",
+					"url": "https://example.test/page",
+				},
+				"childFrames": children,
+			},
+		}
+	case "Page.createIsolatedWorld":
+		frameID, _ := params["frameId"].(string)
+		m.mu.Lock()
+		m.nextCtxID++
+		cid := m.nextCtxID
+		m.frameToCtx[frameID] = cid
+		var fidx int
+		_, _ = fmt.Sscanf(frameID, "F_%d", &fidx)
+		m.ctxToFrameIdx[cid] = fidx
+		m.mu.Unlock()
+		resp["result"] = map[string]any{"executionContextId": cid}
+	case "Runtime.evaluate":
+		expr, _ := params["expression"].(string)
+		cid := 0
+		if f, ok := params["contextId"].(float64); ok {
+			cid = int(f)
+		}
+		m.mu.Lock()
+		fidx := m.ctxToFrameIdx[cid]
+		availEls, hasEls := m.frameElements[fidx]
+		if !hasEls {
+			availEls = 80
+		}
+		availText, hasText := m.frameTextLen[fidx]
+		if !hasText {
+			availText = 4000
+		}
+		ch := m.frameChallenges[fidx]
+		scopeMatch := m.frameScopeMatch[fidx]
+		failPrimary := m.failPrimaryCnt > 0 && fidx == 0 && strings.Contains(expr, "tracker.nodes = nodes")
+		if failPrimary {
+			m.failPrimaryCnt--
+		}
+		m.mu.Unlock()
+
+		if failPrimary {
+			resp["error"] = map[string]any{"code": -32000, "message": "Cannot find context with specified id"}
+			return resp
+		}
+		if strings.Contains(expr, "document.readyState") {
+			resp["result"] = map[string]any{"result": map[string]any{"type": "string", "value": "complete"}}
+			return resp
+		}
+		if strings.Contains(expr, "tracker.nodes = null") {
+			resp["result"] = map[string]any{"result": map[string]any{"type": "undefined"}}
+			return resp
+		}
+		if strings.Contains(expr, "tracker.stamp(tracker.nodes)") {
+			resp["result"] = map[string]any{"result": map[string]any{"type": "string", "value": fmt.Sprintf("stamp_%d", fidx)}}
+			return resp
+		}
+		if strings.Contains(expr, "chrome-control.observation") {
+			maxEls, maxText, ok := parseCollectDOMOpts(expr)
+			if !ok {
+				maxEls = 80
+				maxText = 4000
+			}
+			m.mu.Lock()
+			m.recordedOpts = append(m.recordedOpts, recordedCollectOpts{
+				FrameIdx:    fidx,
+				MaxElements: maxEls,
+				MaxText:     maxText,
+			})
+			m.mu.Unlock()
+
+			emitEls := availEls
+			if maxEls <= 0 {
+				emitEls = 0
+			} else if emitEls > maxEls {
+				emitEls = maxEls
+			}
+			elsTruncated := availEls > emitEls
+
+			emitTextLen := availText
+			if maxText <= 0 {
+				emitTextLen = 0
+			} else if emitTextLen > maxText {
+				emitTextLen = maxText
+			}
+			textTruncated := availText > emitTextLen
+
+			els := make([]map[string]any, emitEls)
+			for i := 0; i < emitEls; i++ {
+				els[i] = map[string]any{
+					"index":       i,
+					"tag":         "button",
+					"role":        "button",
+					"name":        fmt.Sprintf("Frame %d Action Button %02d", fidx, i),
+					"disabled":    false,
+					"in_viewport": true,
+				}
+			}
+			text := ""
+			if emitTextLen > 0 {
+				text = strings.Repeat("x", emitTextLen)
+			}
+
+			m.decodedEls.Add(int64(len(els)))
+			m.decodedText.Add(int64(len(text)))
+
+			data := map[string]any{
+				"stamp":              fmt.Sprintf("stamp_%d", fidx),
+				"title":              "OverfetchPage",
+				"text":               text,
+				"text_truncated":     textTruncated,
+				"elements_truncated": elsTruncated,
+				"elements":           els,
+			}
+			if scopeMatch != nil {
+				data["scope_matched"] = *scopeMatch
+			}
+			if ch != nil {
+				data["challenge"] = ch
+			}
+			resp["result"] = map[string]any{"result": map[string]any{"type": "object", "value": data}}
+			return resp
+		}
+		resp["result"] = map[string]any{"result": map[string]any{"type": "object", "value": map[string]any{"ok": true}}}
+	default:
+		resp["result"] = map[string]any{}
+	}
+	return resp
+}
+
+func newOverfetchController(tb testing.TB, mock *overfetchMockCDP) (*browser.BrowserController, string) {
+	tb.Helper()
+	cfg := config.Config{
+		Endpoint:       mock.server.URL,
+		ActionTimeout:  5000,
+		RequestTimeout: 10000,
+		SnapshotFormat: "json",
+	}
+	ctrl := browser.NewController(cfg, browser.Options{})
+	tb.Cleanup(func() { ctrl.Disconnect() })
+
+	ctx := context.Background()
+	if _, err := ctrl.Connect(ctx); err != nil {
+		tb.Fatalf("connect failed: %v", err)
+	}
+	tabs, err := ctrl.Tabs(ctx)
+	if err != nil || len(tabs) == 0 {
+		tb.Fatalf("tabs failed: %v %#v", err, tabs)
+	}
+	tabID := tabs[0].TabID
+	if _, err := ctrl.SelectTab(ctx, tabID); err != nil {
+		tb.Fatalf("select tab failed: %v", err)
+	}
+	return ctrl, tabID
+}
+
+func BenchmarkSnapshotMultiframeOverfetch(b *testing.B) {
+	for _, frames := range []int{1, 11, 25} {
+		b.Run(fmt.Sprintf("frames=%d", frames), func(b *testing.B) {
+			mock := newOverfetchMockCDP(b, frames, 0)
+			ctrl, tabID := newOverfetchController(b, mock)
+			ctx := context.Background()
+			ps, id, err := ctrl.Page(ctx, tabID, false)
+			if err != nil {
+				b.Fatalf("Page failed: %v", err)
+			}
+			// Warm isolated worlds.
+			if _, err := ctrl.SnapshotForPage(ctx, ps, id, browser.SnapshotOptions{
+				TabID:       id,
+				Format:      "json",
+				MaxElements: 80,
+				MaxText:     4000,
+			}); err != nil {
+				b.Fatalf("warmup snapshot failed: %v", err)
+			}
+
+			mock.resetMetrics()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if _, err := ctrl.SnapshotForPage(ctx, ps, id, browser.SnapshotOptions{
+					TabID:       id,
+					Format:      "json",
+					MaxElements: 80,
+					MaxText:     4000,
+				}); err != nil {
+					b.Fatalf("SnapshotForPage failed: %v", err)
+				}
+			}
+			b.StopTimer()
+			b.ReportMetric(float64(mock.respBytes.Load())/float64(b.N), "respBytes/op")
+			b.ReportMetric(float64(mock.decodedEls.Load())/float64(b.N), "decodedEls/op")
+			b.ReportMetric(float64(mock.decodedText.Load())/float64(b.N), "decodedText/op")
+		})
+	}
+}
+
+func TestSnapshotPrimaryFirstExhaustedBudgetRegression(t *testing.T) {
+	mock := newOverfetchMockCDP(t, 10, 0)
+	mock.mu.Lock()
+	mock.frameChallenges[3] = map[string]any{
+		"kind":   "turnstile",
+		"reason": "Detected a Cloudflare verification challenge.",
+	}
+	mock.mu.Unlock()
+
+	ctrl, tabID := newOverfetchController(t, mock)
+	ctx := context.Background()
+	ps, id, err := ctrl.Page(ctx, tabID, false)
+	if err != nil {
+		t.Fatalf("Page failed: %v", err)
+	}
+
+	mock.resetMetrics()
+	snap, err := ctrl.SnapshotForPage(ctx, ps, id, browser.SnapshotOptions{
+		TabID:       id,
+		Format:      "json",
+		MaxElements: 80,
+		MaxText:     4000,
+	})
+	if err != nil {
+		t.Fatalf("SnapshotForPage failed: %v", err)
+	}
+
+	mock.mu.Lock()
+	recorded := append([]recordedCollectOpts(nil), mock.recordedOpts...)
+	mock.mu.Unlock()
+
+	if len(recorded) != 10 {
+		t.Fatalf("expected 10 frame CollectDOMJS calls, got %d", len(recorded))
+	}
+	if recorded[0].FrameIdx != 0 || recorded[0].MaxElements != 80 || recorded[0].MaxText != 4000 {
+		t.Fatalf("expected frame_0 evaluated first with full budget (80, 4000), got %+v", recorded[0])
+	}
+	for _, rec := range recorded[1:] {
+		if rec.FrameIdx == 0 {
+			t.Fatalf("unexpected duplicate frame_0 evaluation: %+v", rec)
+		}
+		if rec.MaxElements != 0 || rec.MaxText != 0 {
+			t.Fatalf("regression: secondary frame_%d received non-zero budget (maxElements=%d, maxText=%d) after frame_0 exhausted both limits",
+				rec.FrameIdx, rec.MaxElements, rec.MaxText)
+		}
+	}
+
+	if got := mock.decodedEls.Load(); got != 80 {
+		t.Fatalf("expected exactly 80 decoded elements (0%% overfetch), got %d", got)
+	}
+	if got := mock.decodedText.Load(); got != 4000 {
+		t.Fatalf("expected exactly 4000 decoded text bytes (0%% overfetch), got %d", got)
+	}
+
+	frames, _ := snap["frames"].([]map[string]any)
+	if len(frames) != 10 {
+		t.Fatalf("expected 10 frames in output, got %d", len(frames))
+	}
+	for i, f := range frames {
+		wantID := fmt.Sprintf("frame_%d", i)
+		if f["frame_id"] != wantID {
+			t.Fatalf("frame[%d] frame_id = %v, want %s", i, f["frame_id"], wantID)
+		}
+		if i > 0 {
+			if f["text"] != "" {
+				t.Fatalf("expected empty text for secondary %s, got %q", wantID, f["text"])
+			}
+			if f["elements_truncated"] != true || f["text_truncated"] != true {
+				t.Fatalf("expected truncation flags preserved on %s, got %#v", wantID, f)
+			}
+		}
+	}
+
+	challenge, _ := snap["human_interaction_required"].(map[string]any)
+	if challenge == nil || challenge["frame_id"] != "frame_3" || challenge["kind"] != "turnstile" {
+		t.Fatalf("expected challenge from frame_3 preserved, got %#v", challenge)
+	}
+
+	// Cache validation must remain valid across all 10 frames.
+	cached, err := ctrl.CurrentSnapshotForPage(ctx, ps, id)
+	if err != nil || cached == nil || cached["snapshot_id"] != snap["snapshot_id"] {
+		t.Fatalf("expected CurrentSnapshotForPage cache hit, got cached=%v err=%v", cached, err)
+	}
+}
+
+func TestSnapshotPrimaryFirstPartialBudgetHandoff(t *testing.T) {
+	mock := newOverfetchMockCDP(t, 5, 0)
+	mock.mu.Lock()
+	mock.frameElements[0] = 12
+	mock.frameTextLen[0] = 300
+	for i := 1; i < 5; i++ {
+		mock.frameElements[i] = 50
+		mock.frameTextLen[i] = 2000
+	}
+	mock.mu.Unlock()
+
+	ctrl, tabID := newOverfetchController(t, mock)
+	ctx := context.Background()
+	ps, id, err := ctrl.Page(ctx, tabID, false)
+	if err != nil {
+		t.Fatalf("Page failed: %v", err)
+	}
+
+	mock.resetMetrics()
+	snap, err := ctrl.SnapshotForPage(ctx, ps, id, browser.SnapshotOptions{
+		TabID:       id,
+		Format:      "json",
+		MaxElements: 80,
+		MaxText:     4000,
+	})
+	if err != nil {
+		t.Fatalf("SnapshotForPage failed: %v", err)
+	}
+
+	mock.mu.Lock()
+	recorded := append([]recordedCollectOpts(nil), mock.recordedOpts...)
+	mock.mu.Unlock()
+
+	if len(recorded) != 5 {
+		t.Fatalf("expected 5 CollectDOMJS calls, got %d", len(recorded))
+	}
+	if recorded[0].FrameIdx != 0 || recorded[0].MaxElements != 80 || recorded[0].MaxText != 4000 {
+		t.Fatalf("expected frame_0 with (80, 4000), got %+v", recorded[0])
+	}
+	for _, rec := range recorded[1:] {
+		if rec.MaxElements != 68 || rec.MaxText != 3700 {
+			t.Fatalf("expected secondary frame_%d to receive remaining budget (68, 3700), got (%d, %d)",
+				rec.FrameIdx, rec.MaxElements, rec.MaxText)
+		}
+	}
+
+	elements, _ := snap["elements"].([]map[string]any)
+	if len(elements) != 80 {
+		t.Fatalf("expected 80 total elements, got %d", len(elements))
+	}
+	snapID, _ := snap["snapshot_id"].(string)
+	for i, el := range elements {
+		wantRef := fmt.Sprintf("%s:e%d", snapID, i+1)
+		if el["ref"] != wantRef {
+			t.Fatalf("element[%d] ref = %v, want %s", i, el["ref"], wantRef)
+		}
+	}
+	frames, _ := snap["frames"].([]map[string]any)
+	if len(frames) != 5 {
+		t.Fatalf("expected 5 frames, got %d", len(frames))
+	}
+	totalText := 0
+	for i, f := range frames {
+		if f["frame_id"] != fmt.Sprintf("frame_%d", i) {
+			t.Fatalf("frame[%d] frame_id = %v, want frame_%d", i, f["frame_id"], i)
+		}
+		if txt, ok := f["text"].(string); ok {
+			totalText += len(txt)
+		}
+	}
+	if totalText != 4000 {
+		t.Fatalf("expected total text length 4000, got %d", totalText)
+	}
+}
+
+func TestSnapshotPrimaryFailureAndRetrySkipSecondaryFrames(t *testing.T) {
+	t.Run("retry_on_context_destroyed_skips_secondary_on_failed_attempt", func(t *testing.T) {
+		mock := newOverfetchMockCDP(t, 6, 0)
+		ctrl, tabID := newOverfetchController(t, mock)
+		ctx := context.Background()
+		ps, id, err := ctrl.Page(ctx, tabID, false)
+		if err != nil {
+			t.Fatalf("Page failed: %v", err)
+		}
+
+		mock.resetMetrics()
+		mock.mu.Lock()
+		mock.failPrimaryCnt = 2 // exhausts inner retry in evalInFrameContext and triggers outer retry in snapshotPage
+		mock.mu.Unlock()
+
+		snap, err := ctrl.SnapshotForPage(ctx, ps, id, browser.SnapshotOptions{
+			TabID:       id,
+			Format:      "json",
+			MaxElements: 80,
+			MaxText:     4000,
+		})
+		if err != nil {
+			t.Fatalf("expected retry to succeed, got %v", err)
+		}
+		frames, _ := snap["frames"].([]map[string]any)
+		if len(frames) != 6 {
+			t.Fatalf("expected 6 frames after retry, got %d", len(frames))
+		}
+
+		mock.mu.Lock()
+		recorded := append([]recordedCollectOpts(nil), mock.recordedOpts...)
+		mock.mu.Unlock()
+		if len(recorded) != 6 {
+			t.Fatalf("expected exactly 6 successful CollectDOMJS calls (no wasted secondary calls on failed attempt), got %d (%+v)", len(recorded), recorded)
+		}
+		if recorded[0].FrameIdx != 0 {
+			t.Fatalf("expected frame_0 to be first recorded call, got %+v", recorded[0])
+		}
+	})
+
+	t.Run("unrecoverable_primary_failure_dispatches_no_secondary_frames", func(t *testing.T) {
+		mock := newOverfetchMockCDP(t, 6, 0)
+		ctrl, tabID := newOverfetchController(t, mock)
+		ctx := context.Background()
+		ps, id, err := ctrl.Page(ctx, tabID, false)
+		if err != nil {
+			t.Fatalf("Page failed: %v", err)
+		}
+
+		mock.resetMetrics()
+		mock.mu.Lock()
+		mock.failPrimaryCnt = 10
+		mock.mu.Unlock()
+
+		if _, err := ctrl.SnapshotForPage(ctx, ps, id, browser.SnapshotOptions{
+			TabID:       id,
+			Format:      "json",
+			MaxElements: 80,
+			MaxText:     4000,
+		}); err == nil {
+			t.Fatalf("expected error when primary frame fails on all attempts")
+		}
+
+		mock.mu.Lock()
+		recorded := append([]recordedCollectOpts(nil), mock.recordedOpts...)
+		mock.mu.Unlock()
+		if len(recorded) != 0 {
+			t.Fatalf("expected 0 secondary frame CollectDOMJS calls when primary fails, got %+v", recorded)
+		}
+	})
+}
+
+func TestSnapshotSingleFrameIDDirectPath(t *testing.T) {
+	mock := newOverfetchMockCDP(t, 5, 0)
+	ctrl, tabID := newOverfetchController(t, mock)
+	ctx := context.Background()
+	ps, id, err := ctrl.Page(ctx, tabID, false)
+	if err != nil {
+		t.Fatalf("Page failed: %v", err)
+	}
+
+	mock.resetMetrics()
+	snap, err := ctrl.SnapshotForPage(ctx, ps, id, browser.SnapshotOptions{
+		TabID:       id,
+		FrameID:     "frame_2",
+		Format:      "json",
+		MaxElements: 30,
+		MaxText:     500,
+	})
+	if err != nil {
+		t.Fatalf("single-frame SnapshotForPage failed: %v", err)
+	}
+
+	mock.mu.Lock()
+	recorded := append([]recordedCollectOpts(nil), mock.recordedOpts...)
+	mock.mu.Unlock()
+
+	if len(recorded) != 1 || recorded[0].FrameIdx != 2 || recorded[0].MaxElements != 30 || recorded[0].MaxText != 500 {
+		t.Fatalf("expected single direct call for frame_2 with (30, 500), got %+v", recorded)
+	}
+	frames, _ := snap["frames"].([]map[string]any)
+	if len(frames) != 1 || frames[0]["frame_id"] != "frame_2" {
+		t.Fatalf("expected only frame_2 in output, got %#v", frames)
+	}
+}
