@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"image"
 	"image/png"
 	"strings"
@@ -436,4 +437,85 @@ func BenchmarkControllerDumpUIXMLFallbackCached(b *testing.B) {
 	}
 	b.StopTimer()
 	b.ReportMetric(float64(totalCalls.Load())/float64(b.N), "adb-calls/op")
+}
+
+func makeBenchHierarchyXML(nodeCount int) string {
+	var sb strings.Builder
+	sb.Grow(nodeCount * 280)
+	sb.WriteString(`<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>`)
+	sb.WriteString(`<hierarchy rotation="0">`)
+	sb.WriteString(`<node index="0" text="" resource-id="com.example.feed:id/root" class="android.widget.FrameLayout" package="com.example.feed" content-desc="" checkable="false" checked="false" clickable="false" enabled="true" focusable="false" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[0,0][1080,2400]">`)
+	sb.WriteString(`<node index="0" text="" resource-id="com.example.feed:id/list" class="androidx.recyclerview.widget.RecyclerView" package="com.example.feed" content-desc="" checkable="false" checked="false" clickable="false" enabled="true" focusable="true" focused="false" scrollable="true" long-clickable="false" password="false" selected="false" bounds="[0,120][1080,2280]">`)
+
+	// Each feed item adds 4 nodes: a clickable container plus 3 child nodes (title, subtitle, action button).
+	remaining := nodeCount - 2
+	itemIdx := 0
+	for remaining >= 4 {
+		y1 := 120 + (itemIdx%20)*100
+		y2 := y1 + 96
+		fmt.Fprintf(&sb,
+			`<node index="%d" text="" resource-id="com.example.feed:id/row_%d" class="android.widget.LinearLayout" package="com.example.feed" content-desc="" checkable="false" checked="false" clickable="true" enabled="true" focusable="true" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[0,%d][1080,%d]">`,
+			itemIdx, itemIdx, y1, y2,
+		)
+		fmt.Fprintf(&sb,
+			`<node index="0" text="Item %d Title" resource-id="com.example.feed:id/title_%d" class="android.widget.TextView" package="com.example.feed" content-desc="" checkable="false" checked="false" clickable="false" enabled="true" focusable="false" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[32,%d][760,%d]" />`,
+			itemIdx, itemIdx, y1+8, y1+48,
+		)
+		fmt.Fprintf(&sb,
+			`<node index="1" text="Subtitle details %d" resource-id="com.example.feed:id/sub_%d" class="android.widget.TextView" package="com.example.feed" content-desc="" checkable="false" checked="false" clickable="false" enabled="true" focusable="false" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[32,%d][760,%d]" />`,
+			itemIdx, itemIdx, y1+50, y2-8,
+		)
+		fmt.Fprintf(&sb,
+			`<node index="2" text="Open" resource-id="com.example.feed:id/open_%d" class="android.widget.Button" package="com.example.feed" content-desc="" checkable="false" checked="false" clickable="true" enabled="true" focusable="true" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[800,%d][1048,%d]" />`,
+			itemIdx, y1+16, y2-16,
+		)
+		sb.WriteString(`</node>`)
+		itemIdx++
+		remaining -= 4
+	}
+	for i := range remaining {
+		fmt.Fprintf(&sb,
+			`<node index="%d" text="Extra %d" resource-id="com.example.feed:id/extra_%d" class="android.widget.TextView" package="com.example.feed" content-desc="" checkable="false" checked="false" clickable="false" enabled="true" focusable="false" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[32,200][500,260]" />`,
+			i, i, i,
+		)
+	}
+	sb.WriteString(`</node></node></hierarchy>`)
+	return sb.String()
+}
+
+func BenchmarkParseBounds(b *testing.B) {
+	inputs := []string{
+		"[0,120][1080,240]",
+		"[-40,-10][1040,220]",
+		"  [40,2100][860,2240]  ",
+		"[0,0][0,0]",
+		"invalid",
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	var okCount int
+	for i := range b.N {
+		if _, ok := ParseBounds(inputs[i%len(inputs)]); ok {
+			okCount++
+		}
+	}
+	if okCount == -1 {
+		b.Fatal("unreachable")
+	}
+}
+
+func BenchmarkParseHierarchy(b *testing.B) {
+	for _, n := range []int{500, 1500, 3000} {
+		xmlDoc := makeBenchHierarchyXML(n)
+		b.Run(fmt.Sprintf("nodes_%d_max150", n), func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				elems, pkg, rot, trunc, err := ParseHierarchy(xmlDoc, ParseOptions{MaxElements: 150})
+				if err != nil || len(elems) != 150 || pkg != "com.example.feed" || rot != 0 || !trunc {
+					b.Fatalf("unexpected result: len=%d pkg=%q rot=%d trunc=%v err=%v", len(elems), pkg, rot, trunc, err)
+				}
+			}
+		})
+	}
 }
