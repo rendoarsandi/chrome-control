@@ -30,10 +30,12 @@ func TestPageStateUntilDialogNoLeak(t *testing.T) {
 	}
 
 	runtime.GC()
+	runtime.GC()
 	var before runtime.MemStats
 	runtime.ReadMemStats(&before)
 
 	const iterations = 10000
+	var wg sync.WaitGroup
 	for i := range iterations {
 		if i%2 == 0 {
 			if err := ctrl.untilDialog(context.Background(), ps, func() error { return nil }); err != nil {
@@ -42,13 +44,16 @@ func TestPageStateUntilDialogNoLeak(t *testing.T) {
 		} else {
 			ctx, cancel := context.WithCancel(context.Background())
 			cancel()
+			wg.Add(1)
 			err := ctrl.untilDialog(ctx, ps, func() error {
+				defer wg.Done()
 				<-ctx.Done()
 				return ctx.Err()
 			})
 			if !errors.Is(err, context.Canceled) {
 				t.Fatalf("iteration %d cancelled return = %v, want context.Canceled", i, err)
 			}
+			wg.Wait()
 		}
 	}
 
@@ -59,6 +64,7 @@ func TestPageStateUntilDialogNoLeak(t *testing.T) {
 		t.Fatal("expected ps.dialogCh to remain the same single shared channel across 10,000 calls")
 	}
 
+	runtime.GC()
 	runtime.GC()
 	var after runtime.MemStats
 	runtime.ReadMemStats(&after)
