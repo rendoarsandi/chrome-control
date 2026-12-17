@@ -73,7 +73,7 @@ func TestFormatARIATree(t *testing.T) {
 		{NodeID: "2", Role: &AXValue{Value: "button"}, Name: &AXValue{Value: "Save"}, Properties: []AXProperty{{Name: "focused", Value: AXValue{Value: true}}}},
 		{NodeID: "3", Role: &AXValue{Value: "StaticText"}, Name: &AXValue{Value: "Welcome"}},
 	}
-	yaml := FormatARIATree(nodes)
+	yaml, _ := FormatARIATreeLimited(nodes, 0)
 	if !strings.Contains(yaml, `- RootWebArea "Demo"`) || !strings.Contains(yaml, `  - button "Save" [focused]`) || !strings.Contains(yaml, `  - text: "Welcome"`) {
 		t.Fatalf("unexpected ARIA tree:\n%s", yaml)
 	}
@@ -287,13 +287,14 @@ func TestFormatARIATreeLimited(t *testing.T) {
 		{NodeID: "5", Role: &AXValue{Value: "generic"}, ChildIDs: []string{"6"}},
 		{NodeID: "6", Role: &AXValue{Value: "link"}, Name: &AXValue{Value: "Help"}},
 	}
-	fullSample := FormatARIATree(sample)
+	fullSample, _ := FormatARIATreeLimited(sample, 0)
 
 	cyclic := []AXNode{
 		{NodeID: "1", Role: &AXValue{Value: "RootWebArea"}, Name: &AXValue{Value: "Cycle"}, ChildIDs: []string{"2"}},
 		{NodeID: "2", Role: &AXValue{Value: "region"}, Name: &AXValue{Value: "Loop"}, ChildIDs: []string{"1", "3"}},
 		{NodeID: "3", Role: &AXValue{Value: "button"}, Name: &AXValue{Value: "Done"}},
 	}
+	fullCyclic, _ := FormatARIATreeLimited(cyclic, 0)
 
 	ignoredOnly := []AXNode{
 		{NodeID: "1", Role: &AXValue{Value: "generic"}, Ignored: true, ChildIDs: []string{"2"}},
@@ -318,14 +319,14 @@ func TestFormatARIATreeLimited(t *testing.T) {
 		{name: "tiny_budget_1", nodes: sample, maxBytes: 1},
 		{name: "mid_budget", nodes: sample, maxBytes: 30},
 		{name: "cyclic_unlimited", nodes: cyclic, maxBytes: 0},
-		{name: "cyclic_exact", nodes: cyclic, maxBytes: len(FormatARIATree(cyclic))},
+		{name: "cyclic_exact", nodes: cyclic, maxBytes: len(fullCyclic)},
 		{name: "cyclic_over", nodes: cyclic, maxBytes: 25},
 		{name: "large_over_budget", nodes: large, maxBytes: 4000},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			full := FormatARIATree(tc.nodes)
+			full, _ := FormatARIATreeLimited(tc.nodes, 0)
 			got, truncated := FormatARIATreeLimited(tc.nodes, tc.maxBytes)
 
 			want := full
@@ -351,7 +352,7 @@ func BenchmarkFormatARIATree(b *testing.B) {
 		b.Run(fmt.Sprintf("nodes=%d", n), func(b *testing.B) {
 			b.ReportAllocs()
 			for i := 0; i < b.N; i++ {
-				_ = FormatARIATree(nodes)
+				_, _ = FormatARIATreeLimited(nodes, 0)
 			}
 		})
 	}

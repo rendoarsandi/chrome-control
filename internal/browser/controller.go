@@ -33,7 +33,6 @@ type TargetInfo struct {
 	Type     string `json:"type"`
 	Title    string `json:"title"`
 	URL      string `json:"url"`
-	OpenerID string `json:"openerId,omitempty"`
 }
 
 // FrameInfo tracks a frame inside an attached page.

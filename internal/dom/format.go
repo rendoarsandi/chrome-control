@@ -339,12 +339,6 @@ type AXProperty struct {
 	Value AXValue `json:"value"`
 }
 
-// FormatARIATree converts CDP Accessibility.getFullAXTree nodes into a concise YAML-style outline.
-func FormatARIATree(nodes []AXNode) string {
-	out, _ := FormatARIATreeLimited(nodes, 0)
-	return out
-}
-
 const ariaIndentSpaces = "                                                                "
 
 func writeARIAIndent(sb *strings.Builder, depth int) {
