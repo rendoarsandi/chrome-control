@@ -104,9 +104,10 @@ type PageState struct {
 	url                         string
 	title                       string
 	dialog                      *DialogInfo
-	dialogWaiters               []chan struct{}
+	dialogCh                    chan struct{}
 	fileChooser                 *FileChooserInfo
-	navListeners                []func(frameID string)
+	navListeners                map[uint64]func(frameID string)
+	nextNavListenerID           uint64
 	downloads                   []*DownloadRecord
 	routeMu                     sync.Mutex
 	routes                      []RouteEntry
@@ -215,13 +216,20 @@ func targetCrashedError(tabID string) error {
 
 func (p *PageState) addNavListener(fn func(string)) func() {
 	p.mu.Lock()
-	idx := len(p.navListeners)
-	p.navListeners = append(p.navListeners, fn)
+	p.nextNavListenerID++
+	id := p.nextNavListenerID
+	if p.navListeners == nil {
+		p.navListeners = make(map[uint64]func(frameID string))
+	}
+	p.navListeners[id] = fn
 	p.mu.Unlock()
 	return func() {
 		p.mu.Lock()
-		if idx < len(p.navListeners) {
-			p.navListeners[idx] = nil
+		if p.navListeners != nil {
+			delete(p.navListeners, id)
+			if len(p.navListeners) == 0 {
+				p.navListeners = nil
+			}
 		}
 		p.mu.Unlock()
 	}
@@ -236,6 +244,7 @@ func (p *PageState) close() {
 	p.closed = true
 	unsubs := p.unsubs
 	p.unsubs = nil
+	p.navListeners = nil
 	p.mu.Unlock()
 	for _, fn := range unsubs {
 		fn()
@@ -1523,12 +1532,18 @@ func (c *BrowserController) subscribePageEvents(cl *cdp.Client, ps *PageState) {
 					ps.url = f.URL
 					ps.crashed = false
 				}
-				listeners := append(([]func(string))(nil), ps.navListeners...)
+				var listeners []func(string)
+				if len(ps.navListeners) > 0 {
+					listeners = make([]func(string), 0, len(ps.navListeners))
+					for _, fn := range ps.navListeners {
+						if fn != nil {
+							listeners = append(listeners, fn)
+						}
+					}
+				}
 				ps.mu.Unlock()
 				for _, fn := range listeners {
-					if fn != nil {
-						fn(f.ID)
-					}
+					fn(f.ID)
 				}
 			}
 		}),
@@ -1557,10 +1572,10 @@ func (c *BrowserController) subscribePageEvents(cl *cdp.Client, ps *PageState) {
 					Message:      p.Message,
 					DefaultValue: p.DefaultPrompt,
 				}
-				waiters := ps.dialogWaiters
-				ps.dialogWaiters = nil
+				ch := ps.dialogCh
+				ps.dialogCh = nil
 				ps.mu.Unlock()
-				for _, ch := range waiters {
+				if ch != nil {
 					close(ch)
 				}
 			}
@@ -2291,13 +2306,15 @@ func (c *BrowserController) waitForDocumentReady(ctx context.Context, ps *PageSt
 }
 
 func (c *BrowserController) untilDialog(ctx context.Context, ps *PageState, fn func() error) error {
-	ch := make(chan struct{})
 	ps.mu.Lock()
 	if ps.dialog != nil {
 		ps.mu.Unlock()
 		return nil
 	}
-	ps.dialogWaiters = append(ps.dialogWaiters, ch)
+	if ps.dialogCh == nil {
+		ps.dialogCh = make(chan struct{})
+	}
+	ch := ps.dialogCh
 	ps.mu.Unlock()
 
 	errCh := make(chan error, 1)
