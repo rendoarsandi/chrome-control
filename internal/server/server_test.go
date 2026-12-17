@@ -676,7 +676,6 @@ func TestMCPStdioAndEndToEndTools(t *testing.T) {
 	// 4. Click with covered_by error
 	fullSnap := call("browser_snapshot", map[string]any{"format": "json"})
 	els := fullSnap["elements"].([]map[string]any)
-	emailRef := els[0]["ref"].(string)
 	btnRef := els[1]["ref"].(string)
 
 	mock.mu.Lock()
@@ -703,8 +702,7 @@ func TestMCPStdioAndEndToEndTools(t *testing.T) {
 	// 6. Fill slowly + press_enter, hover, drag, forward, reload
 	fullSnap = call("browser_snapshot", map[string]any{"format": "json"})
 	els = fullSnap["elements"].([]map[string]any)
-	emailRef = els[0]["ref"].(string)
-	btnRef = els[1]["ref"].(string)
+	emailRef := els[0]["ref"].(string)
 	fillRes := call("browser_fill", map[string]any{"ref": emailRef, "text": "go", "slowly": true, "press_enter": true})
 	if fillRes["ok"] != true || strings.Join(mock.insertedText, "") != "go" {
 		t.Fatalf("fill slowly failed: %#v inserted=%v", fillRes, mock.insertedText)
