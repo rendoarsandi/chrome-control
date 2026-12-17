@@ -3002,3 +3002,178 @@ func TestExecCDPMethodPolicy(t *testing.T) {
 		}
 	}
 }
+
+func TestArgExtractors(t *testing.T) {
+	t.Run("bool", func(t *testing.T) {
+		if got := argBoolPtr(nil, "flag"); got != nil {
+			t.Fatalf("nil map: expected nil, got %v", *got)
+		}
+		if got := argBool(nil, "flag", true); !got {
+			t.Fatalf("nil map: expected default true, got false")
+		}
+
+		args := map[string]any{
+			"t":      true,
+			"f":      false,
+			"nil":    nil,
+			"str":    "true",
+			"number": 1,
+		}
+		if p := argBoolPtr(args, "missing"); p != nil {
+			t.Fatalf("missing key: expected nil, got %v", *p)
+		}
+		if got := argBool(args, "missing", true); !got {
+			t.Fatalf("missing key: expected default true")
+		}
+		if p := argBoolPtr(args, "nil"); p != nil {
+			t.Fatalf("nil value: expected nil, got %v", *p)
+		}
+		if got := argBool(args, "nil", true); !got {
+			t.Fatalf("nil value: expected default true")
+		}
+		if p := argBoolPtr(args, "str"); p != nil {
+			t.Fatalf("wrong type string: expected nil, got %v", *p)
+		}
+		if got := argBool(args, "str", false); got {
+			t.Fatalf("wrong type string: expected default false")
+		}
+		if p := argBoolPtr(args, "number"); p != nil {
+			t.Fatalf("wrong type int: expected nil, got %v", *p)
+		}
+		if p := argBoolPtr(args, "t"); p == nil || !*p {
+			t.Fatalf("true key: expected *true, got %v", p)
+		}
+		if got := argBool(args, "t", false); !got {
+			t.Fatalf("true key: expected true")
+		}
+		if p := argBoolPtr(args, "f"); p == nil || *p {
+			t.Fatalf("false key: expected *false, got %v", p)
+		}
+		if got := argBool(args, "f", true); got {
+			t.Fatalf("false key: expected false, overriding default true")
+		}
+	})
+
+	t.Run("int", func(t *testing.T) {
+		if got := argIntPtr(nil, "n"); got != nil {
+			t.Fatalf("nil map: expected nil, got %v", *got)
+		}
+		if got := argInt(nil, "n", 42); got != 42 {
+			t.Fatalf("nil map: expected default 42, got %d", got)
+		}
+
+		args := map[string]any{
+			"int":        7,
+			"zero":       0,
+			"int64":      int64(98765),
+			"float_pos":  12.9,
+			"float_neg":  -3.8,
+			"nil":        nil,
+			"str":        "123",
+			"bool":       true,
+			"int32":      int32(5),
+		}
+		for _, k := range []string{"missing", "nil", "str", "bool", "int32"} {
+			if p := argIntPtr(args, k); p != nil {
+				t.Fatalf("key %q: expected nil, got %d", k, *p)
+			}
+			if got := argInt(args, k, 99); got != 99 {
+				t.Fatalf("key %q: expected default 99, got %d", k, got)
+			}
+		}
+
+		wantInts := map[string]int{
+			"int":       7,
+			"zero":      0,
+			"int64":     98765,
+			"float_pos": 12,
+			"float_neg": -3,
+		}
+		for k, want := range wantInts {
+			p := argIntPtr(args, k)
+			if p == nil || *p != want {
+				t.Fatalf("argIntPtr(%q): got %v, want %d", k, p, want)
+			}
+			if got := argInt(args, k, 99); got != want {
+				t.Fatalf("argInt(%q): got %d, want %d", k, got, want)
+			}
+		}
+	})
+
+	t.Run("float", func(t *testing.T) {
+		if got := argFloatPtr(nil, "f"); got != nil {
+			t.Fatalf("nil map: expected nil, got %v", *got)
+		}
+		if got := argFloat(nil, "f", 1.5); got != 1.5 {
+			t.Fatalf("nil map: expected default 1.5, got %v", got)
+		}
+
+		args := map[string]any{
+			"float64": 3.25,
+			"zero":    0.0,
+			"int":     4,
+			"int64":   int64(-12),
+			"nil":     nil,
+			"str":     "3.25",
+			"bool":    false,
+			"float32": float32(2.5),
+		}
+		for _, k := range []string{"missing", "nil", "str", "bool", "float32"} {
+			if p := argFloatPtr(args, k); p != nil {
+				t.Fatalf("key %q: expected nil, got %v", k, *p)
+			}
+			if got := argFloat(args, k, 2.5); got != 2.5 {
+				t.Fatalf("key %q: expected default 2.5, got %v", k, got)
+			}
+		}
+
+		wantFloats := map[string]float64{
+			"float64": 3.25,
+			"zero":    0.0,
+			"int":     4.0,
+			"int64":   -12.0,
+		}
+		for k, want := range wantFloats {
+			p := argFloatPtr(args, k)
+			if p == nil || *p != want {
+				t.Fatalf("argFloatPtr(%q): got %v, want %v", k, p, want)
+			}
+			if got := argFloat(args, k, 9.5); got != want {
+				t.Fatalf("argFloat(%q): got %v, want %v", k, got, want)
+			}
+		}
+	})
+}
+
+func TestScreenshotAttachmentHelpers(t *testing.T) {
+	t.Run("appendJPEG", func(t *testing.T) {
+		res := appendJPEG(okResult(map[string]any{"ok": true}), "base64data")
+		if len(res.Content) != 1 {
+			t.Fatalf("expected 1 content item, got %#v", res.Content)
+		}
+		item := res.Content[0]
+		if item.Type != "image" || item.Data != "base64data" || item.MimeType != "image/jpeg" {
+			t.Fatalf("unexpected JPEG content item: %#v", item)
+		}
+	})
+
+	t.Run("attachScreenshotResult_success", func(t *testing.T) {
+		res := attachScreenshotResult(okResult(map[string]any{"ok": true}), "imgdata", nil)
+		if res.StructuredContent["screenshot_error"] != nil {
+			t.Fatalf("unexpected screenshot_error: %#v", res.StructuredContent["screenshot_error"])
+		}
+		if len(res.Content) != 1 || res.Content[0].Type != "image" || res.Content[0].Data != "imgdata" || res.Content[0].MimeType != "image/jpeg" {
+			t.Fatalf("unexpected content on success: %#v", res.Content)
+		}
+	})
+
+	t.Run("attachScreenshotResult_error", func(t *testing.T) {
+		res := attachScreenshotResult(okResult(map[string]any{"ok": true}), "ignored", errors.New("capture failed"))
+		if len(res.Content) != 0 {
+			t.Fatalf("expected no image appended on error, got %#v", res.Content)
+		}
+		if res.StructuredContent["screenshot_error"] == nil {
+			t.Fatalf("expected screenshot_error in StructuredContent, got %#v", res.StructuredContent)
+		}
+	})
+}
